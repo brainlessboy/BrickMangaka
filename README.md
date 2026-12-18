@@ -35,7 +35,8 @@ it stays sharp too.
 15. [Where things are stored](#where-things-are-stored)
 16. [Troubleshooting](#troubleshooting)
 17. [For developers](#for-developers)
-18. [Credits](#credits)
+18. [Licence](#licence)
+19. [Credits](#credits)
 
 ---
 
@@ -564,6 +565,14 @@ build is for looking at pages and menus, not for drawing.
 Trimui Brick Pro, Allwinner A133P (four Cortex-A53 cores), 1 GB RAM,
 1024 × 768, Linux 4.9, glibc 2.33, SDL2 2.30.8. The build targets exactly
 that: `zig cc -target aarch64-linux-gnu.2.33`.
+
+---
+
+## Licence
+
+BrickMangaka is released under the [MIT License](LICENSE): use it, change it,
+share it, sell what you make with it. The parts it builds on keep their own
+licences, listed below.
 
 ---
 
