@@ -1305,8 +1305,11 @@ static int pen_block; /* ignore the pen until it is lifted (after picking a posi
 static Stroke *redo_stack;
 static int nredo, capredo;
 
+static void xf_undo_clear(void);
+
 static void redo_clear(void)
 {
+    xf_undo_clear(); /* whatever changes the list of strokes also ends the chance to undo a transform */
     for (int i = 0; i < nredo; i++) free(redo_stack[i].pts);
     nredo = 0;
 }
@@ -1318,10 +1321,13 @@ static void stroke_finish(void)
     cur = NULL;
 }
 
+static int xf_undo_do(void);
+
 static void undo(void)
 {
     stroke_finish();
     if (pen.touching) pen_block = 1;
+    if (xf_undo_do()) return; /* the last thing done was a transform */
     if (nstrokes == 0 || strokes[nstrokes - 1].file_off < 4) return;
     if (nredo == capredo) {
         capredo = capredo ? capredo * 2 : 64;
@@ -1336,6 +1342,7 @@ static void undo(void)
 static void redo(void)
 {
     stroke_finish();
+    xf_undo_clear();
     if (pen.touching) pen_block = 1;
     if (nredo == 0) return;
     Stroke *s = stroke_begin();
@@ -1545,23 +1552,358 @@ static void lasso_finish(void)
     lasso_cancel();
 }
 
-static void lasso_toggle(void)
+/*
+ * Select and transform (the Y button). An outline is drawn exactly as for the
+ * lasso fill; when it closes, the strokes of the current layer that lie
+ * mostly inside it are selected and get a box with handles around them:
+ *   - drag inside the box to move,
+ *   - drag a corner or an edge handle to scale,
+ *   - drag the round knob above the box to rotate,
+ *   - in distort mode (L2) each corner moves on its own.
+ * A applies the change, B puts everything back. The strokes stay vector:
+ * their points are moved, and their widths follow the change in size.
+ */
+typedef struct { int idx; Pt *pts; int n; float width, erase_r; } Snap; /* a stroke as it was */
+static int tool_select;
+static int sel_active;
+static Snap *sel_snap;            /* the selected strokes as they were before the transform */
+static int nsel;
+static Snap *xf_undo;             /* the last applied transform, so it can be undone once */
+static int nxf_undo;
+static float sel_q[4];            /* the box as it was: x0, y0, x1, y1 in mm */
+static float sel_p[4][2];         /* its corners now: top left, top right, bottom right, bottom left */
+static float sel_p0[4][2], sel_pen0[2]; /* corners and pen at the start of a drag */
+static int sel_distort;
+static int sel_grab = -1;         /* -1 nothing, -2 missed, 0..3 corner, 4..7 edge (top, right, bottom, left), 8 knob, 9 move */
+static int sel_dirty, sel_changed;
+static int cur_book, cur_page;
+#define SEL_HIT_PX 20.0f
+#define SEL_KNOB_PX 38.0f
+
+static void snaps_free(Snap *a, int n)
 {
-    stroke_finish();
-    lasso_cancel();
-    tool_lasso = !tool_lasso;
-    tool_erase = 0;
-    if (pen.touching) pen_block = 1;
+    for (int i = 0; i < n; i++) free(a[i].pts);
+    free(a);
 }
 
-static void tool_toggle(void)
+static void xf_undo_clear(void)
+{
+    if (xf_undo) snaps_free(xf_undo, nxf_undo);
+    xf_undo = NULL;
+    nxf_undo = 0;
+}
+
+static void stroke_rebbox(Stroke *s)
+{
+    s->minx = s->miny = 1e9f;
+    s->maxx = s->maxy = -1e9f;
+    for (int k = 0; k < s->n; k++) stroke_grow_bbox(s, s->pts[k]);
+}
+
+/* put strokes back as they were */
+static void snaps_restore(Snap *a, int n)
+{
+    for (int i = 0; i < n; i++) {
+        Stroke *s = &strokes[a[i].idx];
+        memcpy(s->pts, a[i].pts, (size_t)a[i].n * sizeof(Pt));
+        s->width = a[i].width;
+        s->erase_r = a[i].erase_r;
+        stroke_rebbox(s);
+    }
+}
+
+/* the page file after strokes were changed in place */
+static void page_resave(void)
+{
+    page_close();
+    page_rewrite(cur_book, cur_page);
+    page_open_append(cur_book, cur_page);
+}
+
+/* where a point of the original box (u, v from 0 to 1 across it) lies in the box as it is now */
+static float sel_m[8];
+static void sel_map_setup(void)
+{
+    float x0 = sel_p[0][0], y0 = sel_p[0][1], x1 = sel_p[1][0], y1 = sel_p[1][1];
+    float x2 = sel_p[2][0], y2 = sel_p[2][1], x3 = sel_p[3][0], y3 = sel_p[3][1];
+    float sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+    float dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2;
+    float det = dx1 * dy2 - dy1 * dx2, g = 0, h = 0;
+    if ((fabsf(sx) > 1e-5f || fabsf(sy) > 1e-5f) && fabsf(det) > 1e-9f) { /* not a parallelogram: perspective */
+        g = (sx * dy2 - sy * dx2) / det;
+        h = (dx1 * sy - dy1 * sx) / det;
+    }
+    sel_m[0] = x1 - x0 + g * x1; sel_m[1] = x3 - x0 + h * x3; sel_m[2] = x0;
+    sel_m[3] = y1 - y0 + g * y1; sel_m[4] = y3 - y0 + h * y3; sel_m[5] = y0;
+    sel_m[6] = g; sel_m[7] = h;
+}
+
+static void sel_map(float u, float v, float *X, float *Y)
+{
+    float w = sel_m[6] * u + sel_m[7] * v + 1.0f;
+    if (fabsf(w) < 1e-6f) w = 1e-6f;
+    *X = (sel_m[0] * u + sel_m[1] * v + sel_m[2]) / w;
+    *Y = (sel_m[3] * u + sel_m[4] * v + sel_m[5]) / w;
+}
+
+/* move the selected strokes to where the box is now (always worked out from how they were) */
+static void sel_apply_points(void)
+{
+    float qw = sel_q[2] - sel_q[0], qh = sel_q[3] - sel_q[1];
+    sel_map_setup();
+    /* line widths follow the change in size, measured in the middle of the box */
+    float ax, ay, bx, by, cx, cy;
+    sel_map(0.5f, 0.5f, &ax, &ay);
+    sel_map(0.51f, 0.5f, &bx, &by);
+    sel_map(0.5f, 0.51f, &cx, &cy);
+    float area = fabsf((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) / (0.01f * 0.01f);
+    float k = sqrtf(area / (qw * qh));
+    if (!(k > 0.01f)) k = 0.01f;
+    if (k > 100.0f) k = 100.0f;
+    for (int i = 0; i < nsel; i++) {
+        Stroke *s = &strokes[sel_snap[i].idx];
+        for (int j = 0; j < s->n; j++) {
+            Pt o = sel_snap[i].pts[j];
+            sel_map((o.x - sel_q[0]) / qw, (o.y - sel_q[1]) / qh, &s->pts[j].x, &s->pts[j].y);
+        }
+        s->width = sel_snap[i].width * k;
+        s->erase_r = sel_snap[i].erase_r * k;
+        stroke_rebbox(s);
+    }
+    sel_changed = 1;
+}
+
+static int pt_in_lasso(float x, float y)
+{
+    int in = 0;
+    for (int i = 0, j = lasso_n - 1; i < lasso_n; j = i++) {
+        Pt a = lasso_pts[i], b = lasso_pts[j];
+        if ((a.y > y) != (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) in = !in;
+    }
+    return in;
+}
+
+/* the outline is closed: select what lies mostly inside it */
+static void select_finish(void)
+{
+    float lx0 = 1e9f, ly0 = 1e9f, lx1 = -1e9f, ly1 = -1e9f;
+    for (int i = 0; i < lasso_n; i++) {
+        if (lasso_pts[i].x < lx0) lx0 = lasso_pts[i].x;
+        if (lasso_pts[i].y < ly0) ly0 = lasso_pts[i].y;
+        if (lasso_pts[i].x > lx1) lx1 = lasso_pts[i].x;
+        if (lasso_pts[i].y > ly1) ly1 = lasso_pts[i].y;
+    }
+    Snap *sn = calloc((size_t)(nstrokes ? nstrokes : 1), sizeof(Snap));
+    int count = 0;
+    float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+    for (int i = 0; sn && lasso_n >= 3 && i < nstrokes; i++) {
+        Stroke *s = &strokes[i];
+        if (s->layer != lay_active || s->n < 1) continue;
+        if (s->maxx < lx0 || s->minx > lx1 || s->maxy < ly0 || s->miny > ly1) continue;
+        int step = s->n / 16 + 1, in = 0, tot = 0; /* a sample of its points is enough */
+        for (int k = 0; k < s->n; k += step) { tot++; in += pt_in_lasso(s->pts[k].x, s->pts[k].y); }
+        if (in == 0 || in * 2 < tot) continue;
+        Snap *q = &sn[count];
+        q->pts = malloc((size_t)s->n * sizeof(Pt));
+        if (!q->pts) break;
+        memcpy(q->pts, s->pts, (size_t)s->n * sizeof(Pt));
+        q->idx = i; q->n = s->n; q->width = s->width; q->erase_r = s->erase_r;
+        count++;
+        if (s->minx < bx0) bx0 = s->minx;
+        if (s->miny < by0) by0 = s->miny;
+        if (s->maxx > bx1) bx1 = s->maxx;
+        if (s->maxy > by1) by1 = s->maxy;
+    }
+    lasso_cancel();
+    if (count == 0) { free(sn); return; }
+    if (bx1 - bx0 < 1.0f) { bx0 -= 0.5f; bx1 += 0.5f; } /* a box needs some size to be grabbed and scaled */
+    if (by1 - by0 < 1.0f) { by0 -= 0.5f; by1 += 0.5f; }
+    sel_snap = sn;
+    nsel = count;
+    sel_q[0] = bx0; sel_q[1] = by0; sel_q[2] = bx1; sel_q[3] = by1;
+    sel_p[0][0] = bx0; sel_p[0][1] = by0; sel_p[1][0] = bx1; sel_p[1][1] = by0;
+    sel_p[2][0] = bx1; sel_p[2][1] = by1; sel_p[3][0] = bx0; sel_p[3][1] = by1;
+    sel_active = 1;
+    sel_distort = 0;
+    sel_grab = -1;
+    sel_dirty = sel_changed = 0;
+    printf("selected %d strokes\n", count);
+    fflush(stdout);
+}
+
+/* A: keep the transform */
+static void sel_commit(void)
+{
+    if (!sel_active) return;
+    if (sel_dirty) { sel_apply_points(); sel_dirty = 0; }
+    sel_active = 0;
+    xf_undo_clear();
+    if (sel_changed) {
+        page_resave();
+        xf_undo = sel_snap; /* kept so that undo can put it back once */
+        nxf_undo = nsel;
+        rerender_pending = 1;
+    } else {
+        snaps_free(sel_snap, nsel);
+    }
+    sel_snap = NULL;
+    nsel = 0;
+    need_present = 1;
+}
+
+/* B: put everything back */
+static void sel_cancel(void)
+{
+    if (!sel_active) return;
+    snaps_restore(sel_snap, nsel);
+    snaps_free(sel_snap, nsel);
+    sel_snap = NULL;
+    nsel = 0;
+    sel_active = 0;
+    sel_dirty = 0;
+    rerender_pending = 1;
+    need_present = 1;
+}
+
+/* undo of the last applied transform; returns 1 if there was one */
+static int xf_undo_do(void)
+{
+    if (!xf_undo) return 0;
+    snaps_restore(xf_undo, nxf_undo);
+    xf_undo_clear();
+    page_resave();
+    rerender_pending = 1;
+    return 1;
+}
+
+/* where the handles are on screen */
+static void sel_screen(float c[4][2], float knob[2])
+{
+    float mx = 0, my = 0;
+    for (int i = 0; i < 4; i++) {
+        c[i][0] = page_to_sx(sel_p[i][0]);
+        c[i][1] = page_to_sy(sel_p[i][1]);
+        mx += c[i][0] * 0.25f;
+        my += c[i][1] * 0.25f;
+    }
+    float tx = (c[0][0] + c[1][0]) * 0.5f, ty = (c[0][1] + c[1][1]) * 0.5f; /* middle of the top edge */
+    float dx = tx - mx, dy = ty - my, len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-3f) { dx = 0; dy = -1; len = 1; }
+    knob[0] = tx + dx / len * SEL_KNOB_PX;
+    knob[1] = ty + dy / len * SEL_KNOB_PX;
+}
+
+static int sel_hit(float x, float y)
+{
+    float c[4][2], knob[2];
+    sel_screen(c, knob);
+    float r2 = SEL_HIT_PX * SEL_HIT_PX;
+    for (int i = 0; i < 4; i++)
+        if ((c[i][0] - x) * (c[i][0] - x) + (c[i][1] - y) * (c[i][1] - y) < r2) return i;
+    if (!sel_distort) {
+        if ((knob[0] - x) * (knob[0] - x) + (knob[1] - y) * (knob[1] - y) < r2) return 8;
+        for (int i = 0; i < 4; i++) {
+            float ex = (c[i][0] + c[(i + 1) % 4][0]) * 0.5f, ey = (c[i][1] + c[(i + 1) % 4][1]) * 0.5f;
+            if ((ex - x) * (ex - x) + (ey - y) * (ey - y) < r2) return 4 + i;
+        }
+    }
+    int in = 0; /* inside the box: move */
+    for (int i = 0, j = 3; i < 4; j = i++)
+        if ((c[i][1] > y) != (c[j][1] > y) && x < (c[j][0] - c[i][0]) * (y - c[i][1]) / (c[j][1] - c[i][1]) + c[i][0]) in = !in;
+    return in ? 9 : -2;
+}
+
+/* split w into parts along u and v */
+static void sel_split(const float u[2], const float v[2], float wx, float wy, float *a, float *b)
+{
+    float det = u[0] * v[1] - u[1] * v[0];
+    if (fabsf(det) < 1e-9f) { *a = 0; *b = 0; return; }
+    *a = (wx * v[1] - wy * v[0]) / det;
+    *b = (u[0] * wy - u[1] * wx) / det;
+}
+
+static float sel_ratio(float now, float then)
+{
+    if (fabsf(then) < 1e-4f) return 1.0f;
+    float r = now / then;
+    if (fabsf(r) < 0.02f) r = r < 0 ? -0.02f : 0.02f; /* never squashed to nothing */
+    return r;
+}
+
+/* the pen while a selection is active */
+static void sel_pen(void)
+{
+    float px = sx_to_page(pen.sx), py = sy_to_page(pen.sy);
+    if (!pen.touching) { sel_grab = -1; return; }
+    if (sel_grab == -1) { /* the pen was just put down: what did it take hold of? */
+        sel_grab = sel_hit(pen.sx, pen.sy);
+        memcpy(sel_p0, sel_p, sizeof(sel_p));
+        sel_pen0[0] = px;
+        sel_pen0[1] = py;
+        return;
+    }
+    if (sel_grab == -2) return;
+    float dx = px - sel_pen0[0], dy = py - sel_pen0[1];
+    if (sel_grab == 9) {
+        for (int i = 0; i < 4; i++) { sel_p[i][0] = sel_p0[i][0] + dx; sel_p[i][1] = sel_p0[i][1] + dy; }
+    } else if (sel_grab == 8) {
+        float cx = 0, cy = 0;
+        for (int i = 0; i < 4; i++) { cx += sel_p0[i][0] * 0.25f; cy += sel_p0[i][1] * 0.25f; }
+        float ang = atan2f(py - cy, px - cx) - atan2f(sel_pen0[1] - cy, sel_pen0[0] - cx);
+        float co = cosf(ang), si = sinf(ang);
+        for (int i = 0; i < 4; i++) {
+            float rx = sel_p0[i][0] - cx, ry = sel_p0[i][1] - cy;
+            sel_p[i][0] = cx + rx * co - ry * si;
+            sel_p[i][1] = cy + rx * si + ry * co;
+        }
+    } else if (sel_grab < 4 && sel_distort) {
+        sel_p[sel_grab][0] = sel_p0[sel_grab][0] + dx;
+        sel_p[sel_grab][1] = sel_p0[sel_grab][1] + dy;
+    } else {
+        /* scale: along the box's own two directions, away from the opposite corner or edge */
+        float u[2] = { sel_p0[1][0] - sel_p0[0][0], sel_p0[1][1] - sel_p0[0][1] };
+        float v[2] = { sel_p0[3][0] - sel_p0[0][0], sel_p0[3][1] - sel_p0[0][1] };
+        float ax, ay, gx, gy, su = 1, sv = 1, a0, b0, a1, b1;
+        if (sel_grab < 4) {
+            int o = (sel_grab + 2) % 4;
+            ax = sel_p0[o][0]; ay = sel_p0[o][1];
+            gx = sel_p0[sel_grab][0]; gy = sel_p0[sel_grab][1];
+        } else {
+            int e = sel_grab - 4, o = (e + 2) % 4;
+            ax = (sel_p0[o][0] + sel_p0[(o + 1) % 4][0]) * 0.5f; ay = (sel_p0[o][1] + sel_p0[(o + 1) % 4][1]) * 0.5f;
+            gx = (sel_p0[e][0] + sel_p0[(e + 1) % 4][0]) * 0.5f; gy = (sel_p0[e][1] + sel_p0[(e + 1) % 4][1]) * 0.5f;
+        }
+        sel_split(u, v, gx - ax, gy - ay, &a0, &b0);
+        sel_split(u, v, gx + dx - ax, gy + dy - ay, &a1, &b1);
+        if (sel_grab < 4) { su = sel_ratio(a1, a0); sv = sel_ratio(b1, b0); }
+        else if ((sel_grab - 4) % 2 == 0) sv = sel_ratio(b1, b0); /* top or bottom edge: height only */
+        else su = sel_ratio(a1, a0);                              /* left or right edge: width only */
+        for (int i = 0; i < 4; i++) {
+            float a, b;
+            sel_split(u, v, sel_p0[i][0] - ax, sel_p0[i][1] - ay, &a, &b);
+            sel_p[i][0] = ax + su * a * u[0] + sv * b * v[0];
+            sel_p[i][1] = ay + su * a * u[1] + sv * b * v[1];
+        }
+    }
+    sel_dirty = 1;
+    need_present = 1;
+}
+
+/* choose what the pen does: 0 pen, 1 eraser, 2 lasso fill, 3 select */
+static void tool_set(int t)
 {
     stroke_finish();
+    sel_commit();
     lasso_cancel();
-    tool_lasso = 0;
-    tool_erase = !tool_erase;
+    tool_erase = (t == 1);
+    tool_lasso = (t == 2);
+    tool_select = (t == 3);
     if (pen.touching) pen_block = 1; /* a pen that is down must be lifted before it does the other thing */
 }
+
+static void lasso_toggle(void) { tool_set(tool_lasso ? 0 : 2); }
+static void select_toggle(void) { tool_set(tool_select ? 0 : 3); }
+static void tool_toggle(void) { tool_set(tool_erase ? 0 : 1); }
 
 enum { MODE_LIBRARY, MODE_BOOK, MODE_DRAW, MODE_TITLE };
 static int mode = MODE_LIBRARY;
@@ -1595,7 +1937,8 @@ static void pen_sample(void)
         return;
     }
     if (!lay_vis[lay_active]) { stroke_finish(); lasso_cancel(); return; } /* nothing can be drawn on a hidden layer */
-    if (tool_lasso) {
+    if (sel_active) { sel_pen(); return; }
+    if (tool_lasso || tool_select) {
         if (!pen.touching) { lasso_down = 0; return; } /* lifting the pen leaves the outline open */
         Pt pt = { sx_to_page(pen.sx), sy_to_page(pen.sy), 1 };
         if (lasso_n > 0) {
@@ -1604,7 +1947,8 @@ static void pen_sample(void)
             int at_start = sx * sx + sy * sy < LASSO_SNAP_PX * LASSO_SNAP_PX;
             if (!at_start) lasso_left = 1;
             else if (lasso_left && lasso_n >= 3) {
-                lasso_finish();
+                if (tool_select) select_finish();
+                else lasso_finish();
                 pen_block = 1; /* the pen must be lifted before the next outline starts */
                 return;
             }
@@ -2144,7 +2488,8 @@ static void page_open(int page)
     overview = 0;
     cur = NULL;
     tool_erase = 0; /* a page always opens with the pen */
-    tool_lasso = 0;
+    tool_lasso = tool_select = 0;
+    sel_active = 0;
     lasso_cancel();
     panel_open = 0;
     pen_block = pen.touching;
@@ -2157,6 +2502,7 @@ static void page_open(int page)
 static void page_leave(void)
 {
     stroke_finish();
+    sel_commit();
     redo_clear();
     job_drain();
     page_close();
@@ -2736,14 +3082,14 @@ static int shown_range;
  * black pen line while painting, black with a white eraser while erasing.
  */
 #define ICON_N 52
-static SDL_Texture *icon_tex[5]; /* pen, eraser, a blank one for the pen size, fineliner, lasso fill */
+static SDL_Texture *icon_tex[6]; /* pen, eraser, a blank one for the pen size, fineliner, lasso fill, select */
 
 static float cov(float d) { float c = 0.5f - d; return c < 0 ? 0 : c > 1 ? 1 : c; }
 
 static void icons_make(void)
 {
     static uint32_t px[ICON_N * ICON_N];
-    for (int t = 0; t < 5; t++) {
+    for (int t = 0; t < 6; t++) {
         for (int y = 0; y < ICON_N; y++)
             for (int x = 0; x < ICON_N; x++) {
                 float fx = x + 0.5f - ICON_N * 0.5f, fy = y + 0.5f - ICON_N * 0.5f;
@@ -2756,6 +3102,15 @@ static void icons_make(void)
                 float ink; /* how much of the "other" colour this pixel has */
                 if (t == 2) {
                     ink = 0;
+                } else if (t == 5) {
+                    /* select: a dashed frame with a handle at each corner */
+                    float bx = fabsf(fx) - 12.0f, by = fabsf(fy) - 10.0f;
+                    float bd = (bx > by ? bx : by);
+                    float dash = fmodf(fabsf(fx) + fabsf(fy) + 1.5f, 6.0f) < 3.6f ? 1.0f : 0.0f;
+                    float hx = fabsf(fabsf(fx) - 12.0f) - 3.0f, hy = fabsf(fabsf(fy) - 10.0f) - 3.0f;
+                    float handle = cov(hx > hy ? hx : hy);
+                    ink = cov(fabsf(bd) - 0.9f) * dash;
+                    if (handle > ink) ink = handle;
                 } else if (t == 4) {
                     /* lasso fill: a dashed loop, half of it filled */
                     float ex = fx / 15.0f, ey = (fy + 1.0f) / 11.0f;
@@ -3064,6 +3419,11 @@ static void draw_frame(float dt)
 {
     if (sticks_update(dt)) need_present = 1;
     pen_poll();
+    if (sel_dirty) { /* the box moved: move the ink with it (once per frame) and have the picture made afresh */
+        sel_apply_points();
+        sel_dirty = 0;
+        rerender_pending = 1;
+    }
 
     /* keep a sharp picture coming whenever the view is ahead of the canvas */
     if (job_active && job_poll()) need_present = 1;
@@ -3151,6 +3511,36 @@ static void draw_frame(float dt)
             SDL_RenderFillRect(ren, &dot);
         }
     }
+    if (sel_active) { /* the box, its handles, and what the buttons do */
+        float c[4][2], knob[2];
+        sel_screen(c, knob);
+        SDL_SetRenderDrawColor(ren, 40, 120, 255, 255);
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) % 4;
+            for (int o = 0; o < 2; o++)
+                SDL_RenderDrawLine(ren, (int)c[i][0] + o, (int)c[i][1] + o, (int)c[j][0] + o, (int)c[j][1] + o);
+        }
+        for (int i = 0; i < 4; i++) {
+            SDL_Rect q = { (int)c[i][0] - 7, (int)c[i][1] - 7, 15, 15 };
+            box(q.x, q.y, q.w, q.h, 255, 255, 255);
+            box(q.x + 2, q.y + 2, q.w - 4, q.h - 4, 40, 120, 255);
+        }
+        if (!sel_distort) {
+            for (int i = 0; i < 4; i++) {
+                int ex = (int)((c[i][0] + c[(i + 1) % 4][0]) * 0.5f), ey = (int)((c[i][1] + c[(i + 1) % 4][1]) * 0.5f);
+                box(ex - 5, ey - 5, 11, 11, 255, 255, 255);
+                box(ex - 3, ey - 3, 7, 7, 40, 120, 255);
+            }
+            SDL_SetRenderDrawColor(ren, 40, 120, 255, 255);
+            SDL_RenderDrawLine(ren, (int)((c[0][0] + c[1][0]) * 0.5f), (int)((c[0][1] + c[1][1]) * 0.5f), (int)knob[0], (int)knob[1]);
+            rbox((int)knob[0] - 9, (int)knob[1] - 9, 19, 19, 9, 255, 255, 255);
+            rbox((int)knob[0] - 6, (int)knob[1] - 6, 13, 13, 6, 40, 120, 255);
+        }
+        rbox(W / 2 - 330, H - 58, 660, 44, 12, 0, 0, 0);
+        text(font_small, sel_distort ? "DISTORT: drag the corners      A apply    B cancel    L2 scale"
+                                     : "Drag: move, scale, rotate      A apply    B cancel    L2 distort",
+             W / 2, H - 50, 1, (SDL_Color){ 235, 235, 235, 255 });
+    }
     static int lpanel_was;
     if (lpanel_open != lpanel_was) { lpanel_was = lpanel_open; need_present = 1; }
     if (lpanel_open) lpanel_draw();
@@ -3159,7 +3549,7 @@ static void draw_frame(float dt)
            four cross lines from the circle's edge to the screen borders,
            so the spot being drawn on stays uncovered */
         float cx = pen.sx, cy = pen.sy;
-        float r = tool_lasso ? 4.0f : tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom;
+        float r = (tool_lasso || tool_select) ? 4.0f : tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom;
         SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
         int seg = (int)(r * 0.8f) + 12;
         if (seg > 96) seg = 96;
@@ -3179,7 +3569,7 @@ static void draw_frame(float dt)
         if (iy + in < H - 1) SDL_RenderDrawLine(ren, ix, iy + in, ix, H - 1);
     }
     if (!icon_tex[0]) icons_make();
-    int icon = tool_lasso ? 4 : tool_erase ? 1 : pen_fine ? 3 : 0;
+    int icon = tool_select ? 5 : tool_lasso ? 4 : tool_erase ? 1 : pen_fine ? 3 : 0;
     char lname[48]; /* the layer being drawn on, by name; its icon is as wide as the name needs */
     layer_label(lay_active, lname, sizeof(lname));
     int lw = text_w(font_small, lname) + 28;
@@ -3240,6 +3630,15 @@ static int physical_button(int b)
 static void button(int b)
 {
     if (b == SDL_CONTROLLER_BUTTON_GUIDE) { quit_flag = 1; return; } /* MENU leaves the program */
+    if (mode == MODE_DRAW && sel_active) { /* a selection is being transformed */
+        if (b == SDL_CONTROLLER_BUTTON_A) sel_commit();
+        else if (b == SDL_CONTROLLER_BUTTON_B) sel_cancel();
+        else if (b == SDL_CONTROLLER_BUTTON_Y) tool_set(0);
+        else if (b == SDL_CONTROLLER_BUTTON_X) tool_set(2);
+        else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) tool_set(1);
+        need_present = 1;
+        return;
+    }
     if (mode == MODE_DRAW && panel_open) { panel_button(b); need_present = 1; return; }
     if (mode == MODE_DRAW && lpanel_open) { lpanel_button(b); need_present = 1; return; }
     if (mode == MODE_DRAW) {
@@ -3256,6 +3655,9 @@ static void button(int b)
             if (pen_opacity_i < 0) pen_opacity_i = 0;
             if (pen_opacity_i > PEN_OPACITIES - 1) pen_opacity_i = PEN_OPACITIES - 1;
             need_present = 1; /* like the size, it applies from the next stroke on */
+        } else if (b == SDL_CONTROLLER_BUTTON_Y) { /* select and transform on / off */
+            select_toggle();
+            need_present = 1;
         } else if (b == SDL_CONTROLLER_BUTTON_X) { /* lasso fill on / off */
             lasso_toggle();
             need_present = 1;
@@ -3286,6 +3688,7 @@ static void top_button(int which)
     printf("top button %d\n", which + 1);
     fflush(stdout);
     if (mode != MODE_DRAW) return;
+    sel_commit();
     if (overview) overview_cancel();
     if (which == 0) { /* colour panel */
         lpanel_open = 0;
@@ -3298,7 +3701,7 @@ static void top_button(int which)
 
 static void redo_button(void)
 {
-    if (mode != MODE_DRAW || panel_open || lpanel_open || overview) return;
+    if (mode != MODE_DRAW || panel_open || lpanel_open || overview || sel_active) return;
     redo();
     need_present = 1;
 }
@@ -3307,6 +3710,12 @@ static void redo_button(void)
 static void fineliner_toggle(void)
 {
     if (mode != MODE_DRAW) return;
+    if (sel_active) { /* with a selection, the same button switches between scaling and distorting */
+        sel_distort = !sel_distort;
+        sel_grab = -1;
+        need_present = 1;
+        return;
+    }
     stroke_finish();
     pen_fine = !pen_fine;
     printf("pen: %s\n", pen_fine ? "fineliner" : "pressure sensitive");
@@ -3330,8 +3739,30 @@ static void script_step(void)
     case 'F': fineliner_toggle(); break;
     case 'C': top_button(0); break;
     case 'G': top_button(1); break;
+    case 't': /* turn, enlarge and shift the selection box */
+    case 'd': /* pull one corner of it away */
+        if (mode == MODE_DRAW && sel_active) {
+            if (c == 'd') { sel_p[2][0] += 30; sel_p[2][1] += 45; }
+            else {
+                float cx = 0, cy = 0, co = cosf(0.5f) * 0.7f, si = sinf(0.5f) * 0.7f;
+                for (int i = 0; i < 4; i++) { cx += sel_p[i][0] * 0.25f; cy += sel_p[i][1] * 0.25f; }
+                for (int i = 0; i < 4; i++) {
+                    float rx = sel_p[i][0] - cx, ry = sel_p[i][1] - cy;
+                    sel_p[i][0] = cx + rx * co - ry * si + 5;
+                    sel_p[i][1] = cy + rx * si + ry * co + 95;
+                }
+            }
+            sel_dirty = 1;
+        }
+        break;
     case 'O': /* a lasso outline: a wobbly blob, further down each time */
-        if (mode == MODE_DRAW && tool_lasso) {
+        if (mode == MODE_DRAW && tool_select) { /* an outline around the upper part of the page */
+            for (int i = 0; i < 60; i++) {
+                float t = i / 60.0f * 6.2831853f;
+                lasso_add((Pt){ 105 + 85 * cosf(t), 95 + 62 * sinf(t), 1 });
+            }
+            select_finish();
+        } else if (mode == MODE_DRAW && tool_lasso) {
             static int ok;
             for (int i = 0; i < 120; i++) {
                 float t = i / 120.0f * 6.2831853f, r = 32 + 9 * sinf(t * 5);
