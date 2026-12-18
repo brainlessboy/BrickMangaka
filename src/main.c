@@ -133,8 +133,9 @@ static void strokes_clear(void)
 #define MAX_RUNS 8                  /* pictures shared by object layers that follow each other in the stack */
 #define MAX_BUFS (MAX_LAYERS + MAX_RUNS)
 /* what a layer is: ink to draw on, or one object that is edited by its handles */
-enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT };
+enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE };
 #define OBJ_TEXT_MAX 160
+#define LETTER_FONTS 6              /* choices of lettering: two fonts, each regular, bold and italic */
 #define MAX_FRAMES 24
 typedef struct {
     float x0, y0, x1, y1;   /* its box on the page, mm (bubble, text, effect) */
@@ -176,6 +177,7 @@ static void panels_default(Obj *o)
 }
 static int lay_type[MAX_LAYERS];    /* by number */
 static Obj lay_obj[MAX_LAYERS];     /* by number: the object of an object layer */
+static float lay_text_h[MAX_LAYERS], lay_text_w[MAX_LAYERS]; /* by number: how high and wide a text layer's text is, in mm, as last drawn */
 static int lay_n = 1;               /* how many layers the page has */
 static int lay_order[MAX_LAYERS];   /* their numbers, from the bottom one to the top one */
 static int lay_vis[MAX_LAYERS];     /* by number: shown or hidden */
@@ -301,7 +303,7 @@ static void page_load(int book, int page)
                 if (fread(&o, 1, take, f) != take) break;
                 while (rest > 0 && fgetc(f) != EOF) rest--;
                 if (rest > 0) break;
-                if (h[0] < MAX_LAYERS && h[1] >= OT_PANELS && h[1] <= OT_EFFECT) {
+                if (h[0] < MAX_LAYERS && h[1] >= OT_PANELS && h[1] <= OT_GUIDE) {
                     float *fl[] = { &o.x0, &o.y0, &o.x1, &o.y1, &o.tx, &o.ty, &o.line, &o.size, &o.gap,
                                     &o.tail, &o.tdx, &o.tdy, &o.rot, &o.oline, &o.tone, &o.tdens, &o.otone, &o.otdens };
                     for (int i = 0; i < 18; i++)
@@ -316,12 +318,18 @@ static void page_load(int book, int page)
                     o.size = o.size < 0.5f ? 0.5f : o.size > 40 ? 40 : o.size;
                     o.gap = o.gap < 0 ? 0 : o.gap > 0.95f ? 0.95f : o.gap;
                     o.text[OBJ_TEXT_MAX - 1] = 0;
-                    if (o.font < 0 || o.font > 2) o.font = 0;
+                    if (o.font < 0 || o.font >= LETTER_FONTS) o.font = 0;
                     if (o.nfr < 0 || o.nfr > MAX_FRAMES) o.nfr = 0;
                     for (int i = 0; i < o.nfr; i++) {
                         if (o.fr[i].n < 0 || o.fr[i].n > 8) o.fr[i].n = 0;
                         for (int k = 0; k < 16; k++)
                             if (!isfinite(o.fr[i].xy[k])) o.fr[i].n = 0;
+                    }
+                    if (h[1] == OT_GUIDE) { /* the second and third vanishing point are kept where panels keep their tape */
+                        o.nfr = 0;
+                        for (int k = 0; k < 4; k++)
+                            if (!isfinite(o.fr[0].xy[k])) o.fr[0].xy[k] = 0;
+                        if (o.style < 0 || o.style > 4) o.style = 0;
                     }
                     if (h[1] == OT_PANELS) {
                         int tape = o.nfr > 0;
@@ -1233,7 +1241,13 @@ static void seg_push(Pt a, Pt b, const Stroke *st, int sid)
  * layers that follow each other in the stack share one picture.
  */
 static char font_path[256];
-static char letter_font[3][256]; /* the lettering font of bubbles and texts: regular, bold, italic */
+/* the lettering of bubbles and texts: two fonts, each regular, bold and italic. A choice is font * 3 + style */
+static char letter_font[LETTER_FONTS][256];
+/* the files they come from. Where a font has no file for a style, the style is made from the regular one */
+static const char *letter_file[LETTER_FONTS] = { "BubbleSans.otf", "BubbleSans.otf", "BubbleSans.otf",
+                                                 "Bangers.ttf", "Bangers.ttf", "Bangers.ttf" };
+/* is the slant of this choice still to be made (1), or does its file have it (0)? */
+static int letter_lean(int style) { return style % 3 == 2 && style >= 0 && style < LETTER_FONTS && !strstr(letter_file[style], "_ital"); }
 static int osid;           /* numbers the pieces that are laid down as one */
 
 static Seg *oseg_new(uint32_t color)
@@ -1344,17 +1358,18 @@ static TTF_Font *font_at(int style, int px)
     static struct { int px; TTF_Font *f; unsigned used; } c[8];
     static unsigned tick;
     int k = 0;
-    if (style < 0 || style > 2 || !letter_font[style][0]) style = 0;
+    if (style < 0 || style >= LETTER_FONTS || !letter_font[style][0]) style = 0;
     const char *path = letter_font[style][0] ? letter_font[style] : font_path;
     if (!path[0]) return NULL;
-    px = px * 4 + style; /* what is kept open is told apart by size and style together */
+    px = px * 8 + style; /* what is kept open is told apart by size and style together */
     for (int i = 0; i < 8; i++) {
         if (c[i].f && c[i].px == px) { c[i].used = ++tick; return c[i].f; }
         if (!c[i].f) k = i;
         else if (c[k].f && c[i].used < c[k].used) k = i;
     }
     if (c[k].f) TTF_CloseFont(c[k].f);
-    c[k].f = TTF_OpenFont(path, px / 4);
+    c[k].f = TTF_OpenFont(path, px / 8);
+    if (c[k].f) TTF_SetFontStyle(c[k].f, style % 3 == 1 ? TTF_STYLE_BOLD : letter_lean(style) ? TTF_STYLE_ITALIC : TTF_STYLE_NORMAL);
     c[k].px = px;
     c[k].used = ++tick;
     return c[k].f;
@@ -1376,11 +1391,11 @@ typedef struct {
     float asc, desc, skip; /* above and below the line the letters stand on, and from line to line, in heights of the text */
     struct { int cp, have, glyph, adv, nv; stbtt_vertex *v; } g[VG_KEEP];
 } VFont;
-static VFont vfont[3];
+static VFont vfont[LETTER_FONTS];
 
 static VFont *vfont_get(int style)
 {
-    if (style < 0 || style > 2 || !letter_font[style][0]) style = 0;
+    if (style < 0 || style >= LETTER_FONTS || !letter_font[style][0]) style = 0;
     const char *path = letter_font[style][0] ? letter_font[style] : font_path;
     VFont *f = &vfont[style];
     if (!f->tried) {
@@ -1584,19 +1599,26 @@ static void vt_stroke(float r, uint32_t color, int sid)
  * are filled with that tone (on white) instead of solid colour, and with
  * otone so is the outline.
  */
-static void oseg_text(const char *t, float cx, float cy, float maxw, float size, uint32_t color, float rot, int style,
-                      float ow, uint32_t ocolor, float tone, float tdens, float otone, float otdens)
+static float oseg_text_w; /* the widest line of the text last laid out, in mm (a word longer than the box sticks out of it) */
+static float oseg_text(const char *t, float cx, float cy, float maxw, float size, uint32_t color, float rot, int style,
+                       float ow, uint32_t ocolor, float tone, float tdens, float otone, float otdens)
 {
     char lines[TEXT_LINES][OBJ_TEXT_MAX];
     float lw[TEXT_LINES];
-    if (!t[0]) return;
+    oseg_text_w = 0;
+    if (!t[0]) return 0;
     VFont *f = vfont_get(style);
     int nl = f ? text_layout(t, size, maxw, lines, lw, style) : 0;
-    if (!nl || size * rv.zoom < 4) return; /* too small to read: left out */
+    if (!nl) return 0;
+    for (int i = 0; i < nl; i++)
+        if (lw[i] > oseg_text_w) oseg_text_w = lw[i];
     float skip = f->skip * size, k = f->em * size; /* mm from line to line, and per unit of the font */
+    if (size * rv.zoom < 4) return nl * skip; /* too small to read: left out */
     int turned = fabsf(rot) > 0.001f;
     float co = turned ? cosf(rot) : 1.0f, si = turned ? sinf(rot) : 0.0f;
     if (ow > 0 && ow * rv.zoom < 1) ow = 1 / rv.zoom; /* an outline is at least a pixel */
+    int lean = letter_lean(style);
+    float bw = style % 3 == 1 ? size * (style >= 3 ? 0.015f : 0.035f) : 0; /* the second font is heavy as it is */ /* the font has one weight; bold is made by fattening it */
     /* laid down one over the other: the outline, white under a tone, then the letters themselves */
     struct { int line; uint32_t color; int toned; } pass[4];
     int npass = 0;
@@ -1624,9 +1646,13 @@ static void oseg_text(const char *t, float cx, float cy, float maxw, float size,
                 if (nv > 0) { /* font units (v upwards) to the page: scaled, set on the line, turned about the middle */
                     vt_m[0] = k * co; vt_m[1] = k * si;  vt_m[2] = cx + pen * co - base * si;
                     vt_m[3] = k * si; vt_m[4] = -k * co; vt_m[5] = cy + pen * si + base * co;
+                    if (lean) { vt_m[1] += vt_m[0] * 0.21f; vt_m[4] += vt_m[3] * 0.21f; } /* italic: the letters lean */
                     vt_shape(v, nv, k * rv.zoom);
-                    if (pass[ps].line) vt_stroke(ow, pass[ps].color, sid);
-                    else vt_fill(pass[ps].color, sid);
+                    if (pass[ps].line) vt_stroke(ow + bw, pass[ps].color, sid);
+                    else {
+                        vt_fill(pass[ps].color, sid);
+                        if (bw > 0) vt_stroke(bw, pass[ps].color, sid); /* bold: the letters are fattened all round */
+                    }
                 }
                 pen += adv * k;
             }
@@ -1636,6 +1662,7 @@ static void oseg_text(const char *t, float cx, float cy, float maxw, float size,
             else seg_tone(&segs[i], otone, otdens, cy - nl * skip * 0.5f, cy + nl * skip * 0.5f);
         }
     }
+    return nl * skip;
 }
 
 static uint32_t orng;
@@ -1793,6 +1820,122 @@ static void effect_segs(const Obj *o)
     }
 }
 
+/*
+ * Perspective helpers: lines to draw along. Like every object they are part
+ * of the picture (and of an export) for as long as their layer is shown.
+ *   style 0  one point: lines to a vanishing point, and the horizon through it
+ *   style 1  two point: two vanishing points; the horizon runs through both
+ *   style 2  three point: a third one above or below
+ *   style 3  spheric: the curved lines of a fisheye view, in the oval the box holds
+ *   style 4  grid: squares of a set size
+ * The first vanishing point is the knob (tx, ty); the second and third are
+ * kept in fr[0].xy. All lines end at the box.
+ */
+static int guide_vps(const Obj *o) { return o->style == 0 ? 1 : o->style == 1 ? 2 : o->style == 2 ? 3 : 0; }
+
+static void guide_vp(const Obj *o, int i, float *x, float *y)
+{
+    if (i == 0) { *x = o->tx; *y = o->ty; }
+    else { *x = o->fr[0].xy[2 * (i - 1)]; *y = o->fr[0].xy[2 * (i - 1) + 1]; }
+}
+
+/* where the vanishing points stand when a kind is chosen */
+static void guide_place(Obj *o)
+{
+    float cx = (o->x0 + o->x1) * 0.5f, cy = (o->y0 + o->y1) * 0.5f, b = fabsf(o->y1 - o->y0) * 0.5f;
+    float xl = o->x0 < o->x1 ? o->x0 : o->x1, xr = o->x0 < o->x1 ? o->x1 : o->x0;
+    if (o->style == 0) { o->tx = cx; o->ty = cy; return; }
+    o->tx = xl; o->ty = cy - (o->style == 2 ? b * 0.4f : 0);
+    o->fr[0].xy[0] = xr; o->fr[0].xy[1] = o->ty;
+    o->fr[0].xy[2] = cx; o->fr[0].xy[3] = cy + b * 1.6f;
+}
+
+/* n lines from a vanishing point, spread evenly over the box (all round, if the point lies in it) */
+static void guide_rays(const Obj *o, float vx, float vy, int n, float hw, uint32_t color)
+{
+    float xl = o->x0 < o->x1 ? o->x0 : o->x1, xr = o->x0 < o->x1 ? o->x1 : o->x0;
+    float yt = o->y0 < o->y1 ? o->y0 : o->y1, yb = o->y0 < o->y1 ? o->y1 : o->y0;
+    int inside = vx > xl && vx < xr && vy > yt && vy < yb, sid = ++osid;
+    float from = 0, to = 6.2831853f;
+    if (!inside) { /* the angles between which the box is seen from the point */
+        float mid = atan2f((yt + yb) * 0.5f - vy, (xl + xr) * 0.5f - vx), lo = 0, hi = 0;
+        for (int c = 0; c < 4; c++) {
+            float d = atan2f(((c & 2) ? yb : yt) - vy, ((c & 1) ? xr : xl) - vx) - mid;
+            while (d > 3.14159265f) d -= 6.2831853f;
+            while (d < -3.14159265f) d += 6.2831853f;
+            if (d < lo) lo = d;
+            if (d > hi) hi = d;
+        }
+        from = mid + lo; to = mid + hi;
+    }
+    for (int i = 0; i < n; i++) {
+        float th = inside ? from + (to - from) * i / n : from + (to - from) * (i + 0.5f) / n;
+        float dx = cosf(th), dy = sinf(th), t0 = 0, t1 = 1e6f;
+        if (!box_clip(vx, vy, dx, dy, o, &t0, &t1)) continue;
+        oseg_line(vx + dx * t0, vy + dy * t0, hw, vx + dx * t1, vy + dy * t1, hw, color, sid);
+    }
+}
+
+static void guide_segs(const Obj *o)
+{
+    static const uint32_t cols[3][4] = { { 0x2f7fff, 0xe0403a, 0x2fa84f, 0x808080 },   /* each point its own colour */
+                                         { 0x2f7fff, 0x2f7fff, 0x2f7fff, 0x2f7fff },
+                                         { 0x000000, 0x000000, 0x000000, 0x000000 } };
+    const uint32_t *col = cols[o->look >= 0 && o->look < 3 ? o->look : 0];
+    float cx, cy, a, b, hw = o->line * 0.5f;
+    obj_box(o, &cx, &cy, &a, &b);
+    int N = o->count < 4 ? 4 : o->count > 128 ? 128 : o->count, nv = guide_vps(o);
+    if (nv > 0) {
+        /* the horizon: level through the one point, or through the first two */
+        float hx = 1, hy = 0, t0 = -1e6f, t1 = 1e6f;
+        if (nv >= 2) {
+            hx = o->fr[0].xy[0] - o->tx; hy = o->fr[0].xy[1] - o->ty;
+            float l = sqrtf(hx * hx + hy * hy);
+            if (l < 0.01f) { hx = 1; hy = 0; } else { hx /= l; hy /= l; }
+        }
+        if (box_clip(o->tx, o->ty, hx, hy, o, &t0, &t1))
+            oseg_line(o->tx + hx * t0, o->ty + hy * t0, hw * 1.8f, o->tx + hx * t1, o->ty + hy * t1, hw * 1.8f, col[3], ++osid);
+        for (int i = 0; i < nv; i++) {
+            float vx, vy;
+            guide_vp(o, i, &vx, &vy);
+            guide_rays(o, vx, vy, N, hw, col[i]);
+        }
+        return;
+    }
+    if (o->style == 4) { /* a grid, counted from the box's top left corner; the box itself closes it */
+        float sp = o->size < 1 ? 1 : o->size;
+        int sid = ++osid;
+        for (float x = cx - a; x <= cx + a + 0.01f; x += sp) oseg_line(x, cy - b, hw, x, cy + b, hw, col[0], sid);
+        for (float y = cy - b; y <= cy + b + 0.01f; y += sp) oseg_line(cx - a, y, hw, cx + a, y, hw, col[0], sid);
+        oseg_line(cx + a, cy - b, hw, cx + a, cy + b, hw, col[0], sid);
+        oseg_line(cx - a, cy + b, hw, cx + a, cy + b, hw, col[0], sid);
+        return;
+    }
+    /* spheric: curves from top to bottom and from side to side, as on a globe seen head on, and lines to the middle */
+    enum { STEPS = 32 };
+    int n = N / 4 < 3 ? 3 : N / 4, sid1 = ++osid, sid2 = ++osid, sid3 = ++osid, sid4 = ++osid;
+    for (int fam = 0; fam < 2; fam++)
+        for (int i = -n; i <= n; i++) {
+            float sg = (float)i / (n + 1), c = fabsf(sg) > 1e-4f ? (sg * sg - 1) / (2 * sg) : 0, R = fabsf(sg - c);
+            float px = 0, py = 0;
+            for (int k = 0; k <= STEPS; k++) {
+                float v = -1.0f + 2.0f * k / STEPS, u = 0;
+                if (fabsf(sg) > 1e-4f) { float q = R * R - v * v; u = c + (sg > 0 ? 1 : -1) * sqrtf(q > 0 ? q : 0); }
+                float x = cx + a * (fam ? v : u), y = cy + b * (fam ? u : v);
+                if (k) oseg_line(px, py, hw, x, y, hw, col[fam], fam ? sid2 : sid1);
+                px = x; py = y;
+            }
+        }
+    for (int i = 0; i < 2 * n + 2; i++) { /* to the middle */
+        float th = (i + 0.5f) * 6.2831853f / (2 * n + 2);
+        oseg_line(cx, cy, hw, cx + a * cosf(th), cy + b * sinf(th), hw, col[2], sid3);
+    }
+    for (int k = 0; k < 96; k++) { /* the oval round it */
+        float t0 = k * 6.2831853f / 96, t1 = (k + 1) * 6.2831853f / 96;
+        oseg_line(cx + a * cosf(t0), cy + b * sinf(t0), hw * 1.8f, cx + a * cosf(t1), cy + b * sinf(t1), hw * 1.8f, col[3], sid4);
+    }
+}
+
 /* the pieces of one object layer */
 static void obj_segs(int id)
 {
@@ -1831,8 +1974,12 @@ static void obj_segs(int id)
                   o->look ? 0xffffff : 0x000000, o->rot, o->font, 0, 0, 0, 0, 0, 0);
         break;
     }
-    case OT_TEXT: oseg_text(o->text, cx, cy, 2 * a, o->size, o->color, o->rot, o->font, o->oline, o->ocolor, o->tone, o->tdens, o->otone, o->otdens); break;
+    case OT_TEXT: /* how high the text came out is kept: its frame is drawn that high */
+        lay_text_h[id] = oseg_text(o->text, cx, cy, 2 * a, o->size, o->color, o->rot, o->font, o->oline, o->ocolor, o->tone, o->tdens, o->otone, o->otdens);
+        lay_text_w[id] = oseg_text_w;
+        break;
     case OT_EFFECT: effect_segs(o); break;
+    case OT_GUIDE: guide_segs(o); break;
     default: break;
     }
 }
@@ -2234,9 +2381,12 @@ static void redo_clear(void)
     nredo = 0;
 }
 
+static void whole_end(void);
+
 /* the stroke in progress is complete: save it */
 static void stroke_finish(void)
 {
+    whole_end(); /* lines taken away with the eraser are now gone from the file too */
     if (cur) {
         page_append(cur);
         live_commit();
@@ -2248,6 +2398,7 @@ static void stroke_finish(void)
 }
 
 static int xf_undo_do(void);
+static int whole_undo(void);
 static int obj_undo(void);
 static void obj_pen(void);
 static void obj_reset(void);
@@ -2259,6 +2410,7 @@ static void undo(void)
     if (pen.touching) pen_block = 1;
     if (lay_type[lay_active]) { obj_undo(); return; } /* on an object layer, undo takes back the last change to an object */
     if (xf_undo_do()) return; /* the last thing done was a transform */
+    if (whole_undo()) return; /* the last thing done was taking lines away with the eraser */
     if (nstrokes == 0 || strokes[nstrokes - 1].file_off < 4) return;
     if (nredo == capredo) {
         capredo = capredo ? capredo * 2 : 64;
@@ -2886,6 +3038,130 @@ static void sel_pen(void)
     need_present = 1;
 }
 
+/*
+ * The eraser's second way of working: instead of rubbing, it takes away
+ * every line or filled shape it touches, whole. They leave the list of
+ * strokes, so nothing of them stays under later ink. Only the ink of the
+ * layer being drawn on is taken, not eraser lines.
+ *
+ * What one press of the pen took away is kept as one step, with the place
+ * each stroke had in the list, so that undo can put it all back. A step
+ * remembers how many strokes there were after it: undo knows by that number
+ * whether the step was the last thing done.
+ */
+static int erase_whole; /* 1 = the eraser takes whole strokes */
+typedef struct { int idx; Stroke s; } Gone;
+typedef struct { Gone *g; int n, cap, after; } GoneStep;
+#define GONE_STEPS 64
+static GoneStep gone[GONE_STEPS];
+static int ngone, gone_open;
+
+static void gone_free(GoneStep *st)
+{
+    for (int i = 0; i < st->n; i++) free(st->g[i].s.pts);
+    free(st->g);
+    memset(st, 0, sizeof(*st));
+}
+
+static void gone_clear(void)
+{
+    for (int i = 0; i < ngone; i++) gone_free(&gone[i]);
+    ngone = 0;
+    gone_open = 0;
+}
+
+/* does a circle (mm) touch this stroke's ink? */
+static int whole_hit(const Stroke *s, float x, float y, float r)
+{
+    if (x + r < s->minx || x - r > s->maxx || y + r < s->miny || y - r > s->maxy) return 0;
+    if (s->fill) { /* a filled shape: inside its outline (any number of times round), or on its edge */
+        int wind = 0;
+        for (int i = 0, j = s->n - 1; i < s->n; j = i++) {
+            const Pt *a = &s->pts[j], *b = &s->pts[i];
+            float cross = (b->x - a->x) * (y - a->y) - (x - a->x) * (b->y - a->y);
+            if (a->y <= y) { if (b->y > y && cross > 0) wind++; }
+            else if (b->y <= y && cross < 0) wind--;
+        }
+        if (wind) return 1;
+    }
+    for (int i = 0; i < s->n; i++) {
+        const Pt *a = &s->pts[i ? i - 1 : (s->fill ? s->n - 1 : 0)], *b = &s->pts[i];
+        float dx = b->x - a->x, dy = b->y - a->y, l2 = dx * dx + dy * dy;
+        float u = l2 > 1e-9f ? ((x - a->x) * dx + (y - a->y) * dy) / l2 : 0;
+        u = u < 0 ? 0 : u > 1 ? 1 : u;
+        float ex = x - (a->x + u * dx), ey = y - (a->y + u * dy);
+        float reach = r + (s->fill ? 0 : stroke_radius_mm(s, a->p + u * (b->p - a->p)));
+        if (ex * ex + ey * ey < reach * reach) return 1;
+    }
+    return 0;
+}
+
+/* the eraser is at this place of the page: whatever ink of the layer it touches goes */
+static void whole_at(float x, float y)
+{
+    float r = ERASER_R_PX / zoom;
+    for (int i = nstrokes - 1; i >= 0; i--) {
+        Stroke *s = &strokes[i];
+        if (s->layer != lay_active || s->erase_r > 0 || s->n <= 0 || !whole_hit(s, x, y, r)) continue;
+        job_drain(); /* the picture being made in the background reads the list: it must be done first */
+        s = &strokes[i];
+        if (!gone_open) {
+            redo_clear();
+            if (ngone == GONE_STEPS) { /* the oldest step can no longer be undone */
+                gone_free(&gone[0]);
+                memmove(gone, gone + 1, (GONE_STEPS - 1) * sizeof(GoneStep));
+                ngone--;
+            }
+            memset(&gone[ngone++], 0, sizeof(GoneStep));
+            gone_open = 1;
+        }
+        GoneStep *st = &gone[ngone - 1];
+        if (st->n == st->cap) {
+            st->cap = st->cap ? st->cap * 2 : 16;
+            st->g = realloc(st->g, (size_t)st->cap * sizeof(Gone));
+            if (!st->g) { fprintf(stderr, "out of memory\n"); exit(1); }
+        }
+        st->g[st->n].idx = i;
+        st->g[st->n++].s = *s; /* its points go along */
+        memmove(s, s + 1, (size_t)(nstrokes - 1 - i) * sizeof(Stroke)); /* the others keep their order */
+        nstrokes--;
+        rerender_pending = 1;
+        need_present = 1;
+    }
+}
+
+/* the pen was lifted (or something else begins): the page file is written without what was taken */
+static void whole_end(void)
+{
+    if (!gone_open) return;
+    gone_open = 0;
+    gone[ngone - 1].after = nstrokes;
+    printf("eraser: %d strokes taken away\n", gone[ngone - 1].n);
+    job_drain();
+    page_resave();
+}
+
+/* undo: if taking lines away was the last thing done, they come back where they were. Returns 0 if it was not */
+static int whole_undo(void)
+{
+    if (!ngone || gone[ngone - 1].after != nstrokes) return 0;
+    GoneStep *st = &gone[ngone - 1];
+    job_drain();
+    for (int k = st->n - 1; k >= 0; k--) { /* the last one taken goes back first, so every place is right again */
+        int idx = st->g[k].idx;
+        stroke_begin(); /* room for one more at the end */
+        memmove(&strokes[idx + 1], &strokes[idx], (size_t)(nstrokes - 1 - idx) * sizeof(Stroke));
+        strokes[idx] = st->g[k].s;
+    }
+    st->n = 0; /* the points belong to the list again */
+    gone_free(st);
+    ngone--;
+    page_resave();
+    rerender_pending = 1;
+    need_present = 1;
+    return 1;
+}
+
 /* choose what the pen does: 0 pen, 1 eraser, 2 lasso fill, 3 select */
 static void tool_set(int t)
 {
@@ -2971,6 +3247,22 @@ static void pen_sample(void)
             view_clamp();
             overview = 0;
             pen_block = 1; /* this press picked the position; it must not also draw */
+        }
+        return;
+    }
+    if (tool_erase && erase_whole) { /* the eraser that takes whole strokes, all along the way the pen goes */
+        static int down;
+        static float lx, ly;
+        if (pen.touching && pen.p > 0) {
+            if (!down) { lx = pen.sx; ly = pen.sy; }
+            float dx = pen.sx - lx, dy = pen.sy - ly;
+            int steps = (int)(sqrtf(dx * dx + dy * dy) / ERASER_R_PX) + 1;
+            for (int i = 1; i <= steps; i++) whole_at(sx_to_page(lx + dx * i / steps), sy_to_page(ly + dy * i / steps));
+            lx = pen.sx; ly = pen.sy;
+            down = 1;
+        } else {
+            down = 0;
+            whole_end();
         }
         return;
     }
@@ -3516,6 +3808,7 @@ static void page_leave(void)
     stroke_finish();
     sel_commit();
     redo_clear();
+    gone_clear();
     job_drain();
     page_close();
     printf("close book %d page %d: %d strokes\n", cur_book, cur_page, nstrokes);
@@ -3642,6 +3935,8 @@ static int ed_font;
 static const float ed_sizes[] = { 2, 2.5f, 3, 3.5f, 4, 5, 6, 8, 10, 12, 16, 20, 24, 28 };
 #define ED_SIZES ((int)(sizeof(ed_sizes) / sizeof(ed_sizes[0])))
 static const char *ed_font_name[3] = { "REGULAR", "BOLD", "ITALIC" };
+static const char *letter_font_name[LETTER_FONTS] = { "BUBBLE SANS", "BUBBLE SANS BOLD", "BUBBLE SANS ITALIC",
+                                                      "BANGERS", "BANGERS BOLD", "BANGERS ITALIC" };
 
 static SDL_Rect ed_rect(int i) /* 0 smaller, 1 the size, 2 larger, 3..5 the styles */
 {
@@ -3779,7 +4074,7 @@ static void kb_tap(float x, float y)
         if (x < q.x || x >= q.x + q.w || y < q.y || y >= q.y + q.h) continue;
         if (i == 0) ed_size_step(-1);
         else if (i == 2) ed_size_step(1);
-        else if (i >= 3) ed_font = i - 3;
+        else if (i >= 3) ed_font = ed_font / 3 * 3 + (i - 3); /* the style, in the font it is in */
         ui_dirty = 1;
         return;
     }
@@ -3815,7 +4110,7 @@ static void title_button(int b)
     case SDL_CONTROLLER_BUTTON_B: if (n > 0) title_buf[n - 1] = 0; break;
     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: if (title_obj) ed_size_step(-1); break;
     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: if (title_obj) ed_size_step(1); break;
-    case SDL_CONTROLLER_BUTTON_X: if (title_obj) ed_font = (ed_font + 1) % 3; break;
+    case SDL_CONTROLLER_BUTTON_X: if (title_obj) ed_font = (ed_font + 1) % LETTER_FONTS; break; /* through both fonts and their styles */
     case SDL_CONTROLLER_BUTTON_Y:
     case SDL_CONTROLLER_BUTTON_START: title_done(); break;
     default: break;
@@ -5052,7 +5347,7 @@ static void title_draw(void)
         }
         for (int i = 0; i < 6; i++) {
             SDL_Rect q = ed_rect(i);
-            int on = (i >= 3 && ed_font == i - 3);
+            int on = (i >= 3 && ed_font % 3 == i - 3);
             char lb[24];
             if (i == 0) snprintf(lb, sizeof(lb), "SMALLER");
             else if (i == 1) snprintf(lb, sizeof(lb), "%g mm", ed_size);
@@ -5252,14 +5547,14 @@ static int shown_range;
  * black pen line while painting, black with a white eraser while erasing.
  */
 #define ICON_N 52
-static SDL_Texture *icon_tex[6]; /* pen, eraser, a blank one for the pen size, fineliner, lasso fill, select */
+static SDL_Texture *icon_tex[7]; /* pen, eraser, a blank one for the pen size, fineliner, lasso fill, select, eraser taking whole strokes */
 
 static float cov(float d) { float c = 0.5f - d; return c < 0 ? 0 : c > 1 ? 1 : c; }
 
 static void icons_make(void)
 {
     static uint32_t px[ICON_N * ICON_N];
-    for (int t = 0; t < 6; t++) {
+    for (int t = 0; t < 7; t++) {
         for (int y = 0; y < ICON_N; y++)
             for (int x = 0; x < ICON_N; x++) {
                 float fx = x + 0.5f - ICON_N * 0.5f, fy = y + 0.5f - ICON_N * 0.5f;
@@ -5291,6 +5586,13 @@ static void icons_make(void)
                     float inside = cov((rr2 - 0.72f) * 12.0f) * cov(fx + fy * 0.6f);
                     ink = cov(ring) * dash;
                     if (inside > ink) ink = inside;
+                } else if (t == 6) {
+                    /* the eraser that takes whole strokes: a drawn line, crossed out */
+                    float wave = fabsf(fy - 6.0f * sinf(fx / 4.5f)) * 0.75f - 1.2f;
+                    float a = fabsf(fx - fy) * 0.70710678f, b = fabsf(fx + fy) * 0.70710678f;
+                    float cross = (a < b ? a : b) - 2.3f, far = (a > b ? a : b) - 13.0f;
+                    ink = fabsf(fx) < 16.0f ? cov(wave) : 0;
+                    if (cov(cross > far ? cross : far) > ink) ink = cov(cross > far ? cross : far);
                 } else if (t == 0 || t == 3) {
                     /* fineliner: an even, straight line. pen: a line from thick to thin, bottom left to top right */
                     float ax = -11, ay = 11, bx = 12, by = -12, ra = t == 3 ? 2.0f : 4.2f, rb = t == 3 ? 2.0f : 0.9f;
@@ -5311,7 +5613,7 @@ static void icons_make(void)
                 }
                 float border = cov(-(d + 2.2f)); /* a rim in the other colour so the icon shows on any background */
                 if (border > ink) ink = border;
-                float base = t != 1 ? 255.0f : 0.0f, other = 255.0f - base;
+                float base = (t != 1 && t != 6) ? 255.0f : 0.0f, other = 255.0f - base;
                 uint32_t v = (uint32_t)(base + (other - base) * ink + 0.5f);
                 px[y * ICON_N + x] = ((uint32_t)(alpha * 255.0f + 0.5f) << 24) | (v << 16) | (v << 8) | v;
             }
@@ -5337,11 +5639,11 @@ static int lpanel_del; /* X was pressed once on this row */
 #define LP_VIS 7          /* rows of the list on screen */
 #define LP_RX (LP_X + 22 + LP_LIST_W + 26) /* the column of buttons at the right */
 #define LP_RW 372
-#define LP_ADD 5          /* "add" buttons: one per kind of layer */
+#define LP_ADD 6          /* "add" buttons: one per kind of layer */
 static int lp_focus;      /* 0: the list of layers, 1: the buttons at the right */
 static int lp_item;       /* which button: first the "add" ones, then the settings of the layer under the cursor */
 static int lp_scroll;
-static const char *obj_type_name[] = { "INK", "PANELS", "BUBBLE", "TEXT", "EFFECT" };
+static const char *obj_type_name[] = { "INK", "PANELS", "BUBBLE", "TEXT", "EFFECT", "HELPER" };
 
 static int lp_row_z(int row) { return lay_n - 1 - row; }
 static int lp_z_row(int z) { return lay_n - 1 - z; }
@@ -5363,7 +5665,7 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 6 : type == OT_EFFECT ? 5 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 6 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : 0; }
 
 /* button k of the right column */
 static SDL_Rect lp_brect(int k)
@@ -5486,6 +5788,7 @@ static void obj_default(int id, int type)
         w = clampf(vw * 0.5f, 30, 180); h = clampf(vh * 0.5f, 30, 250);
         o->tx = cx; o->ty = cy;
         o->line = 0.6f;
+        if (type == OT_GUIDE) { o->line = 0.2f; o->count = 32; o->size = 10; }
         break;
     }
     o->x0 = cx - w * 0.5f; o->x1 = cx + w * 0.5f;
@@ -5546,6 +5849,7 @@ static void layer_delete(int z)
     stroke_finish();
     sel_commit();
     redo_clear();
+    gone_clear(); /* the places kept for undo would no longer be right */
     job_drain();
     nohist = 0;
     og = -1;
@@ -5573,6 +5877,8 @@ static void layer_delete(int z)
 #define OBJ_HIT_PX 22.0f
 
 static int obj_has_knob(int type) { return type == OT_BUBBLE || type == OT_EFFECT; }
+/* has this object a knob at (tx, ty)? A helper has one while it has a vanishing point */
+static int obj_knob(const Obj *o, int type) { return obj_has_knob(type) || (type == OT_GUIDE && guide_vps(o) > 0); }
 
 static int near_px(float mx, float my, float sx, float sy)
 {
@@ -5580,8 +5886,38 @@ static int near_px(float mx, float my, float sx, float sy)
     return dx * dx + dy * dy < OBJ_HIT_PX * OBJ_HIT_PX;
 }
 
+/*
+ * A text layer's frame lies around the text as it stands on the page: as
+ * wide as its box (the width the lines are broken at), as high as the text
+ * itself, and turned with it about the middle of the box. Returns 0 for
+ * anything that is not a text layer; hb is half the frame's height.
+ */
+static int obj_text_frame(const Obj *o, float *cx, float *cy, float *ha, float *hb, float *co, float *si)
+{
+    long id = o - lay_obj;
+    if (id < 0 || id >= MAX_LAYERS || lay_type[id] != OT_TEXT) return 0;
+    float h = lay_text_h[id];
+    if (h < o->size) h = o->size; /* nothing written yet, or not drawn yet: a line's worth */
+    *cx = (o->x0 + o->x1) * 0.5f;
+    *cy = (o->y0 + o->y1) * 0.5f;
+    *hb = h * 0.5f + o->oline + 1.0f;
+    *ha = fabsf(o->x1 - o->x0) * 0.5f;
+    if (*ha < lay_text_w[id] * 0.5f + o->oline + 1.0f) *ha = lay_text_w[id] * 0.5f + o->oline + 1.0f; /* a word longer than the box */
+    if (*hb < 20.0f / zoom) *hb = 20.0f / zoom; /* the corners above and below never lie on each other */
+    *co = cosf(o->rot);
+    *si = sinf(o->rot);
+    return 1;
+}
+
 static void obj_corner(const Obj *o, int i, float *x, float *y)
 {
+    float cx, cy, ha, hb, co, si;
+    if (obj_text_frame(o, &cx, &cy, &ha, &hb, &co, &si)) {
+        float lx = ((i == 0 || i == 3) == (o->x0 <= o->x1)) ? -ha : ha, ly = i < 2 ? -hb : hb;
+        *x = cx + lx * co - ly * si;
+        *y = cy + lx * si + ly * co;
+        return;
+    }
     *x = (i == 0 || i == 3) ? o->x0 : o->x1;
     *y = (i < 2) ? o->y0 : o->y1;
 }
@@ -5618,6 +5954,11 @@ static int obj_tail_knob(const Obj *o, float *x, float *y)
 
 static int obj_in_box(const Obj *o, float mx, float my)
 {
+    float cx, cy, ha, hb, co, si;
+    if (obj_text_frame(o, &cx, &cy, &ha, &hb, &co, &si)) { /* a text: within its turned frame? */
+        float lx = (mx - cx) * co + (my - cy) * si, ly = -(mx - cx) * si + (my - cy) * co;
+        return fabsf(lx) <= ha && fabsf(ly) <= hb;
+    }
     float x0 = o->x0 < o->x1 ? o->x0 : o->x1, x1 = o->x0 < o->x1 ? o->x1 : o->x0;
     float y0 = o->y0 < o->y1 ? o->y0 : o->y1, y1 = o->y0 < o->y1 ? o->y1 : o->y0;
     return mx >= x0 && mx <= x1 && my >= y0 && my <= y1;
@@ -5648,7 +5989,13 @@ static int obj_hit(float sx, float sy)
         }
         return (mx >= 0 && mx <= PAGE_W_MM && my >= 0 && my <= PAGE_H_MM) ? 200 : -2;
     }
-    if (obj_has_knob(type) && near_px(o->tx, o->ty, sx, sy)) return 8;
+    if (obj_knob(o, type) && near_px(o->tx, o->ty, sx, sy)) return 8;
+    if (type == OT_GUIDE)
+        for (int i = 1; i < guide_vps(o); i++) {
+            float x, y;
+            guide_vp(o, i, &x, &y);
+            if (near_px(x, y, sx, sy)) return 9 + i; /* 10, 11: the second and third vanishing point */
+        }
     if (type == OT_BUBBLE || type == OT_TEXT) {
         float x, y;
         obj_turn_knob(o, &x, &y);
@@ -5764,6 +6111,11 @@ static void obj_pen(void)
     } else if (og == 9) {
         o->x0 = og_o0.x0 + dx; o->x1 = og_o0.x1 + dx; o->tx = og_o0.tx + dx;
         o->y0 = og_o0.y0 + dy; o->y1 = og_o0.y1 + dy; o->ty = og_o0.ty + dy;
+        if (lay_type[o - lay_obj] == OT_GUIDE) /* its other vanishing points come along */
+            for (int k = 0; k < 4; k++) o->fr[0].xy[k] = og_o0.fr[0].xy[k] + ((k & 1) ? dy : dx);
+    } else if (og == 10 || og == 11) { /* a helper's second or third vanishing point */
+        o->fr[0].xy[2 * (og - 10)] = og_o0.fr[0].xy[2 * (og - 10)] + dx;
+        o->fr[0].xy[2 * (og - 10) + 1] = og_o0.fr[0].xy[2 * (og - 10) + 1] + dy;
     } else if (og == 8) {
         o->tx = og_o0.tx + dx; o->ty = og_o0.ty + dy;
     } else if (og == 6) { /* the text, within its bubble */
@@ -5782,6 +6134,15 @@ static void obj_pen(void)
             while (d < -3.14159265f) d += 6.2831853f;
             o->tail = clampf(fabsf(d), 0.04f, 1.2f);
         }
+    } else if (lay_type[o - lay_obj] == OT_TEXT) {
+        /* a corner of a text: the side it is on moves along the text's own direction, the other side stays */
+        float co = cosf(o->rot), si = sinf(o->rot), du = dx * co + dy * si;
+        float cx0 = (og_o0.x0 + og_o0.x1) * 0.5f, cy0 = (og_o0.y0 + og_o0.y1) * 0.5f;
+        float l0 = og_o0.x0 - cx0, l1 = og_o0.x1 - cx0, hy = (og_o0.y1 - og_o0.y0) * 0.5f;
+        if (og == 0 || og == 3) l0 += du; else l1 += du;
+        float mid = (l0 + l1) * 0.5f, hw = (l1 - l0) * 0.5f, cx = cx0 + mid * co, cy = cy0 + mid * si;
+        o->x0 = cx - hw; o->x1 = cx + hw;
+        o->y0 = cy - hy; o->y1 = cy + hy;
     } else {
         if (og == 0 || og == 3) o->x0 = og_o0.x0 + dx; else o->x1 = og_o0.x1 + dx;
         if (og < 2) o->y0 = og_o0.y0 + dy; else o->y1 = og_o0.y1 + dy;
@@ -5847,18 +6208,24 @@ static void obj_overlay(void)
             for (int k = -1; k <= 1; k++) SDL_RenderDrawLine(ren, (int)ax, (int)ay + k, (int)bx, (int)by + k);
         }
     } else {
-        int x0 = (int)lroundf(page_to_sx(o->x0)), y0 = (int)lroundf(page_to_sy(o->y0));
-        int x1 = (int)lroundf(page_to_sx(o->x1)), y1 = (int)lroundf(page_to_sy(o->y1));
-        oline(x0, y0, x1, y0);
-        oline(x1, y0, x1, y1);
-        oline(x1, y1, x0, y1);
-        oline(x0, y1, x0, y0);
+        for (int i = 0; i < 4; i++) { /* the frame, from corner to corner (a text's is turned with it) */
+            float ax, ay, bx, by;
+            obj_corner(o, i, &ax, &ay);
+            obj_corner(o, (i + 1) & 3, &bx, &by);
+            oline((int)lroundf(page_to_sx(ax)), (int)lroundf(page_to_sy(ay)), (int)lroundf(page_to_sx(bx)), (int)lroundf(page_to_sy(by)));
+        }
         for (int i = 0; i < 4; i++) {
             float x, y;
             obj_corner(o, i, &x, &y);
             handle_draw(x, y, 0);
         }
-        if (obj_has_knob(type)) handle_draw(o->tx, o->ty, 1);
+        if (obj_knob(o, type)) handle_draw(o->tx, o->ty, 1);
+        if (type == OT_GUIDE)
+            for (int i = 1; i < guide_vps(o); i++) {
+                float x, y;
+                guide_vp(o, i, &x, &y);
+                handle_draw(x, y, 1);
+            }
         if (type == OT_BUBBLE || type == OT_TEXT) {
             float mx, my, kx, ky;
             obj_text_mid(o, &mx, &my);
@@ -5866,13 +6233,12 @@ static void obj_overlay(void)
             SDL_SetRenderDrawColor(ren, 255, 140, 0, 255);
             oline((int)page_to_sx(mx), (int)page_to_sy(my), (int)page_to_sx(kx), (int)page_to_sy(ky));
             handle_draw(kx, ky, 2);
-            if (type == OT_BUBBLE) {
-                handle_draw(mx, my, 2);
-                if (obj_tail_knob(o, &kx, &ky)) handle_draw(kx, ky, 1);
-            }
+            handle_draw(mx, my, 2); /* the middle of the text */
+            if (type == OT_BUBBLE && obj_tail_knob(o, &kx, &ky)) handle_draw(kx, ky, 1);
         }
         hint = type == OT_BUBBLE ? "BUBBLE  blue: move, size, tail and its width   orange: text place and turn   A text   R1 undo"
              : type == OT_TEXT   ? "TEXT: drag it, corners for the line width, orange knob to turn it      A text      R1 undo"
+             : type == OT_GUIDE  ? "" /* no words: they would only cover the lines */
              : o->style == 1     ? "SPEED LINES: drag the box or its corners, the knob sets the direction      R1 undo"
                                  : "EFFECT: drag the box or its corners, the knob is the centre      R1 undo";
     }
@@ -5953,7 +6319,7 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 4) { if (act) o->tailkind = !o->tailkind; snprintf(buf, n, "TAIL   %s", o->tailkind ? "SMALL BUBBLES" : "POINTED"); }
         if (k == 5) { if (act) o->size = cyc(o->size, ed_sizes, ED_SIZES); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
         if (k == 6) snprintf(buf, n, "EDIT TEXT");
-        if (k == 7) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FONT   %s", ed_font_name[o->font % 3]); }
+        if (k == 7) { if (act) o->font = (o->font + 1) % LETTER_FONTS; snprintf(buf, n, "FONT   %s", letter_font_name[o->font % LETTER_FONTS]); }
         break;
     case OT_TEXT:
         if (k == 0) { if (act) o->size = cyc(o->size, ed_sizes, ED_SIZES); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
@@ -5964,7 +6330,7 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
             if (o->oline > 0) snprintf(buf, n, "OUTLINE WIDTH   %g mm", o->oline); else snprintf(buf, n, "OUTLINE WIDTH   NONE");
         }
         if (k == 4) snprintf(buf, n, "EDIT TEXT");
-        if (k == 5) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FONT   %s", ed_font_name[o->font % 3]); }
+        if (k == 5) { if (act) o->font = (o->font + 1) % LETTER_FONTS; snprintf(buf, n, "FONT   %s", letter_font_name[o->font % LETTER_FONTS]); }
         break;
     case OT_EFFECT:
         if (k == 0) { if (act) o->style = (o->style + 1) % 3; snprintf(buf, n, "KIND   %s", kind[o->style % 3]); }
@@ -5973,6 +6339,19 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 3) { if (act) o->gap = cyc(o->gap, gap, 4); snprintf(buf, n, "OPEN MIDDLE   %d %%", (int)lroundf(o->gap * 100)); }
         if (k == 4) { if (act) o->color = o->color ? 0 : 0xffffff; snprintf(buf, n, "COLOUR   %s", o->color ? "WHITE" : "BLACK"); }
         break;
+    case OT_GUIDE: {
+        static const char *gk[5] = { "ONE POINT", "TWO POINT", "THREE POINT", "SPHERIC", "GRID" };
+        static const char *gc[3] = { "COLOURED", "BLUE", "BLACK" };
+        static const float gn[4] = { 8, 16, 32, 64 }, gs[5] = { 2, 5, 10, 20, 40 }, gw[4] = { 0.1f, 0.2f, 0.3f, 0.5f };
+        if (k == 0) { if (act) { o->style = (o->style + 1) % 5; guide_place(o); } snprintf(buf, n, "KIND   %s", gk[o->style % 5]); }
+        if (k == 1) {
+            if (o->style == 4) { if (act) o->size = cyc(o->size, gs, 5); snprintf(buf, n, "SQUARES   %g mm", o->size); }
+            else { if (act) o->count = (int)cyc((float)o->count, gn, 4); snprintf(buf, n, "LINES   %d", o->count); }
+        }
+        if (k == 2) { if (act) o->line = cyc(o->line, gw, 4); snprintf(buf, n, "WIDTH   %g mm", o->line); }
+        if (k == 3) { if (act) o->look = (o->look + 1) % 3; snprintf(buf, n, "COLOUR   %s", gc[o->look % 3]); }
+        break;
+    }
     default: break;
     }
     if (act) obj_save(id);
@@ -6067,8 +6446,9 @@ static void lpanel_button(int b)
         break;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
         if (lp_focus) {
-            int step = lp_item < LP_ADD - 2 ? 2 : 1;
-            if (lp_item + step < nitem) lp_item += step;
+            int next = lp_item < LP_ADD ? lp_item + 2 : lp_item + 1; /* the "add" buttons stand two in a row */
+            if (lp_item < LP_ADD && next > LP_ADD) next = LP_ADD;
+            if (next < nitem) lp_item = next;
         } else if (lpanel_sel < lay_n - 1) lpanel_sel++;
         break;
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
@@ -6412,7 +6792,7 @@ static void draw_frame(float dt)
         if (iy + in < H - 1) SDL_RenderDrawLine(ren, ix, iy + in, ix, H - 1);
     }
     if (!icon_tex[0]) icons_make();
-    int icon = (tool_select || lay_type[lay_active]) ? 5 : tool_lasso ? 4 : tool_erase ? 1 : pen_fine ? 3 : 0;
+    int icon = (tool_select || lay_type[lay_active]) ? 5 : tool_lasso ? 4 : tool_erase ? (erase_whole ? 6 : 1) : pen_fine ? 3 : 0;
     char lname[48]; /* the layer being drawn on, by name; its icon is as wide as the name needs */
     layer_label(lay_active, lname, sizeof(lname));
     int lw = text_w(font_small, lname) + 28;
@@ -6574,6 +6954,14 @@ static void fineliner_toggle(void)
         return;
     }
     stroke_finish();
+    if (tool_erase) { /* with the eraser, the same button switches between rubbing and taking whole strokes */
+        erase_whole = !erase_whole;
+        printf("eraser: %s\n", erase_whole ? "takes whole strokes" : "rubs");
+        fflush(stdout);
+        if (pen.touching) pen_block = 1;
+        need_present = 1;
+        return;
+    }
     pen_fine = !pen_fine;
     printf("pen: %s\n", pen_fine ? "fineliner" : "pressure sensitive");
     fflush(stdout);
@@ -6597,6 +6985,7 @@ static void script_step(void)
     case 'C': top_button(0); break;
     case 'G': top_button(1); break;
     case '1': case '2': case '3': case '4': if (mode == MODE_DRAW) layer_new(c - '0'); break; /* a new object layer */
+    case 'g': if (mode == MODE_DRAW) layer_new(OT_GUIDE); break;
     case 'k': case 'K': /* cut the panels: level, or slanted */
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_PANELS) {
             ohist_push(lay_active);
@@ -6702,6 +7091,12 @@ static void script_step(void)
             z++;
         }
         break;
+    case 'W': /* the eraser that takes whole strokes, drawn down the page at x = 60 mm, then lifted */
+        if (mode == MODE_DRAW && tool_erase && erase_whole) {
+            for (float y = 30; y < 130; y += 0.5f) whole_at(60, y);
+            whole_end();
+        }
+        break;
     case 'S':
         if (mode == MODE_DRAW) {
             static int k;
@@ -6780,8 +7175,8 @@ int main(int argc, char **argv)
         if (font_big) snprintf(font_path, sizeof(font_path), "%s", fonts[i]);
     }
     /* the lettering of bubbles and texts has a font of its own, which comes with the program */
-    const char *ldir[] = { "/mnt/SDCARD/Apps/MangaDraw/", "", "app/" }, *lname[] = { "TOKYRB.ttf", "TOKYRBB.ttf", "TOKYRBI.ttf" };
-    for (int k = 0; k < 3; k++)
+    const char *ldir[] = { "/mnt/SDCARD/Apps/MangaDraw/", "", "app/" }, **lname = letter_file;
+    for (int k = 0; k < LETTER_FONTS; k++)
         for (int d = 0; d < 3 && !letter_font[k][0]; d++) {
             char path[256];
             snprintf(path, sizeof(path), "%s%s", ldir[d], lname[k]);
