@@ -9,6 +9,11 @@
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
 #include <SDL_ttf.h>
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "../vendor/stb/stb_truetype.h" /* reads the shapes of letters out of a font file */
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "../vendor/stb/stb_image_write.h" /* only its packing (zlib) is used, for the PDF export */
+#include <stdarg.h>
 #include <ctype.h>
 #include <stddef.h>
 #include <dirent.h>
@@ -149,6 +154,13 @@ typedef struct {
     float tdx, tdy;         /* bubble: where the text sits, from the middle of the bubble, mm */
     float rot;              /* bubble, text: how far the text is turned, radians */
     int font;               /* bubble, text: 0 regular, 1 bold, 2 italic */
+    int look;               /* bubble: 0 white with a black line, 1 black with a white line, 2 black with a black line */
+    int dash;               /* bubble: 1 = its line is dashed (a whisper) */
+    int tailkind;           /* bubble: 0 a pointed tail, 1 small bubbles (a thought) */
+    float oline;            /* text: the width of the outline round its letters, mm; 0 = none */
+    uint32_t ocolor;        /* text: the colour of that outline */
+    float tone, tdens;      /* text: what the letters are filled with, as a stroke's tone_pitch and tone_density */
+    float otone, otdens;    /* text: the same for their outline */
 } Obj;
 /* a panels layer as it starts: tape along the four edges of the page, which leaves a margin of 12 mm */
 static void panels_default(Obj *o)
@@ -291,9 +303,15 @@ static void page_load(int book, int page)
                 if (rest > 0) break;
                 if (h[0] < MAX_LAYERS && h[1] >= OT_PANELS && h[1] <= OT_EFFECT) {
                     float *fl[] = { &o.x0, &o.y0, &o.x1, &o.y1, &o.tx, &o.ty, &o.line, &o.size, &o.gap,
-                                    &o.tail, &o.tdx, &o.tdy, &o.rot };
-                    for (int i = 0; i < 13; i++)
+                                    &o.tail, &o.tdx, &o.tdy, &o.rot, &o.oline, &o.tone, &o.tdens, &o.otone, &o.otdens };
+                    for (int i = 0; i < 18; i++)
                         if (!isfinite(*fl[i])) *fl[i] = 0;
+                    o.oline = o.oline < 0 ? 0 : o.oline > 5 ? 5 : o.oline;
+                    if (!(o.tone >= 0 && o.tone < 100) || !(o.tdens >= 0 && o.tdens <= 1)) o.tone = o.tdens = 0;
+                    if (!(o.otone >= 0 && o.otone < 100) || !(o.otdens >= 0 && o.otdens <= 1)) o.otone = o.otdens = 0;
+                    if (o.look < 0 || o.look > 2) o.look = 0;
+                    o.dash = o.dash == 1;
+                    o.tailkind = o.tailkind == 1;
                     o.line = o.line < 0.05f ? 0.05f : o.line > 10 ? 10 : o.line;
                     o.size = o.size < 0.5f ? 0.5f : o.size > 40 ? 40 : o.size;
                     o.gap = o.gap < 0 ? 0 : o.gap > 0.95f ? 0.95f : o.gap;
@@ -694,12 +712,36 @@ typedef struct {
     uint32_t color;     /* 0xRRGGBB */
     int alpha;          /* opacity, 0..256 */
     float tone_pitch, tone_density, tone_r; /* halftone: dot spacing (0 = solid), density, dot radius in mm */
+    int tone_kind;      /* which pattern the tone is (0 = even dots) */
+    float gy0, gy1;     /* a tone that changes from top to bottom: the top and bottom of its shape, page mm */
     const float *poly;  /* a filled shape instead of a line: its outline as x, y pairs in pixels ... */
     int poly_n;         /* ... and how many points (0 = a line segment) */
     size_t poly_off;
     const uint8_t *img; /* a small picture (text) instead: how much of each pixel of its box it covers ... */
     int img_w;          /* ... and how wide that picture is */
 } Seg;
+
+/*
+ * A tone is stored as two numbers. The first is the spacing of its pattern
+ * in mm (0 = solid ink), with ten times the number of the kind of pattern
+ * added; the second is how dense it is.
+ */
+#define TONE_KINDS 9 /* 0 dots, 1 2 dots fading down / up, 3 crossed lines, 4 patches of lines, 5 rope, 6 sparkles, 7 bubbles, 8 splatter */
+static void seg_tone(Seg *g, float pitch, float density, float y0, float y1)
+{
+    int kind = (int)(pitch / 10.0f);
+    if (kind < 0 || kind >= TONE_KINDS) kind = 0;
+    if (kind) {
+        pitch -= kind * 10.0f;
+        if (pitch < 0.05f) { pitch = 0; kind = 0; }
+    }
+    g->tone_kind = kind;
+    g->tone_pitch = pitch;
+    g->tone_density = density;
+    g->tone_r = pitch * sqrtf(density / 3.14159265f);
+    g->gy0 = y0;
+    g->gy1 = y1;
+}
 
 static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
 {
@@ -715,9 +757,7 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
     g->poly_n = 0;
     g->img = NULL;
     g->img_w = 0;
-    g->tone_pitch = g->erase ? 0 : st->tone_pitch;
-    g->tone_density = st->tone_density;
-    g->tone_r = st->tone_pitch * sqrtf(st->tone_density / 3.14159265f);
+    seg_tone(g, g->erase ? 0 : st->tone_pitch, st->tone_density, st->miny, st->maxy);
     g->ra = stroke_radius_mm(st, a.p) * rv.zoom;
     g->rb = stroke_radius_mm(st, b.p) * rv.zoom;
     if (!g->erase) {
@@ -927,9 +967,134 @@ static inline uint32_t px_over(uint32_t l, uint32_t bg)
  * is actually inked. When the dots get too small to show on screen, the
  * tone fades into an even grey of the same density instead of flickering.
  */
+/* the scattered tones repeat after so many of their cells, so that a PDF can hold them as a repeating pattern */
+static inline int tone_wrap(int i, int w) { i %= w; return i < 0 ? i + w : i; }
+
+static inline uint32_t tone_hash(int x, int y)
+{
+    uint32_t h = (uint32_t)x * 0x9E3779B1u ^ (uint32_t)y * 0x85EBCA77u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+    return h;
+}
+
+/* how much of a pixel a line w mm wide covers, d mm from its middle */
+static inline float tone_line(float d, float w, float zoom)
+{
+    float ww = w * zoom, t = ww * 0.5f - d * zoom + 0.5f;
+    if (ww > 1) ww = 1;
+    return t < 0 ? 0 : t > ww ? ww : t;
+}
+
+/* the same for a round spot of radius r mm, d mm from its middle */
+static inline float tone_spot(float d, float r, float zoom)
+{
+    float t = (r - d) * zoom + 0.5f, top = 2 * r * zoom;
+    if (top > 1) top = 1;
+    return t < 0 ? 0 : t > top ? top : t;
+}
+
+/* the patterns other than even dots; mx, my is the place on the page in mm; returns the share inked, 0..1 */
+static float tone_pattern(float mx, float my, const Seg *g, float zoom)
+{
+    float p = g->tone_pitch, t = 0, dens = g->tone_density, feat = p;
+    switch (g->tone_kind) {
+    case 1: case 2: { /* dots that shrink from the top of the shape to its bottom, or the other way */
+        float u = g->gy1 > g->gy0 ? (my - g->gy0) / (g->gy1 - g->gy0) : 0;
+        u = u < 0 ? 0 : u > 1 ? 1 : u;
+        dens *= g->tone_kind == 1 ? 1 - u : u;
+        if (dens < 0.004f) return 0;
+        float inv = 0.70710678f / p, a = (mx + my) * inv, b = (mx - my) * inv;
+        float fa = a - floorf(a + 0.5f), fb = b - floorf(b + 0.5f);
+        t = tone_spot(sqrtf(fa * fa + fb * fb) * p, p * sqrtf(dens / 3.14159265f), zoom);
+        break;
+    }
+    case 3: { /* lines crossing each other */
+        float w = p * dens * 0.5f, a = (mx + my) * 0.70710678f / p, b = (mx - my) * 0.70710678f / p;
+        float t1 = tone_line(fabsf(a - floorf(a + 0.5f)) * p, w, zoom), t2 = tone_line(fabsf(b - floorf(b + 0.5f)) * p, w, zoom);
+        t = t1 > t2 ? t1 : t2;
+        break;
+    }
+    case 4: { /* patches of short lines, each patch running its own way (the grid of patches is turned a little) */
+        float rx = mx * 0.93969f + my * 0.34202f, ry = -mx * 0.34202f + my * 0.93969f;
+        int ci = (int)floorf(rx / p), cj = (int)floorf(ry / p);
+        int wi = tone_wrap(ci, 16), wj = tone_wrap(cj, 16);
+        int k = (wi + 2 * wj + (int)(tone_hash(wi, wj) & 1)) & 3;
+        float sp = p / 6.0f, dg = p / 4.0f; /* level and upright lines six to a patch; slanted ones so that they meet its edges */
+        if (k == 0 || k == 2) {
+            float a = (k == 0 ? rx : ry) / sp;
+            t = tone_line(fabsf(a - floorf(a + 0.5f)) * sp, sp * dens, zoom);
+        } else {
+            float a = (k == 1 ? rx + ry : rx - ry) / dg;
+            t = tone_line(fabsf(a - floorf(a + 0.5f)) * dg * 0.70710678f, sp * dens, zoom);
+        }
+        feat = sp;
+        break;
+    }
+    case 5: { /* rope: rows of slanted lines, leaning the other way in every second row */
+        int j = (int)floorf(my / p);
+        float sp = p * 0.32f, lean = (j & 1) ? 0.6f : -0.6f;
+        float a = (mx + lean * (my - j * p)) / sp;
+        t = tone_line(fabsf(a - floorf(a + 0.5f)) * sp * 0.857f, sp * dens, zoom);
+        feat = sp;
+        break;
+    }
+    case 6: { /* sparkles: stars with four points, here and there, and small dots between them */
+        int ci = (int)floorf(mx / p), cj = (int)floorf(my / p), wi = tone_wrap(ci, 16), wj = tone_wrap(cj, 16);
+        uint32_t h = tone_hash(wi, wj);
+        float r1 = (h & 0xff) / 255.0f, r2 = ((h >> 8) & 0xff) / 255.0f, r3 = ((h >> 16) & 0xff) / 255.0f;
+        if ((h >> 24) & 3) {
+            float R = p * (0.14f + 0.30f * r1), room = p * 0.5f - R;
+            float dx = fabsf(mx - (ci + 0.5f) * p - (r2 * 2 - 1) * room), dy = fabsf(my - (cj + 0.5f) * p - (r3 * 2 - 1) * room);
+            float q = sqrtf(dx) + sqrtf(dy), f = (R - q * q) * zoom * 0.7f + 0.5f;
+            t = f < 0 ? 0 : f > 1 ? 1 : f;
+        }
+        h = tone_hash(wi + 7919, wj - 104729);
+        if (h & 1) {
+            float r = p * 0.035f, room = p * 0.5f - r;
+            float dx = mx - (ci + 0.5f) * p - (((h >> 8) & 0xff) / 127.5f - 1) * room, dy = my - (cj + 0.5f) * p - (((h >> 16) & 0xff) / 127.5f - 1) * room;
+            float f = tone_spot(sqrtf(dx * dx + dy * dy), r, zoom);
+            if (f > t) t = f;
+        }
+        return t;
+    }
+    case 7: { /* bubbles: rings of many sizes, some small ones filled */
+        int ci = (int)floorf(mx / p), cj = (int)floorf(my / p);
+        uint32_t h = tone_hash(tone_wrap(ci, 16), tone_wrap(cj, 16));
+        float r1 = (h & 0xff) / 255.0f, r2 = ((h >> 8) & 0xff) / 255.0f, r3 = ((h >> 16) & 0xff) / 255.0f;
+        float R = p * (0.10f + 0.34f * r1 * r1), room = p * 0.5f - R - 0.1f;
+        float dx = mx - (ci + 0.5f) * p - (r2 * 2 - 1) * room, dy = my - (cj + 0.5f) * p - (r3 * 2 - 1) * room;
+        float d = sqrtf(dx * dx + dy * dy);
+        if (((h >> 24) & 7) == 0) return tone_spot(d, R * 0.5f, zoom);
+        return tone_line(fabsf(d - R), 0.18f, zoom);
+    }
+    default: { /* splatter: specks of ink, most of them small, a few large */
+        for (int lvl = 0; lvl < 2; lvl++) {
+            float s = lvl ? p * 6.0f : p;
+            int ci = (int)floorf(mx / s), cj = (int)floorf(my / s);
+            uint32_t h = tone_hash(tone_wrap(ci, lvl ? 16 : 96) + lvl * 31337, tone_wrap(cj, lvl ? 16 : 96));
+            if (((h >> 24) & 0xff) > (lvl ? 110u : 120u)) continue;
+            float r1 = (h & 0xff) / 255.0f, r2 = ((h >> 8) & 0xff) / 255.0f, r3 = ((h >> 16) & 0xff) / 255.0f;
+            float r = s * (lvl ? 0.07f + 0.17f * r1 * r1 : 0.05f + 0.33f * r1 * r1 * r1), room = s * 0.5f - r;
+            float dx = mx - (ci + 0.5f) * s - (r2 * 2 - 1) * room, dy = my - (cj + 0.5f) * s - (r3 * 2 - 1) * room;
+            float f = tone_spot(sqrtf(dx * dx + dy * dy), r, zoom);
+            if (f > t) t = f;
+        }
+        return t;
+    }
+    }
+    float px = feat * zoom; /* too fine to show: an even grey of the same density */
+    if (px < 3.0f) {
+        float k = (px - 1.5f) / 1.5f;
+        if (k < 0) k = 0;
+        t = dens + (t - dens) * k;
+    }
+    return t;
+}
+
 static inline int tone_cov(int c, int x, int y, const Seg *g, View v)
 {
     float mx = v.cx + (x + 0.5f - CW * 0.5f) / v.zoom, my = v.cy + (y + 0.5f - CH * 0.5f) / v.zoom;
+    if (g->tone_kind) return (int)((float)c * tone_pattern(mx, my, g, v.zoom) + 0.5f);
     float inv = 0.70710678f / g->tone_pitch;
     float a = (mx + my) * inv, b = (mx - my) * inv;
     float fa = a - floorf(a + 0.5f), fb = b - floorf(b + 0.5f);
@@ -1069,8 +1234,6 @@ static void seg_push(Pt a, Pt b, const Stroke *st, int sid)
  */
 static char font_path[256];
 static char letter_font[3][256]; /* the lettering font of bubbles and texts: regular, bold, italic */
-static uint8_t **job_img;  /* the text pictures of the render in progress */
-static int njob_img, capjob_img;
 static int osid;           /* numbers the pieces that are laid down as one */
 
 static Seg *oseg_new(uint32_t color)
@@ -1149,7 +1312,33 @@ static void oseg_outline(const float *p, int n, float w, uint32_t color, int sid
     }
 }
 
-/* the font at a height in pixels; a few sizes are kept open */
+/* the same outline as dashes */
+static void oseg_dashed(const float *p, int n, float w, uint32_t color, int sid)
+{
+    float total = 0, dash = w * 4 < 1.5f ? 1.5f : w * 4 > 6 ? 6 : w * 4, gap = w * 3 < 1.0f ? 1.0f : w * 3 > 4 ? 4 : w * 3;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        total += sqrtf((p[2 * j] - p[2 * i]) * (p[2 * j] - p[2 * i]) + (p[2 * j + 1] - p[2 * i + 1]) * (p[2 * j + 1] - p[2 * i + 1]));
+    }
+    int cnt = (int)lroundf(total / (dash + gap));
+    if (cnt < 3) cnt = 3;
+    float per = total / cnt, on = per * dash / (dash + gap), pos = 0; /* the dashes come out even all the way round */
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float ax = p[2 * i], ay = p[2 * i + 1], dx = p[2 * j] - ax, dy = p[2 * j + 1] - ay, len = sqrtf(dx * dx + dy * dy);
+        if (len < 1e-5f) continue;
+        for (int m = (int)floorf(pos / per); m * per < pos + len; m++) {
+            float a = m * per - pos, b = a + on;
+            if (a < 0) a = 0;
+            if (b > len) b = len;
+            if (b <= a) continue;
+            oseg_line(ax + dx * a / len, ay + dy * a / len, w * 0.5f, ax + dx * b / len, ay + dy * b / len, w * 0.5f, color, sid);
+        }
+        pos += len;
+    }
+}
+
+/* the lettering font at a height in pixels, for the text editor's preview; a few sizes are kept open */
 static TTF_Font *font_at(int style, int px)
 {
     static struct { int px; TTF_Font *f; unsigned used; } c[8];
@@ -1171,16 +1360,106 @@ static TTF_Font *font_at(int style, int px)
     return c[k].f;
 }
 
-#define TEXT_REF 48   /* lines are broken at this font height, whatever the zoom */
+/*
+ * Text on the page is not a picture of letters but their shapes: the
+ * outline of every letter is read from the font file and laid down as a
+ * filled shape, like a bubble. So text is sharp at any zoom, costs the same
+ * to draw whether the page is moved, zoomed or turned, and a line drawn
+ * along the same outlines gives the letters their outline.
+ */
+#define VG_KEEP 512
+typedef struct {
+    stbtt_fontinfo info;
+    unsigned char *data;
+    int tried, ok;
+    float em;              /* font units to the height of the text */
+    float asc, desc, skip; /* above and below the line the letters stand on, and from line to line, in heights of the text */
+    struct { int cp, have, glyph, adv, nv; stbtt_vertex *v; } g[VG_KEEP];
+} VFont;
+static VFont vfont[3];
+
+static VFont *vfont_get(int style)
+{
+    if (style < 0 || style > 2 || !letter_font[style][0]) style = 0;
+    const char *path = letter_font[style][0] ? letter_font[style] : font_path;
+    VFont *f = &vfont[style];
+    if (!f->tried) {
+        f->tried = 1;
+        FILE *fp = path[0] ? fopen(path, "rb") : NULL;
+        long len = 0;
+        if (fp && fseek(fp, 0, SEEK_END) == 0) len = ftell(fp);
+        if (fp && len > 0 && len < (64L << 20) && (f->data = malloc((size_t)len)) != NULL) {
+            rewind(fp);
+            int off = fread(f->data, 1, (size_t)len, fp) == (size_t)len ? stbtt_GetFontOffsetForIndex(f->data, 0) : -1;
+            if (off >= 0 && stbtt_InitFont(&f->info, f->data, off)) {
+                int a, d, g;
+                stbtt_GetFontVMetrics(&f->info, &a, &d, &g);
+                f->em = stbtt_ScaleForMappingEmToPixels(&f->info, 1.0f);
+                f->asc = a * f->em;
+                f->desc = d * f->em;
+                f->skip = (a - d + g) * f->em;
+                f->ok = 1;
+            }
+        }
+        if (fp) fclose(fp);
+        if (!f->ok) { free(f->data); f->data = NULL; printf("lettering: cannot read %s\n", path); }
+    }
+    return f->ok ? f : NULL;
+}
+
+/* the next character of a text (UTF-8); 0 at its end */
+static int u8next(const char **p)
+{
+    const unsigned char *s = (const unsigned char *)*p;
+    int c = *s, n = 0;
+    if (!c) return 0;
+    if (c >= 0xf0) { c &= 7; n = 3; } else if (c >= 0xe0) { c &= 15; n = 2; } else if (c >= 0xc0) { c &= 31; n = 1; }
+    s++;
+    while (n-- > 0 && (*s & 0xc0) == 0x80) c = (c << 6) | (*s++ & 0x3f);
+    *p = (const char *)s;
+    return c;
+}
+
+/* a letter of the font: its number there, how far the next letter stands, and its shape; shapes are kept */
+static int vglyph(VFont *f, int cp, int *adv, const stbtt_vertex **v, int *nv)
+{
+    int k = cp & (VG_KEEP - 1);
+    if (!f->g[k].have || f->g[k].cp != cp) {
+        int lsb;
+        if (f->g[k].have) stbtt_FreeShape(&f->info, f->g[k].v);
+        f->g[k].cp = cp;
+        f->g[k].have = 1;
+        f->g[k].glyph = stbtt_FindGlyphIndex(&f->info, cp);
+        stbtt_GetGlyphHMetrics(&f->info, f->g[k].glyph, &f->g[k].adv, &lsb);
+        f->g[k].v = NULL;
+        f->g[k].nv = stbtt_GetGlyphShape(&f->info, f->g[k].glyph, &f->g[k].v);
+    }
+    *adv = f->g[k].adv;
+    if (v) { *v = f->g[k].v; *nv = f->g[k].nv; }
+    return f->g[k].glyph;
+}
+
+/* how wide a line of text is, in heights of the text */
+static float vtext_width(VFont *f, const char *t)
+{
+    int w = 0, prev = 0, cp, adv;
+    while ((cp = u8next(&t)) != 0) {
+        int g = vglyph(f, cp, &adv, NULL, NULL);
+        if (prev) w += stbtt_GetGlyphKernAdvance(&f->info, prev, g);
+        w += adv;
+        prev = g;
+    }
+    return w * f->em;
+}
+
 #define TEXT_LINES 12
 
 /* break a text into lines no wider than maxw mm at a height of size mm; returns how many, and each one's width in mm */
 static int text_layout(const char *t, float size, float maxw, char lines[TEXT_LINES][OBJ_TEXT_MAX], float *lw, int style)
 {
-    TTF_Font *f = font_at(style, TEXT_REF);
+    VFont *f = vfont_get(style);
     if (!f) return 0;
-    float k = size / TEXT_REF;
-    int nl = 0, w, h;
+    int nl = 0;
     char cur[OBJ_TEXT_MAX] = "";
     const char *p = t;
     while (*p) {
@@ -1197,8 +1476,7 @@ static int text_layout(const char *t, float size, float maxw, char lines[TEXT_LI
         while (*p && *p != ' ' && *p != '\n' && wn < OBJ_TEXT_MAX - 1) word[wn++] = *p++;
         word[wn] = 0;
         snprintf(cand, sizeof(cand), cur[0] ? "%s %s" : "%s%s", cur, word);
-        if (TTF_SizeUTF8(f, cand, &w, &h) != 0) w = 0;
-        if (cur[0] && w * k > maxw) {
+        if (cur[0] && vtext_width(f, cand) * size > maxw) {
             if (nl < TEXT_LINES) snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur);
             snprintf(cur, sizeof(cur), "%s", word);
         } else {
@@ -1206,78 +1484,157 @@ static int text_layout(const char *t, float size, float maxw, char lines[TEXT_LI
         }
     }
     if (cur[0] && nl < TEXT_LINES) snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur);
-    for (int i = 0; i < nl; i++) {
-        if (TTF_SizeUTF8(f, lines[i], &w, &h) != 0) w = 0;
-        lw[i] = w * k;
-    }
+    for (int i = 0; i < nl; i++) lw[i] = vtext_width(f, lines[i]) * size;
     return nl;
 }
 
-/* a text, its lines centred on cx, cy (page mm) and turned by rot */
-static void oseg_text(const char *t, float cx, float cy, float maxw, float size, uint32_t color, float rot, int style)
+/* the outline of the letter being laid down: its points (page mm), and where each closed part of it begins */
+#define VT_PARTS 64
+static float *vt_xy, *vt_join;
+static int vt_n, vt_cap, vt_joincap, vt_start[VT_PARTS + 1], vt_parts;
+static float vt_m[6]; /* from the font's units to the page: x = m0 u + m1 v + m2, y = m3 u + m4 v + m5 */
+
+static void vt_point(float u, float v)
+{
+    if (vt_n == vt_cap) {
+        vt_cap = vt_cap ? vt_cap * 2 : 1024;
+        vt_xy = realloc(vt_xy, (size_t)vt_cap * 2 * sizeof(float));
+        if (!vt_xy) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    vt_xy[2 * vt_n] = vt_m[0] * u + vt_m[1] * v + vt_m[2];
+    vt_xy[2 * vt_n + 1] = vt_m[3] * u + vt_m[4] * v + vt_m[5];
+    vt_n++;
+}
+
+/* the shape of a letter as straight pieces; curves get as many as their size on screen (upx pixels per unit) needs */
+static void vt_shape(const stbtt_vertex *v, int nv, float upx)
+{
+    float lx = 0, ly = 0;
+    vt_n = 0;
+    vt_parts = 0;
+    for (int i = 0; i < nv; i++) {
+        float x = v[i].x, y = v[i].y;
+        if (v[i].type == STBTT_vmove) {
+            if (vt_parts >= VT_PARTS) break;
+            vt_start[vt_parts++] = vt_n;
+            vt_point(x, y);
+        } else if (!vt_parts) {
+            continue;
+        } else if (v[i].type == STBTT_vline) {
+            vt_point(x, y);
+        } else {
+            int cubic = v[i].type == STBTT_vcubic;
+            float ax = v[i].cx, ay = v[i].cy, bx = cubic ? v[i].cx1 : ax, by = cubic ? v[i].cy1 : ay;
+            float len = (fabsf(ax - lx) + fabsf(ay - ly) + fabsf(bx - ax) + fabsf(by - ay) + fabsf(x - bx) + fabsf(y - by)) * upx;
+            int n = (int)ceilf(sqrtf(len) * 0.6f);
+            n = n < 1 ? 1 : n > 24 ? 24 : n;
+            for (int k = 1; k <= n; k++) {
+                float t = (float)k / n, m = 1 - t;
+                if (cubic) vt_point(m * m * m * lx + 3 * m * m * t * ax + 3 * m * t * t * bx + t * t * t * x,
+                                    m * m * m * ly + 3 * m * m * t * ay + 3 * m * t * t * by + t * t * t * y);
+                else vt_point(m * m * lx + 2 * m * t * ax + t * t * x, m * m * ly + 2 * m * t * ay + t * t * y);
+            }
+        }
+        lx = x; ly = y;
+    }
+    vt_start[vt_parts] = vt_n;
+}
+
+/* that shape filled. Its closed parts are joined into one outline by going from each back to the start of the
+   first: such a way there and back encloses nothing, and a part that runs the other way round stays a hole. */
+static void vt_fill(uint32_t color, int sid)
+{
+    int need = vt_n + 2 * vt_parts + 2, n = 0;
+    if (need > vt_joincap) {
+        vt_joincap = need * 2;
+        vt_join = realloc(vt_join, (size_t)vt_joincap * 2 * sizeof(float));
+        if (!vt_join) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    for (int c = 0; c < vt_parts; c++) {
+        int a = vt_start[c], b = vt_start[c + 1];
+        if (b - a < 3) continue;
+        memcpy(vt_join + 2 * n, vt_xy + 2 * a, (size_t)(b - a) * 2 * sizeof(float));
+        n += b - a;
+        vt_join[2 * n] = vt_xy[2 * a]; vt_join[2 * n + 1] = vt_xy[2 * a + 1]; n++;       /* closed */
+        vt_join[2 * n] = vt_join[0]; vt_join[2 * n + 1] = vt_join[1]; n++;               /* and back to the start */
+    }
+    oseg_poly(vt_join, n, color, sid);
+}
+
+/* a line along that shape, r mm to either side of it */
+static void vt_stroke(float r, uint32_t color, int sid)
+{
+    float skip = 0.5f / rv.zoom; /* pieces shorter than half a pixel are passed over */
+    for (int c = 0; c < vt_parts; c++) {
+        int a = vt_start[c], b = vt_start[c + 1], last = a;
+        if (b - a < 2) continue;
+        for (int i = a + 1; i <= b; i++) {
+            int j = i < b ? i : a;
+            float dx = vt_xy[2 * j] - vt_xy[2 * last], dy = vt_xy[2 * j + 1] - vt_xy[2 * last + 1];
+            if (i < b && dx * dx + dy * dy < skip * skip) continue;
+            oseg_line(vt_xy[2 * last], vt_xy[2 * last + 1], r, vt_xy[2 * j], vt_xy[2 * j + 1], r, color, sid);
+            last = j;
+        }
+    }
+}
+
+/*
+ * A text, its lines centred on cx, cy (page mm) and turned by rot. With ow,
+ * the letters get an outline that many mm wide in ocolor; with tone, they
+ * are filled with that tone (on white) instead of solid colour, and with
+ * otone so is the outline.
+ */
+static void oseg_text(const char *t, float cx, float cy, float maxw, float size, uint32_t color, float rot, int style,
+                      float ow, uint32_t ocolor, float tone, float tdens, float otone, float otdens)
 {
     char lines[TEXT_LINES][OBJ_TEXT_MAX];
     float lw[TEXT_LINES];
     if (!t[0]) return;
-    int nl = text_layout(t, size, maxw, lines, lw, style);
-    int px = (int)lroundf(size * rv.zoom);
-    if (!nl || px < 4) return; /* too small to read: left out */
-    if (px > 700) px = 700;
-    TTF_Font *ref = font_at(style, TEXT_REF);
-    float skip = TTF_FontLineSkip(ref) * size / TEXT_REF;
-    TTF_Font *f = font_at(style, px);
-    if (!f) return;
-    int sid = ++osid, turned = fabsf(rot) > 0.001f;
+    VFont *f = vfont_get(style);
+    int nl = f ? text_layout(t, size, maxw, lines, lw, style) : 0;
+    if (!nl || size * rv.zoom < 4) return; /* too small to read: left out */
+    float skip = f->skip * size, k = f->em * size; /* mm from line to line, and per unit of the font */
+    int turned = fabsf(rot) > 0.001f;
     float co = turned ? cosf(rot) : 1.0f, si = turned ? sinf(rot) : 0.0f;
-    const SDL_Color wh = { 255, 255, 255, 255 }, bl = { 0, 0, 0, 255 };
-    for (int i = 0; i < nl; i++) {
-        float off = (i + 0.5f) * skip - nl * skip * 0.5f; /* this line's middle, down from the middle of the text */
-        float mx = rv_sx(cx - off * si), my = rv_sy(cy + off * co), reach = (lw[i] * 0.6f + skip) * rv.zoom;
-        if (my + reach < 0 || my - reach > CH || mx + reach < 0 || mx - reach > CW) continue; /* not in the picture */
-        SDL_Surface *s = TTF_RenderUTF8_Shaded(f, lines[i], wh, bl); /* 8 bits per pixel: how much of it is letter */
-        if (!s) continue;
-        int w = s->w, h = s->h, w2 = w, h2 = h;
-        if (turned) {
-            w2 = (int)ceilf(fabsf(w * co) + fabsf(h * si)) + 2;
-            h2 = (int)ceilf(fabsf(w * si) + fabsf(h * co)) + 2;
-        }
-        uint8_t *img = (w > 0 && h > 0 && (size_t)w2 * h2 < 24000000) ? malloc((size_t)w2 * h2) : NULL;
-        if (img && njob_img == capjob_img) {
-            capjob_img = capjob_img ? capjob_img * 2 : 32;
-            job_img = realloc(job_img, (size_t)capjob_img * sizeof(*job_img));
-            if (!job_img) { fprintf(stderr, "out of memory\n"); exit(1); }
-        }
-        if (img) {
-            const uint8_t *sp = s->pixels;
-            if (!turned) {
-                for (int y = 0; y < h; y++) memcpy(img + (size_t)y * w, sp + (size_t)y * s->pitch, (size_t)w);
-            } else { /* the line's picture, turned about its middle */
-                for (int y = 0; y < h2; y++)
-                    for (int x = 0; x < w2; x++) {
-                        float dx = x - w2 * 0.5f + 0.5f, dy = y - h2 * 0.5f + 0.5f;
-                        float u = dx * co + dy * si + w * 0.5f - 0.5f, v = -dx * si + dy * co + h * 0.5f - 0.5f;
-                        int u0 = (int)floorf(u), v0 = (int)floorf(v);
-                        float fu = u - u0, fv = v - v0, acc = 0;
-                        for (int k = 0; k < 4; k++) {
-                            int uu = u0 + (k & 1), vv = v0 + (k >> 1);
-                            if (uu < 0 || vv < 0 || uu >= w || vv >= h) continue;
-                            acc += sp[(size_t)vv * s->pitch + uu] * ((k & 1) ? fu : 1 - fu) * ((k >> 1) ? fv : 1 - fv);
-                        }
-                        img[(size_t)y * w2 + x] = (uint8_t)(acc + 0.5f);
-                    }
+    if (ow > 0 && ow * rv.zoom < 1) ow = 1 / rv.zoom; /* an outline is at least a pixel */
+    /* laid down one over the other: the outline, white under a tone, then the letters themselves */
+    struct { int line; uint32_t color; int toned; } pass[4];
+    int npass = 0;
+    if (ow > 0 && otone > 0) { pass[npass].line = 1; pass[npass].color = 0xffffff; pass[npass++].toned = 0; }
+    if (ow > 0) { pass[npass].line = 1; pass[npass].color = ocolor; pass[npass++].toned = otone > 0 ? 2 : 0; }
+    if (tone > 0 || (ow > 0 && otone > 0)) { /* white under a tone, and over the inner half of a toned outline */
+        pass[npass].line = 0; pass[npass].color = 0xffffff; pass[npass++].toned = 0;
+    }
+    pass[npass].line = 0; pass[npass].color = color; pass[npass++].toned = tone > 0;
+    for (int ps = 0; ps < npass; ps++) {
+        int sid = ++osid, first = nsegs;
+        for (int i = 0; i < nl; i++) {
+            float off = (i + 0.5f) * skip - nl * skip * 0.5f; /* this line's middle, down from the middle of the text */
+            float mx = rv_sx(cx - off * si), my = rv_sy(cy + off * co), reach = (lw[i] * 0.6f + skip + ow) * rv.zoom;
+            if (my + reach < 0 || my - reach > CH || mx + reach < 0 || mx - reach > CW) continue; /* not in the picture */
+            /* the line the letters stand on, so that the letters' full height is centred on the line's middle */
+            float base = off + (f->asc + f->desc) * 0.5f * size, pen = -lw[i] * 0.5f;
+            const char *p = lines[i];
+            int cp, prev = 0;
+            while ((cp = u8next(&p)) != 0) {
+                const stbtt_vertex *v;
+                int nv, adv, g = vglyph(f, cp, &adv, &v, &nv);
+                if (prev) pen += stbtt_GetGlyphKernAdvance(&f->info, prev, g) * k;
+                prev = g;
+                if (nv > 0) { /* font units (v upwards) to the page: scaled, set on the line, turned about the middle */
+                    vt_m[0] = k * co; vt_m[1] = k * si;  vt_m[2] = cx + pen * co - base * si;
+                    vt_m[3] = k * si; vt_m[4] = -k * co; vt_m[5] = cy + pen * si + base * co;
+                    vt_shape(v, nv, k * rv.zoom);
+                    if (pass[ps].line) vt_stroke(ow, pass[ps].color, sid);
+                    else vt_fill(pass[ps].color, sid);
+                }
+                pen += adv * k;
             }
-            job_img[njob_img++] = img;
-            Seg *g = oseg_new(color);
-            g->sid = sid;
-            g->img = img;
-            g->img_w = w2;
-            g->x0 = (int)lroundf(mx - w2 * 0.5f);
-            g->y0 = (int)lroundf(my - h2 * 0.5f);
-            g->x1 = g->x0 + w2;
-            g->y1 = g->y0 + h2;
-            oseg_keep(g);
         }
-        SDL_FreeSurface(s);
+        for (int i = first; i < nsegs && pass[ps].toned; i++) {
+            if (pass[ps].toned == 1) seg_tone(&segs[i], tone, tdens, cy - nl * skip * 0.5f, cy + nl * skip * 0.5f);
+            else seg_tone(&segs[i], otone, otdens, cy - nl * skip * 0.5f, cy + nl * skip * 0.5f);
+        }
     }
 }
 
@@ -1305,7 +1662,7 @@ static int bubble_outline(const Obj *o, float *p)
     float cx, cy, a, b;
     obj_box(o, &cx, &cy, &a, &b);
     float tx = (o->tx - cx) / a, ty = (o->ty - cy) / b;
-    int tail = tx * tx + ty * ty > 1.2f * 1.2f; /* a tail that ends inside the bubble is no tail */
+    int tail = tx * tx + ty * ty > 1.2f * 1.2f && !o->tailkind; /* a tail that ends inside the bubble is no tail */
     float ta = atan2f(ty, tx), half = o->tail > 0 ? o->tail : 0.17f;
     int N = o->style == 2 ? 40 : o->style == 3 ? 180 : 96, n = 0;
     float from = tail ? ta + half : 0, span = 6.2831853f - (tail ? 2 * half : 0);
@@ -1447,12 +1804,34 @@ static void obj_segs(int id)
     case OT_BUBBLE: {
         float p[BUBBLE_PTS * 2];
         int n = bubble_outline(o, p);
-        oseg_poly(p, n, 0xffffff, ++osid);
-        oseg_outline(p, n, o->line, 0x000000, ++osid);
-        oseg_text(o->text, cx + o->tdx, cy + o->tdy, 2 * a * (o->style == 1 ? 0.86f : 0.70f), o->size, 0x000000, o->rot, o->font);
+        uint32_t fc = o->look ? 0x000000 : 0xffffff, lc = o->look == 1 ? 0xffffff : 0x000000;
+        float tx = (o->tx - cx) / a, ty = (o->ty - cy) / b;
+        if (o->tailkind && tx * tx + ty * ty > 1.2f * 1.2f) {
+            /* a thought: small bubbles lead from the bubble to where the tail would end, ever smaller */
+            static const float at[3] = { 0.30f, 0.64f, 0.93f }, sz[3] = { 1.0f, 0.68f, 0.42f };
+            float ta = atan2f(ty, tx), ex = cx + a * cosf(ta), ey = cy + b * sinf(ta);
+            float r0 = (a < b ? a : b) * (o->tail > 0 ? o->tail : 0.17f) * 1.2f;
+            float far = sqrtf((o->tx - ex) * (o->tx - ex) + (o->ty - ey) * (o->ty - ey)) * 0.19f; /* they must not touch */
+            r0 = r0 > far ? far : r0;
+            r0 = r0 < 0.4f ? 0.4f : r0 > 9 ? 9 : r0;
+            for (int k = 0; k < 3; k++) {
+                float q[2 * 24], mx = ex + (o->tx - ex) * at[k], my = ey + (o->ty - ey) * at[k], r = r0 * sz[k];
+                for (int i = 0; i < 24; i++) {
+                    q[2 * i] = mx + r * cosf(i * 6.2831853f / 24);
+                    q[2 * i + 1] = my + r * sinf(i * 6.2831853f / 24);
+                }
+                oseg_poly(q, 24, fc, ++osid);
+                oseg_outline(q, 24, o->line, lc, ++osid); /* too small for dashes */
+            }
+        }
+        oseg_poly(p, n, fc, ++osid);
+        if (o->dash) oseg_dashed(p, n, o->line, lc, ++osid);
+        else oseg_outline(p, n, o->line, lc, ++osid);
+        oseg_text(o->text, cx + o->tdx, cy + o->tdy, 2 * a * (o->style == 1 ? 0.86f : 0.70f), o->size,
+                  o->look ? 0xffffff : 0x000000, o->rot, o->font, 0, 0, 0, 0, 0, 0);
         break;
     }
-    case OT_TEXT: oseg_text(o->text, cx, cy, 2 * a, o->size, o->color, o->rot, o->font); break;
+    case OT_TEXT: oseg_text(o->text, cx, cy, 2 * a, o->size, o->color, o->rot, o->font, o->oline, o->ocolor, o->tone, o->tdens, o->otone, o->otdens); break;
     case OT_EFFECT: effect_segs(o); break;
     default: break;
     }
@@ -1468,8 +1847,6 @@ static void build_segs(int count)
     nsegs = 0;
     npoly = 0;
     job_nz = 0;
-    for (int i = 0; i < njob_img; i++) free(job_img[i]); /* the text pictures of the render before */
-    njob_img = 0;
     osid = 1 << 24; /* above every stroke's number */
     float vx0 = rv.cx - CW * 0.5f / rv.zoom, vy0 = rv.cy - CH * 0.5f / rv.zoom;
     float vx1 = rv.cx + CW * 0.5f / rv.zoom, vy1 = rv.cy + CH * 0.5f / rv.zoom;
@@ -1860,7 +2237,13 @@ static void redo_clear(void)
 /* the stroke in progress is complete: save it */
 static void stroke_finish(void)
 {
-    if (cur) { page_append(cur); live_commit(); redo_clear(); }
+    if (cur) {
+        page_append(cur);
+        live_commit();
+        redo_clear();
+        /* a tone that fades over the height of the line was drawn before that height was known */
+        if (cur->tone_pitch >= 10 && cur->tone_pitch < 30) rerender_pending = 1;
+    }
     cur = NULL;
 }
 
@@ -1953,17 +2336,25 @@ static int pen_fine;     /* 1 = fineliner: the pen ignores pressure and always d
  * arrows and press A.
  */
 /* halftones the pen can draw with: dot spacing in mm and density; the first is solid ink */
-#define TONES 8
+#define TONES 16
 static const float tones[TONES][2] = {
     { 0, 0 },
     { 0.40f, 0.10f }, { 0.40f, 0.25f }, { 0.40f, 0.40f }, { 0.40f, 0.55f }, /* fine */
     { 0.80f, 0.15f }, { 0.80f, 0.30f }, { 0.80f, 0.50f },                   /* coarse */
+    /* the patterns (see seg_tone): ten times the kind, plus the spacing */
+    { 10.50f, 0.60f }, { 20.50f, 0.60f },  /* dots fading towards the bottom / towards the top of the shape */
+    { 30.70f, 0.30f },                     /* crossed lines */
+    { 43.20f, 0.25f },                     /* patches of lines */
+    { 51.60f, 0.28f },                     /* rope */
+    { 65.00f, 0.05f },                     /* sparkles */
+    { 76.00f, 0.08f },                     /* bubbles */
+    { 81.00f, 0.10f },                     /* splatter */
 };
 static int pen_tone;
 
 #define PAL_COLS 8
 #define PAL_ROWS 4
-#define PANEL_ROWS (PAL_ROWS + 1) /* the colours, and below them the row of tones */
+#define PANEL_ROWS (PAL_ROWS + 2) /* the colours, and below them two rows of tones */
 #define PAL_N (PAL_ROWS * PAL_COLS)
 static const uint32_t palette[PAL_ROWS * PAL_COLS] = {
     /* black to white */
@@ -1991,20 +2382,77 @@ static SDL_Rect swatch_rect(int i)
     return q;
 }
 
+/*
+ * The panel usually sets the pen. Opened from a text's FILL or OUTLINE
+ * button in the layers panel it sets that instead: panel_obj is then the
+ * layer's number plus one and panel_part 1 for the fill, 2 for the outline.
+ * It stays open so that a colour and a tone can both be picked, and closing
+ * it leads back to the layers panel.
+ */
+static int panel_obj, panel_part;
+static void obj_save(int id);
+static void ohist_push(int id);
+
+static uint32_t panel_color(void)
+{
+    if (!panel_obj) return pen_color;
+    return panel_part == 1 ? lay_obj[panel_obj - 1].color : lay_obj[panel_obj - 1].ocolor;
+}
+
+static int panel_tone(void)
+{
+    if (!panel_obj) return pen_tone;
+    const Obj *o = &lay_obj[panel_obj - 1];
+    float tp = panel_part == 1 ? o->tone : o->otone, td = panel_part == 1 ? o->tdens : o->otdens;
+    for (int t = 1; t < TONES; t++)
+        if (tones[t][0] == tp && tones[t][1] == td) return t;
+    return 0;
+}
+
 static void panel_toggle(void)
 {
     stroke_finish();
     panel_open = !panel_open;
     if (panel_open) {
+        panel_obj = 0;
         panel_sel = 0;
         for (int i = 0; i < PAL_ROWS * PAL_COLS; i++)
             if (palette[i] == pen_color) panel_sel = i;
+    } else if (panel_obj) { /* back to the layers panel it was opened from */
+        panel_obj = 0;
+        lpanel_open = 1;
     }
+    if (pen.touching) pen_block = 1;
+}
+
+/* the panel, for the fill (part 1) or the outline (part 2) of the text on a layer */
+static void panel_open_obj(int id, int part)
+{
+    ohist_push(id);
+    panel_open = 1;
+    lpanel_open = 0;
+    panel_obj = id + 1;
+    panel_part = part;
+    panel_sel = 0;
+    for (int i = 0; i < PAL_ROWS * PAL_COLS; i++)
+        if (palette[i] == panel_color()) panel_sel = i;
     if (pen.touching) pen_block = 1;
 }
 
 static void panel_pick(int i)
 {
+    if (panel_obj) {
+        Obj *o = &lay_obj[panel_obj - 1];
+        if (i >= PAL_N) {
+            if (panel_part == 1) { o->tone = tones[i - PAL_N][0]; o->tdens = tones[i - PAL_N][1]; }
+            else { o->otone = tones[i - PAL_N][0]; o->otdens = tones[i - PAL_N][1]; }
+        } else if (panel_part == 1) o->color = palette[i];
+        else o->ocolor = palette[i];
+        if (panel_part == 2 && o->oline <= 0) o->oline = 0.7f; /* an outline that is given a colour should show */
+        obj_save(panel_obj - 1);
+        pen_block = pen.touching;
+        return;
+    }
     if (i >= PAL_N) pen_tone = i - PAL_N;
     else pen_color = palette[i];
     panel_open = 0;
@@ -2454,7 +2902,7 @@ static void lasso_toggle(void) { tool_set(tool_lasso ? 0 : 2); }
 static void select_toggle(void) { tool_set(tool_select ? 0 : 3); }
 static void tool_toggle(void) { tool_set(tool_erase ? 0 : 1); }
 
-enum { MODE_LIBRARY, MODE_BOOK, MODE_DRAW, MODE_TITLE };
+enum { MODE_LIBRARY, MODE_BOOK, MODE_DRAW, MODE_TITLE, MODE_LINK };
 static int mode = MODE_LIBRARY;
 
 static void kb_tap(float x, float y);
@@ -3191,7 +3639,7 @@ static int kb_nwide(void) { return title_obj ? 5 : 4; } /* keys in the bottom ro
 /* the text of an object also has its size and its style chosen here, in a row of buttons above the keys */
 static float ed_size;
 static int ed_font;
-static const float ed_sizes[] = { 2, 2.5f, 3, 3.5f, 4, 5, 6, 8, 10, 12, 16, 20, 28 };
+static const float ed_sizes[] = { 2, 2.5f, 3, 3.5f, 4, 5, 6, 8, 10, 12, 16, 20, 24, 28 };
 #define ED_SIZES ((int)(sizeof(ed_sizes) / sizeof(ed_sizes[0])))
 static const char *ed_font_name[3] = { "REGULAR", "BOLD", "ITALIC" };
 
@@ -3375,6 +3823,1001 @@ static void title_button(int b)
 }
 
 /* a controller button in the library or in a book */
+/* ---------- export: a page or a whole book as a PDF ---------- */
+
+/*
+ * The PDF holds the page as it is stored: lines, filled outlines, letters
+ * and tones are shapes there too, so it stays sharp at any size. The page
+ * is first turned into the pieces the screen renderer uses (at a very fine
+ * scale), and those pieces are written out as PDF drawing commands:
+ *  - a layer is a group of its own, so the eraser only acts on its layer;
+ *  - an eraser line becomes a mask over everything drawn before it;
+ *  - a tone is a pattern that repeats, or (the fading ones) its dots;
+ *  - ink that lets the paper show through is a group painted in one go.
+ */
+#define EXP_Z 50.0f        /* pieces are made at this many units per mm */
+#define EXP_N 16384        /* and on a canvas this large, so nothing is left out as "off screen" */
+#define PT (72.0f / 25.4f) /* PDF units per mm */
+#define PDF_W (PAGE_W_MM * PT)
+#define PDF_H (PAGE_H_MM * PT)
+
+typedef struct { char *d; size_t n, cap; } Buf;
+
+static void buf_put(Buf *b, const char *s, size_t n)
+{
+    if (b->n + n + 1 > b->cap) {
+        b->cap = (b->n + n + 1) * 2 + 4096;
+        b->d = realloc(b->d, b->cap);
+        if (!b->d) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    memcpy(b->d + b->n, s, n);
+    b->n += n;
+    b->d[b->n] = 0;
+}
+static void buf_s(Buf *b, const char *s) { buf_put(b, s, strlen(s)); }
+static void buf_f(Buf *b, const char *fmt, ...)
+{
+    char t[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(t, sizeof(t), fmt, ap);
+    va_end(ap);
+    if (n > 0) buf_put(b, t, (size_t)(n < (int)sizeof(t) ? n : (int)sizeof(t) - 1));
+}
+/* a number with two decimals at most, and a space */
+static void buf_n(Buf *b, float v)
+{
+    char t[24];
+    long k = lroundf(v * 100.0f);
+    int n = 0;
+    if (k < 0) { t[n++] = '-'; k = -k; }
+    n += snprintf(t + n, sizeof(t) - (size_t)n, "%ld", k / 100);
+    if (k % 100) {
+        t[n++] = '.';
+        t[n++] = (char)('0' + (k % 100) / 10);
+        if (k % 10) t[n++] = (char)('0' + k % 10);
+    }
+    t[n++] = ' ';
+    buf_put(b, t, (size_t)n);
+}
+
+static FILE *pdf_fp;
+static long *pdf_off;
+static int pdf_nobj, pdf_cap;
+static int pdf_pat_dict;                 /* the list of tone patterns, shared by all pages */
+static struct { float pitch, dens; int id; } pdf_pat[64];
+static int pdf_npat;
+static Buf pdf_xo, pdf_gs;               /* this page's groups and graphics states, by name */
+static int pdf_res, pdf_alpha[257], pdf_ngs;
+
+static int pdf_new(void)
+{
+    if (pdf_nobj + 1 >= pdf_cap) {
+        pdf_cap = pdf_cap ? pdf_cap * 2 : 1024;
+        pdf_off = realloc(pdf_off, (size_t)pdf_cap * sizeof(long));
+        if (!pdf_off) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    pdf_off[++pdf_nobj] = 0;
+    return pdf_nobj;
+}
+static void pdf_obj(int id, const char *body)
+{
+    pdf_off[id] = ftell(pdf_fp);
+    fprintf(pdf_fp, "%d 0 obj\n%s\nendobj\n", id, body);
+}
+/* an object with a stream of drawing commands, packed */
+static void pdf_stream(int id, const char *dict, const Buf *c)
+{
+    int zn = 0;
+    unsigned char *z = c->n ? stbi_zlib_compress((unsigned char *)c->d, (int)c->n, &zn, 8) : NULL;
+    pdf_off[id] = ftell(pdf_fp);
+    if (z) {
+        fprintf(pdf_fp, "%d 0 obj\n<< %s /Filter /FlateDecode /Length %d >>\nstream\n", id, dict, zn);
+        fwrite(z, 1, (size_t)zn, pdf_fp);
+        free(z);
+    } else {
+        fprintf(pdf_fp, "%d 0 obj\n<< %s /Length %d >>\nstream\n", id, dict, (int)c->n);
+        if (c->n) fwrite(c->d, 1, c->n, pdf_fp);
+    }
+    fprintf(pdf_fp, "\nendstream\nendobj\n");
+}
+/* drawing commands as a group of their own (a "form"); returns its number and empties the commands */
+static int pdf_form(Buf *c, int gray)
+{
+    char dict[256];
+    int id = pdf_new();
+    snprintf(dict, sizeof(dict), "/Type /XObject /Subtype /Form /BBox [0 0 %.2f %.2f] /Group << /S /Transparency /I true /CS %s >> /Resources %d 0 R",
+             PDF_W, PDF_H, gray ? "/DeviceGray" : "/DeviceRGB", pdf_res);
+    pdf_stream(id, dict, c);
+    buf_f(&pdf_xo, "/F%d %d 0 R ", id, id);
+    c->n = 0;
+    return id;
+}
+
+static inline float ex_x(float sx) { return ((sx - EXP_N * 0.5f) / EXP_Z + PAGE_W_MM * 0.5f) * PT; }
+static inline float ex_y(float sy) { return PDF_H - ((sy - EXP_N * 0.5f) / EXP_Z + PAGE_H_MM * 0.5f) * PT; }
+static inline float ex_r(float r) { return r / EXP_Z * PT; }
+
+static void pdf_circle(Buf *b, float x, float y, float r)
+{
+    float k = r * 0.5522848f;
+    buf_n(b, x + r); buf_n(b, y); buf_s(b, "m ");
+    buf_n(b, x + r); buf_n(b, y + k); buf_n(b, x + k); buf_n(b, y + r); buf_n(b, x); buf_n(b, y + r); buf_s(b, "c ");
+    buf_n(b, x - k); buf_n(b, y + r); buf_n(b, x - r); buf_n(b, y + k); buf_n(b, x - r); buf_n(b, y); buf_s(b, "c ");
+    buf_n(b, x - r); buf_n(b, y - k); buf_n(b, x - k); buf_n(b, y - r); buf_n(b, x); buf_n(b, y - r); buf_s(b, "c ");
+    buf_n(b, x + r); buf_n(b, y - k); buf_n(b, x + k); buf_n(b, y - r); buf_n(b, x + r); buf_n(b, y); buf_s(b, "c h\n");
+}
+
+/* a piece of line whose width changes along it, as an outline: its two round ends and the part between,
+   all running the same way round so that together they fill as one shape */
+static void pdf_capsule(Buf *b, const Seg *g, int first)
+{
+    float ax = ex_x(g->ax), ay = ex_y(g->ay), bx = ex_x(g->bx), by = ex_y(g->by), ra = ex_r(g->ra), rb = ex_r(g->rb);
+    float dx = bx - ax, dy = by - ay, len = sqrtf(dx * dx + dy * dy);
+    if (first) pdf_circle(b, ax, ay, ra);
+    if (len < 0.005f) return;
+    pdf_circle(b, bx, by, rb);
+    float nx = -dy / len, ny = dx / len;
+    float q[8] = { ax + nx * ra, ay + ny * ra, ax - nx * ra, ay - ny * ra, bx - nx * rb, by - ny * rb, bx + nx * rb, by + ny * rb };
+    float area = 0;
+    for (int i = 0; i < 4; i++) { int j = (i + 1) & 3; area += q[2 * i] * q[2 * j + 1] - q[2 * j] * q[2 * i + 1]; }
+    for (int i = 0; i < 4; i++) {
+        int k = area >= 0 ? i : 3 - i; /* the circles run anticlockwise */
+        buf_n(b, q[2 * k]); buf_n(b, q[2 * k + 1]); buf_s(b, i ? "l " : "m ");
+    }
+    buf_s(b, "h\n");
+}
+
+static void pdf_poly(Buf *b, const Seg *g)
+{
+    for (int i = 0; i < g->poly_n; i++) {
+        buf_n(b, ex_x(g->poly[2 * i])); buf_n(b, ex_y(g->poly[2 * i + 1])); buf_s(b, i ? "l " : "m ");
+        if ((i & 7) == 7) buf_s(b, "\n");
+    }
+    buf_s(b, "h\n");
+}
+
+static inline int tone_wrap(int i, int w);
+
+/* a tone as a pattern that repeats; returns its number */
+static int pdf_pattern(float pitch_code, float dens)
+{
+    for (int i = 0; i < pdf_npat; i++)
+        if (pdf_pat[i].pitch == pitch_code && pdf_pat[i].dens == dens) return pdf_pat[i].id;
+    Seg g;
+    memset(&g, 0, sizeof(g));
+    seg_tone(&g, pitch_code, dens, 0, 0);
+    float p = g.tone_pitch, w = p, h = p, rc = 1, rs = 0;
+    Buf c = { 0 };
+    switch (g.tone_kind) {
+    case 0: { /* dots on a grid turned by 45 degrees */
+        float s = p * 1.41421356f;
+        w = h = s;
+        pdf_circle(&c, 0, 0, g.tone_r); pdf_circle(&c, s, 0, g.tone_r); pdf_circle(&c, 0, s, g.tone_r);
+        pdf_circle(&c, s, s, g.tone_r); pdf_circle(&c, s * 0.5f, s * 0.5f, g.tone_r);
+        buf_s(&c, "f\n");
+        break;
+    }
+    case 3: { /* crossed lines */
+        float s = p * 1.41421356f;
+        w = h = s;
+        buf_n(&c, p * dens * 0.5f); buf_s(&c, "w\n");
+        for (int k = 0; k < 3; k++) {
+            buf_n(&c, -s); buf_n(&c, k * s + s); buf_s(&c, "m "); buf_n(&c, k * s + s); buf_n(&c, -s); buf_s(&c, "l ");
+            buf_n(&c, -s); buf_n(&c, -k * s); buf_s(&c, "m "); buf_n(&c, 2 * s); buf_n(&c, 3 * s - k * s); buf_s(&c, "l\n");
+        }
+        buf_s(&c, "S\n");
+        break;
+    }
+    case 4: { /* patches of lines; the grid of patches is turned */
+        float sp = p / 6.0f, dg = p / 4.0f;
+        w = h = 16 * p;
+        rc = 0.93969f; rs = 0.34202f;
+        buf_n(&c, sp * dens); buf_s(&c, "w\n");
+        for (int cj = 0; cj < 16; cj++)
+            for (int ci = 0; ci < 16; ci++) {
+                int k = (ci + 2 * cj + (int)(tone_hash(ci, cj) & 1)) & 3;
+                float x = ci * p, y = cj * p;
+                buf_s(&c, "q "); buf_n(&c, x); buf_n(&c, y); buf_n(&c, p); buf_n(&c, p); buf_s(&c, "re W n\n");
+                for (int m = -4; m <= 8; m++) {
+                    if (k == 0) { if (m < 0 || m > 6) continue; buf_n(&c, x + m * sp); buf_n(&c, y); buf_s(&c, "m "); buf_n(&c, x + m * sp); buf_n(&c, y + p); }
+                    else if (k == 2) { if (m < 0 || m > 6) continue; buf_n(&c, x); buf_n(&c, y + m * sp); buf_s(&c, "m "); buf_n(&c, x + p); buf_n(&c, y + m * sp); }
+                    else if (k == 1) { buf_n(&c, x + m * dg); buf_n(&c, y); buf_s(&c, "m "); buf_n(&c, x + m * dg - p); buf_n(&c, y + p); }
+                    else { buf_n(&c, x + m * dg); buf_n(&c, y); buf_s(&c, "m "); buf_n(&c, x + m * dg + p); buf_n(&c, y + p); }
+                    buf_s(&c, "l\n");
+                }
+                buf_s(&c, "S Q\n");
+            }
+        break;
+    }
+    case 5: { /* rope */
+        float sp = p * 0.32f;
+        w = sp; h = 2 * p;
+        buf_n(&c, sp * dens); buf_s(&c, "w\n");
+        for (int j = 0; j < 2; j++) {
+            float lean = j ? 0.6f : -0.6f;
+            buf_s(&c, "q 0 "); buf_n(&c, j * p); buf_n(&c, sp); buf_n(&c, p); buf_s(&c, "re W n\n");
+            for (int m = -3; m <= 4; m++) { /* x = m sp - lean (y - j p) */
+                buf_n(&c, m * sp); buf_n(&c, j * p); buf_s(&c, "m "); buf_n(&c, m * sp - lean * p); buf_n(&c, j * p + p); buf_s(&c, "l\n");
+            }
+            buf_s(&c, "S Q\n");
+        }
+        break;
+    }
+    case 6: { /* sparkles */
+        w = h = 16 * p;
+        Buf dots = { 0 };
+        for (int cj = 0; cj < 16; cj++)
+            for (int ci = 0; ci < 16; ci++) {
+                uint32_t hh = tone_hash(ci, cj);
+                float r1 = (hh & 0xff) / 255.0f, r2 = ((hh >> 8) & 0xff) / 255.0f, r3 = ((hh >> 16) & 0xff) / 255.0f;
+                if ((hh >> 24) & 3) {
+                    float R = p * (0.14f + 0.30f * r1), room = p * 0.5f - R;
+                    float mx = (ci + 0.5f) * p + (r2 * 2 - 1) * room, my = (cj + 0.5f) * p + (r3 * 2 - 1) * room;
+                    for (int i = 0; i < 32; i++) { /* the points of the star are where one of the two is 0 */
+                        float th = i * 6.2831853f / 32, co = cosf(th), si = sinf(th);
+                        buf_n(&c, mx + (co < 0 ? -1 : 1) * R * co * co * co * co);
+                        buf_n(&c, my + (si < 0 ? -1 : 1) * R * si * si * si * si);
+                        buf_s(&c, i ? "l " : "m ");
+                    }
+                    buf_s(&c, "h\n");
+                }
+                hh = tone_hash(ci + 7919, cj - 104729);
+                if (hh & 1) {
+                    float r = p * 0.035f, room = p * 0.5f - r;
+                    pdf_circle(&dots, (ci + 0.5f) * p + (((hh >> 8) & 0xff) / 127.5f - 1) * room,
+                               (cj + 0.5f) * p + (((hh >> 16) & 0xff) / 127.5f - 1) * room, r);
+                }
+            }
+        buf_s(&c, "f\n");
+        if (dots.n) { buf_put(&c, dots.d, dots.n); buf_s(&c, "f\n"); }
+        free(dots.d);
+        break;
+    }
+    case 7: { /* bubbles: rings, and some small ones filled */
+        w = h = 16 * p;
+        Buf full = { 0 };
+        buf_s(&c, "0.18 w\n");
+        for (int cj = 0; cj < 16; cj++)
+            for (int ci = 0; ci < 16; ci++) {
+                uint32_t hh = tone_hash(ci, cj);
+                float r1 = (hh & 0xff) / 255.0f, r2 = ((hh >> 8) & 0xff) / 255.0f, r3 = ((hh >> 16) & 0xff) / 255.0f;
+                float R = p * (0.10f + 0.34f * r1 * r1), room = p * 0.5f - R - 0.1f;
+                float mx = (ci + 0.5f) * p + (r2 * 2 - 1) * room, my = (cj + 0.5f) * p + (r3 * 2 - 1) * room;
+                if (((hh >> 24) & 7) == 0) pdf_circle(&full, mx, my, R * 0.5f);
+                else pdf_circle(&c, mx, my, R);
+            }
+        buf_s(&c, "S\n");
+        if (full.n) { buf_put(&c, full.d, full.n); buf_s(&c, "f\n"); }
+        free(full.d);
+        break;
+    }
+    default: { /* splatter */
+        w = h = 96 * p;
+        for (int lvl = 0; lvl < 2; lvl++) {
+            float s = lvl ? p * 6.0f : p;
+            int n = lvl ? 16 : 96;
+            for (int cj = 0; cj < n; cj++)
+                for (int ci = 0; ci < n; ci++) {
+                    uint32_t hh = tone_hash(ci + lvl * 31337, cj);
+                    if (((hh >> 24) & 0xff) > (lvl ? 110u : 120u)) continue;
+                    float r1 = (hh & 0xff) / 255.0f, r2 = ((hh >> 8) & 0xff) / 255.0f, r3 = ((hh >> 16) & 0xff) / 255.0f;
+                    float r = s * (lvl ? 0.07f + 0.17f * r1 * r1 : 0.05f + 0.33f * r1 * r1 * r1), room = s * 0.5f - r;
+                    pdf_circle(&c, (ci + 0.5f) * s + (r2 * 2 - 1) * room, (cj + 0.5f) * s + (r3 * 2 - 1) * room, r);
+                }
+        }
+        buf_s(&c, "f\n");
+        break;
+    }
+    }
+    /* the pattern is given in mm with y downwards, as on the page; its grid may be turned (rc, rs) */
+    char dict[320];
+    int id = pdf_new();
+    snprintf(dict, sizeof(dict), "/Type /Pattern /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 %.4f %.4f] /XStep %.4f /YStep %.4f "
+             "/Resources << >> /Matrix [%.5f %.5f %.5f %.5f 0 %.3f]", w, h, w, h, PT * rc, -PT * rs, -PT * rs, -PT * rc, PDF_H);
+    pdf_stream(id, dict, &c);
+    free(c.d);
+    if (pdf_npat < 64) { pdf_pat[pdf_npat].pitch = pitch_code; pdf_pat[pdf_npat].dens = dens; pdf_pat[pdf_npat++].id = id; }
+    return id;
+}
+
+/* one stroke, fill or part of an object: the pieces i..j-1, which are laid down as one */
+static void pdf_group(Buf *out, int i, int j, float pitch_code)
+{
+    const Seg *g0 = &segs[i];
+    float r = ((g0->color >> 16) & 0xff) / 255.0f, gr = ((g0->color >> 8) & 0xff) / 255.0f, bl = (g0->color & 0xff) / 255.0f;
+    int fading = g0->tone_pitch > 0 && (g0->tone_kind == 1 || g0->tone_kind == 2);
+    int pattern = g0->tone_pitch > 0 && !fading;
+    int grouped = g0->alpha < 256 && j - i > 1 && !fading; /* overlapping pieces must not show through each other */
+    Buf t = { 0 }, *b = grouped ? &t : out;
+    buf_s(b, "q 1 J 1 j\n");
+    if (g0->alpha < 256 && !grouped) buf_f(b, "/GA%d gs\n", g0->alpha);
+    if (g0->alpha < 256) pdf_alpha[g0->alpha] = 1;
+    if (pattern) {
+        int pid = pdf_pattern(pitch_code, g0->tone_density);
+        buf_f(b, "/CsP cs %.3f %.3f %.3f /P%d scn /CsP CS %.3f %.3f %.3f /P%d SCN\n", r, gr, bl, pid, r, gr, bl, pid);
+    } else buf_f(b, "%.3f %.3f %.3f rg %.3f %.3f %.3f RG\n", r, gr, bl, r, gr, bl);
+    if (fading) {
+        /* the shape as a window, and behind it rows of dots that grow smaller down (or up) the shape */
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (int k = i; k < j; k++) {
+            const Seg *g = &segs[k];
+            if (g->poly_n) pdf_poly(b, g);
+            else pdf_capsule(b, g, k == i || segs[k - 1].bx != g->ax || segs[k - 1].by != g->ay);
+            float m0 = (g->x0 - EXP_N * 0.5f) / EXP_Z + PAGE_W_MM * 0.5f, m1 = (g->x1 - EXP_N * 0.5f) / EXP_Z + PAGE_W_MM * 0.5f;
+            float n0 = (g->y0 - EXP_N * 0.5f) / EXP_Z + PAGE_H_MM * 0.5f, n1 = (g->y1 - EXP_N * 0.5f) / EXP_Z + PAGE_H_MM * 0.5f;
+            if (m0 < x0) x0 = m0;
+            if (n0 < y0) y0 = n0;
+            if (m1 > x1) x1 = m1;
+            if (n1 > y1) y1 = n1;
+        }
+        buf_s(b, "W n\n");
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > PAGE_W_MM) x1 = PAGE_W_MM;
+        if (y1 > PAGE_H_MM) y1 = PAGE_H_MM;
+        float p = g0->tone_pitch, s = p * 1.41421356f, hs = s * 0.5f;
+        for (int row = (int)floorf(y0 / hs) - 1; row * hs <= y1 + hs; row++) {
+            float my = row * hs, u = g0->gy1 > g0->gy0 ? (my - g0->gy0) / (g0->gy1 - g0->gy0) : 0;
+            u = u < 0 ? 0 : u > 1 ? 1 : u;
+            float dens = g0->tone_density * (g0->tone_kind == 1 ? 1 - u : u);
+            if (dens < 0.004f) continue;
+            float rad = p * sqrtf(dens / 3.14159265f), off = (row & 1) ? hs : 0, Y = PDF_H - my * PT;
+            buf_n(b, 2 * rad * PT); buf_s(b, "w\n");
+            int n = 0;
+            for (int col = (int)floorf((x0 - off) / s) - 1; col * s + off <= x1 + s; col++) {
+                float X = (col * s + off) * PT;
+                buf_n(b, X); buf_n(b, Y); buf_s(b, "m "); buf_n(b, X + 0.01f); buf_n(b, Y); buf_s(b, "l ");
+                if ((++n & 7) == 0) buf_s(b, "\n");
+            }
+            buf_s(b, "S\n");
+        }
+    } else {
+        Buf fill = { 0 };
+        float lw = -1;
+        int open = 0; /* a line of even width that is being continued */
+        for (int k = i; k < j; k++) {
+            const Seg *g = &segs[k];
+            if (g->poly_n) { pdf_poly(b, g); buf_s(b, "f\n"); continue; }
+            float big = g->ra > g->rb ? g->ra : g->rb, small = g->ra > g->rb ? g->rb : g->ra;
+            if (big - small > 0.10f * big) { /* it tapers: as an outline */
+                pdf_capsule(&fill, g, 1);
+                if (open) { buf_s(b, "S\n"); open = 0; }
+                continue;
+            }
+            float wd = ex_r(g->ra + g->rb); /* its width: twice the mean of the two ends */
+            int joins = open && fabsf(wd - lw) < 0.002f && segs[k - 1].bx == g->ax && segs[k - 1].by == g->ay;
+            if (!joins) {
+                if (open) buf_s(b, "S\n");
+                if (fabsf(wd - lw) >= 0.002f) { buf_f(b, "%.3f w ", wd); lw = wd; }
+                buf_n(b, ex_x(g->ax)); buf_n(b, ex_y(g->ay)); buf_s(b, "m ");
+            }
+            float bx = ex_x(g->bx), by = ex_y(g->by);
+            if (g->ax == g->bx && g->ay == g->by) bx += 0.01f; /* a dot */
+            buf_n(b, bx); buf_n(b, by); buf_s(b, "l ");
+            open = 1;
+        }
+        if (open) buf_s(b, "S\n");
+        if (fill.n) { buf_put(b, fill.d, fill.n); buf_s(b, "f\n"); }
+        free(fill.d);
+    }
+    buf_s(b, "Q\n");
+    if (grouped) {
+        int f = pdf_form(&t, 0);
+        buf_f(out, "q /GA%d gs /F%d Do Q\n", g0->alpha, f);
+        free(t.d);
+    }
+}
+
+/* the page that is loaded, as a page of the PDF; returns the number of the page object */
+static int pdf_page(int parent)
+{
+    int ocw = CW, och = CH;
+    CW = CH = EXP_N;
+    rv = (View){ EXP_Z, PAGE_W_MM * 0.5f, PAGE_H_MM * 0.5f };
+    min_radius_px = 0;
+    build_segs(nstrokes);
+    CW = ocw;
+    CH = och;
+
+    pdf_res = pdf_new();
+    pdf_xo.n = pdf_gs.n = 0;
+    pdf_ngs = 0;
+    memset(pdf_alpha, 0, sizeof(pdf_alpha));
+    Buf page = { 0 }, c = { 0 }, mask = { 0 };
+    buf_f(&page, "q 0 0 %.2f %.2f re W n 1 g 0 0 %.2f %.2f re f\n", PDF_W, PDF_H, PDF_W, PDF_H);
+    for (int z = 0; z < job_nz; z++) { /* layer by layer, from the bottom */
+        int any = 0;
+        c.n = 0;
+        for (int i = job_z0[z]; i < job_z1[z];) {
+            int j = i;
+            while (j < job_z1[z] && segs[j].sid == segs[i].sid) j++;
+            if (!segs[i].erase) {
+                /* the tone as it is stored: with the kind of its pattern in it */
+                float code = segs[i].tone_pitch > 0 ? segs[i].tone_kind * 10.0f + segs[i].tone_pitch : 0;
+                pdf_group(&c, i, j, code);
+                any = 1;
+                i = j;
+                continue;
+            }
+            /* eraser lines, as many as follow each other: a mask (white = stays) over all that is there so far */
+            while (j < job_z1[z] && segs[j].erase) j++;
+            if (any) {
+                mask.n = 0;
+                buf_f(&mask, "1 g 0 0 %.2f %.2f re f 0 g 0 G 1 J 1 j\n", PDF_W, PDF_H);
+                for (int k = i; k < j; k++) {
+                    const Seg *g = &segs[k];
+                    float bx = ex_x(g->bx), by = ex_y(g->by);
+                    if (g->ax == g->bx && g->ay == g->by) bx += 0.01f;
+                    buf_f(&mask, "%.3f w ", ex_r(g->ra + g->rb));
+                    buf_n(&mask, ex_x(g->ax)); buf_n(&mask, ex_y(g->ay)); buf_s(&mask, "m "); buf_n(&mask, bx); buf_n(&mask, by); buf_s(&mask, "l S\n");
+                }
+                int before = pdf_form(&c, 0), m = pdf_form(&mask, 1);
+                buf_f(&pdf_gs, "/GM%d << /SMask << /S /Luminosity /G %d 0 R >> >> ", ++pdf_ngs, m);
+                buf_f(&c, "q /GM%d gs /F%d Do Q\n", pdf_ngs, before);
+            }
+            i = j;
+        }
+        if (!any) continue;
+        int f = pdf_form(&c, 0);
+        buf_f(&page, "/F%d Do\n", f);
+    }
+    buf_s(&page, "Q\n");
+    int content = pdf_new(), id = pdf_new();
+    pdf_stream(content, "", &page);
+    Buf res = { 0 };
+    buf_s(&res, "<< /XObject << ");
+    if (pdf_xo.n) buf_put(&res, pdf_xo.d, pdf_xo.n);
+    buf_s(&res, ">> /ExtGState << ");
+    if (pdf_gs.n) buf_put(&res, pdf_gs.d, pdf_gs.n);
+    for (int a = 0; a < 256; a++)
+        if (pdf_alpha[a]) buf_f(&res, "/GA%d << /ca %.4f /CA %.4f >> ", a, a / 256.0f, a / 256.0f);
+    buf_f(&res, ">> /Pattern %d 0 R /ColorSpace << /CsP [/Pattern /DeviceRGB] >> >>", pdf_pat_dict);
+    pdf_obj(pdf_res, res.d);
+    char body[320];
+    snprintf(body, sizeof(body), "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R /Resources %d 0 R "
+             "/Group << /S /Transparency /CS /DeviceRGB >> >>", parent, PDF_W, PDF_H, content, pdf_res);
+    pdf_obj(id, body);
+    free(page.d); free(c.d); free(mask.d); free(res.d);
+    return id;
+}
+
+static char export_msg[900]; /* what the last export did, shown at the bottom of the library */
+
+/* ---------- a QR code, for an address to be opened on a phone ---------- */
+
+/*
+ * The smallest kind that holds a web address of up to 42 letters: version 3
+ * (29 x 29 squares), error correction level M. qr[y][x] is 1 where a square
+ * is dark. Returns 0 if the text is too long.
+ */
+#define QR_N 29
+static uint8_t qr[QR_N][QR_N], qr_fn[QR_N][QR_N]; /* qr_fn: squares that are not data (corners, timing lines ...) */
+
+static int qr_mul(int x, int y)
+{
+    int z = 0;
+    for (int i = 7; i >= 0; i--) {
+        z = (z << 1) ^ ((z >> 7) * 0x11D);
+        z ^= ((y >> i) & 1) * x;
+    }
+    return z & 0xff;
+}
+
+static void qr_set(int x, int y, int dark) { qr[y][x] = (uint8_t)(dark != 0); qr_fn[y][x] = 1; }
+
+static void qr_format(int mask)
+{
+    int data = mask, rem = data; /* level M is 0 in the two bits above the mask */
+    for (int i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+    int bits = ((data << 10) | rem) ^ 0x5412;
+    for (int i = 0; i <= 5; i++) qr_set(8, i, (bits >> i) & 1);
+    qr_set(8, 7, (bits >> 6) & 1);
+    qr_set(8, 8, (bits >> 7) & 1);
+    qr_set(7, 8, (bits >> 8) & 1);
+    for (int i = 9; i < 15; i++) qr_set(14 - i, 8, (bits >> i) & 1);
+    for (int i = 0; i < 8; i++) qr_set(QR_N - 1 - i, 8, (bits >> i) & 1);
+    for (int i = 8; i < 15; i++) qr_set(8, QR_N - 15 + i, (bits >> i) & 1);
+    qr_set(8, QR_N - 8, 1);
+}
+
+static int qr_masked(int mask, int x, int y)
+{
+    switch (mask) {
+    case 0: return (x + y) % 2 == 0;
+    case 1: return y % 2 == 0;
+    case 2: return x % 3 == 0;
+    case 3: return (x + y) % 3 == 0;
+    case 4: return (x / 3 + y / 2) % 2 == 0;
+    case 5: return x * y % 2 + x * y % 3 == 0;
+    case 6: return (x * y % 2 + x * y % 3) % 2 == 0;
+    default: return ((x + y) % 2 + x * y % 3) % 2 == 0;
+    }
+}
+
+static int qr_make(const char *text)
+{
+    enum { DATA = 44, ECC = 26 };
+    uint8_t cw[DATA + ECC], div[ECC], base[QR_N][QR_N];
+    int len = (int)strlen(text), n = 0;
+    if (len > DATA - 2) return 0;
+    /* the data: "bytes follow", how many, the bytes, an end mark, then filler */
+    memset(cw, 0, sizeof(cw));
+    cw[n++] = (uint8_t)(0x40 | (len >> 4));
+    cw[n] = (uint8_t)(len << 4);
+    for (int i = 0; i < len; i++) {
+        cw[n++] |= (uint8_t)((unsigned char)text[i] >> 4);
+        cw[n] = (uint8_t)((unsigned char)text[i] << 4);
+    }
+    n++;
+    for (int k = 0; n < DATA; k++) cw[n++] = (k & 1) ? 0x11 : 0xEC;
+    /* the check bytes (Reed-Solomon) */
+    memset(div, 0, sizeof(div));
+    div[ECC - 1] = 1;
+    for (int i = 0, root = 1; i < ECC; i++) {
+        for (int j = 0; j < ECC; j++) {
+            div[j] = (uint8_t)qr_mul(div[j], root);
+            if (j + 1 < ECC) div[j] ^= div[j + 1];
+        }
+        root = qr_mul(root, 2);
+    }
+    uint8_t *ec = cw + DATA;
+    for (int i = 0; i < DATA; i++) {
+        int f = cw[i] ^ ec[0];
+        memmove(ec, ec + 1, ECC - 1);
+        ec[ECC - 1] = 0;
+        for (int j = 0; j < ECC; j++) ec[j] ^= (uint8_t)qr_mul(div[j], f);
+    }
+    /* the fixed parts: timing lines, the three corner squares, the small square, room for the format */
+    memset(qr, 0, sizeof(qr));
+    memset(qr_fn, 0, sizeof(qr_fn));
+    for (int i = 0; i < QR_N; i++) { qr_set(6, i, i % 2 == 0); qr_set(i, 6, i % 2 == 0); }
+    const int cx[3] = { 3, QR_N - 4, 3 }, cy[3] = { 3, 3, QR_N - 4 };
+    for (int c = 0; c < 3; c++)
+        for (int dy = -4; dy <= 4; dy++)
+            for (int dx = -4; dx <= 4; dx++) {
+                int d = abs(dx) > abs(dy) ? abs(dx) : abs(dy), x = cx[c] + dx, y = cy[c] + dy;
+                if (x >= 0 && x < QR_N && y >= 0 && y < QR_N) qr_set(x, y, d != 2 && d != 4);
+            }
+    for (int dy = -2; dy <= 2; dy++)
+        for (int dx = -2; dx <= 2; dx++) qr_set(22 + dx, 22 + dy, (abs(dx) > abs(dy) ? abs(dx) : abs(dy)) != 1);
+    qr_format(0);
+    /* the data, in a zigzag from the bottom right */
+    int bit = 0;
+    for (int right = QR_N - 1; right >= 1; right -= 2) {
+        if (right == 6) right = 5;
+        for (int vert = 0; vert < QR_N; vert++)
+            for (int j = 0; j < 2; j++) {
+                int x = right - j, up = ((right + 1) & 2) == 0, y = up ? QR_N - 1 - vert : vert;
+                if (qr_fn[y][x] || bit >= (DATA + ECC) * 8) continue;
+                qr[y][x] = (cw[bit >> 3] >> (7 - (bit & 7))) & 1;
+                bit++;
+            }
+    }
+    /* of the eight ways to flip squares, the one with the fewest long runs and the most even mix */
+    memcpy(base, qr, sizeof(qr));
+    int best = 0, best_score = 1 << 30;
+    for (int m = 0; m < 9; m++) {
+        int mask = m < 8 ? m : best, score = 0, dark = 0;
+        memcpy(qr, base, sizeof(qr));
+        for (int y = 0; y < QR_N; y++)
+            for (int x = 0; x < QR_N; x++)
+                if (!qr_fn[y][x] && qr_masked(mask, x, y)) qr[y][x] ^= 1;
+        qr_format(mask);
+        if (m == 8) break;
+        for (int y = 0; y < QR_N; y++) {
+            int run = 1, runv = 1;
+            for (int x = 1; x < QR_N; x++) {
+                run = qr[y][x] == qr[y][x - 1] ? run + 1 : 1;
+                runv = qr[x][y] == qr[x - 1][y] ? runv + 1 : 1;
+                if (run == 5) score += 3; else if (run > 5) score++;
+                if (runv == 5) score += 3; else if (runv > 5) score++;
+            }
+            for (int x = 0; x < QR_N; x++) dark += qr[y][x];
+        }
+        score += abs(dark * 100 / (QR_N * QR_N) - 50) * 2;
+        if (score < best_score) { best_score = score; best = mask; }
+    }
+    return 1;
+}
+
+/* ---------- Google Drive: exports are sent there ---------- */
+
+/*
+ * The device has no browser, so the Google account is connected the way a
+ * television does it: the program asks Google for a short code and shows it;
+ * the user opens google.com/device on a phone (the QR code leads there),
+ * types the code and agrees. Meanwhile the program keeps asking Google
+ * whether that has happened, and then receives a token it can keep.
+ * The token only reaches files this program has uploaded itself.
+ *
+ * Two files next to the program:
+ *   gdrive_client.txt  the program's identity at Google: client id, client secret (two lines)
+ *   gdrive_token.txt   written here once connected: the token, the Drive folder
+ * Without the first, nothing of this is offered. The talking to Google is
+ * done by the curl program that comes with the device.
+ */
+static char gd_dir[200], gd_id[200], gd_secret[120];
+static char gd_refresh[700], gd_folder[160], gd_access[2600];
+static Uint32 gd_access_until;
+static int gd_loaded;
+
+/* may this go between quotes in a file of settings for curl? */
+static int gd_safe(const char *s)
+{
+    if (!s[0]) return 0;
+    for (; *s; s++)
+        if ((unsigned char)*s < 0x21 || (unsigned char)*s > 0x7e || *s == '"' || *s == '\\' || *s == '\'') return 0;
+    return 1;
+}
+
+static void gd_line(FILE *f, char *out, size_t n)
+{
+    out[0] = 0;
+    if (!f || !fgets(out, (int)n, f)) { out[0] = 0; return; }
+    out[strcspn(out, "\r\n")] = 0;
+    if (!gd_safe(out)) out[0] = 0;
+}
+
+/* is sending to Google Drive possible at all (is the program's identity there)? */
+static int gd_setup(void)
+{
+    const char *where[] = { ".", "/mnt/SDCARD/Apps/MangaDraw", "app" };
+    if (gd_loaded) return gd_id[0] != 0;
+    gd_loaded = 1;
+    for (int i = 0; i < 3 && !gd_id[0]; i++) {
+        char p[300];
+        snprintf(p, sizeof(p), "%s/gdrive_client.txt", where[i]);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        gd_line(f, gd_id, sizeof(gd_id));
+        gd_line(f, gd_secret, sizeof(gd_secret));
+        fclose(f);
+        if (!gd_secret[0]) gd_id[0] = 0;
+        if (gd_id[0]) snprintf(gd_dir, sizeof(gd_dir), "%s", where[i]);
+    }
+    if (!gd_id[0]) return 0;
+    char p[300];
+    snprintf(p, sizeof(p), "%s/gdrive_token.txt", gd_dir);
+    FILE *f = fopen(p, "r");
+    if (f) {
+        gd_line(f, gd_refresh, sizeof(gd_refresh));
+        gd_line(f, gd_folder, sizeof(gd_folder));
+        fclose(f);
+    }
+    return 1;
+}
+
+static void gd_save(void)
+{
+    char p[300];
+    snprintf(p, sizeof(p), "%s/gdrive_token.txt", gd_dir);
+    if (!gd_refresh[0]) { unlink(p); return; }
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    fprintf(f, "%s\n%s\n", gd_refresh, gd_folder);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+}
+
+/*
+ * One request to Google. What to ask is given as settings for curl (one per
+ * line), which are put in a file so that nothing passes through a shell.
+ * The answer comes back in out, and the number of the HTTP status is returned
+ * (0: no connection).
+ */
+#define GD_CFG "/tmp/mangadraw_net.cfg"
+#define GD_HDR "/tmp/mangadraw_hdr.txt"
+static int gd_call(const char *settings, int seconds, char *out, size_t n)
+{
+    char ca[300];
+    out[0] = 0;
+    int fd = open(GD_CFG, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return 0; }
+    snprintf(ca, sizeof(ca), "%s/cacert.pem", gd_dir);
+    fprintf(f, "silent\nmax-time = %d\nconnect-timeout = 12\nwrite-out = \"\\nHTTP=%%{http_code}\"\n", seconds);
+    if (access(ca, R_OK) == 0) fprintf(f, "cacert = \"%s\"\n", ca);
+    fputs(settings, f);
+    fclose(f);
+    FILE *p = popen("curl -K " GD_CFG " 2>/dev/null", "r");
+    size_t k = 0;
+    if (p) {
+        size_t r;
+        while (k + 1 < n && (r = fread(out + k, 1, n - 1 - k, p)) > 0) k += r;
+        char sink[512];
+        while (fread(sink, 1, sizeof(sink), p) > 0) {}
+        pclose(p);
+    }
+    out[k] = 0;
+    unlink(GD_CFG);
+    char *h = NULL;
+    for (char *q = out; (q = strstr(q, "\nHTTP=")) != NULL; q++) h = q; /* the last one is curl's */
+    if (!h) return 0;
+    int code = atoi(h + 6);
+    *h = 0;
+    return code;
+}
+
+/* the text that belongs to a name in an answer in JSON; 0 if it is not there */
+static int gd_json(const char *js, const char *key, char *out, size_t n)
+{
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(js, pat);
+    out[0] = 0;
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    size_t k = 0;
+    if (*p == '"') {
+        for (p++; *p && *p != '"' && k + 1 < n; p++) {
+            if (*p == '\\' && p[1]) p++;
+            out[k++] = *p;
+        }
+    } else {
+        while (*p && *p != ',' && *p != '}' && *p != '\n' && *p != ' ' && k + 1 < n) out[k++] = *p++;
+    }
+    out[k] = 0;
+    return k > 0;
+}
+
+/* ----- connecting: the screen with the code ----- */
+
+enum { LINK_OFF, LINK_WAIT, LINK_DONE, LINK_FAILED };
+static int link_state, link_back, link_declined, link_interval;
+static char link_code[40], link_url[80], link_device[400], link_note[160];
+static Uint32 link_next, link_until;
+
+static void link_open(void)
+{
+    static char ans[6000];
+    char set[900], v[40];
+    link_back = mode;
+    mode = MODE_LINK;
+    link_state = LINK_FAILED;
+    link_code[0] = 0;
+    snprintf(set, sizeof(set), "url = \"https://oauth2.googleapis.com/device/code\"\n"
+             "data = \"client_id=%s&scope=https%%3A%%2F%%2Fwww.googleapis.com%%2Fauth%%2Fdrive.file\"\n", gd_id);
+    int code = gd_call(set, 25, ans, sizeof(ans));
+    if (code != 200 || !gd_json(ans, "device_code", link_device, sizeof(link_device)) || !gd_safe(link_device) ||
+        !gd_json(ans, "user_code", link_code, sizeof(link_code))) {
+        printf("google: no code (%d) %.200s\n", code, ans);
+        fflush(stdout);
+        snprintf(link_note, sizeof(link_note), code ? "Google did not answer as expected (%d)." : "No connection. Is the Wi-Fi on?", code);
+        return;
+    }
+    if (!gd_json(ans, "verification_url", link_url, sizeof(link_url))) snprintf(link_url, sizeof(link_url), "https://www.google.com/device");
+    link_interval = gd_json(ans, "interval", v, sizeof(v)) ? atoi(v) : 5;
+    if (link_interval < 2) link_interval = 5;
+    int life = gd_json(ans, "expires_in", v, sizeof(v)) ? atoi(v) : 1800;
+    link_until = SDL_GetTicks() + (Uint32)life * 1000u;
+    link_next = SDL_GetTicks() + (Uint32)link_interval * 1000u;
+    link_state = LINK_WAIT;
+    link_note[0] = 0;
+    if (!qr_make(link_url)) memset(qr, 0, sizeof(qr));
+}
+
+/* called again and again while the screen shows: has the user agreed yet? Returns 1 if the screen changed */
+static int link_tick(void)
+{
+    static char ans[8000];
+    char set[1600], err[60];
+    if (link_state != LINK_WAIT || (Sint32)(SDL_GetTicks() - link_next) < 0) return 0;
+    if ((Sint32)(SDL_GetTicks() - link_until) > 0) {
+        link_state = LINK_FAILED;
+        snprintf(link_note, sizeof(link_note), "The code is no longer valid. Press A for a new one.");
+        return 1;
+    }
+    snprintf(set, sizeof(set), "url = \"https://oauth2.googleapis.com/token\"\n"
+             "data = \"client_id=%s&client_secret=%s&device_code=%s&grant_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Agrant-type%%3Adevice_code\"\n",
+             gd_id, gd_secret, link_device);
+    int code = gd_call(set, 20, ans, sizeof(ans));
+    link_next = SDL_GetTicks() + (Uint32)link_interval * 1000u;
+    if (code == 200 && gd_json(ans, "refresh_token", gd_refresh, sizeof(gd_refresh)) && gd_safe(gd_refresh)) {
+        char v[40];
+        if (gd_json(ans, "access_token", gd_access, sizeof(gd_access)) && gd_safe(gd_access))
+            gd_access_until = SDL_GetTicks() + (Uint32)((gd_json(ans, "expires_in", v, sizeof(v)) ? atoi(v) : 3000) - 120) * 1000u;
+        else gd_access[0] = 0;
+        gd_folder[0] = 0;
+        gd_save();
+        link_state = LINK_DONE;
+        snprintf(link_note, sizeof(link_note), "Connected. Exports now go to the folder MangaDraw in your Google Drive.");
+        return 1;
+    }
+    gd_refresh[0] = 0;
+    gd_json(ans, "error", err, sizeof(err));
+    if (code == 0 || strcmp(err, "authorization_pending") == 0) return 0; /* not yet (or the net was away for a moment) */
+    if (strcmp(err, "slow_down") == 0) { link_interval += 5; return 0; }
+    printf("google: connecting failed (%d) %.200s\n", code, ans);
+    fflush(stdout);
+    link_state = LINK_FAILED;
+    snprintf(link_note, sizeof(link_note), strcmp(err, "access_denied") == 0 ? "Access was not given. Press A to try again."
+                                                                             : "That did not work. Press A to try again.");
+    return 1;
+}
+
+static void link_button(int b)
+{
+    ui_dirty = 1;
+    if (b == SDL_CONTROLLER_BUTTON_A && link_state == LINK_FAILED) { link_open(); return; }
+    if (b == SDL_CONTROLLER_BUTTON_B || (b == SDL_CONTROLLER_BUTTON_A && link_state == LINK_DONE)) {
+        if (link_state != LINK_DONE) link_declined = 1; /* not asked again until the program is started anew */
+        link_state = LINK_OFF;
+        mode = link_back;
+    }
+}
+
+/* ----- sending a file ----- */
+
+/* a token to act with, fresh enough; 0 if there is none to be had */
+static int gd_token(void)
+{
+    static char ans[8000];
+    char set[1400], v[40];
+    if (!gd_refresh[0]) return 0;
+    if (gd_access[0] && (Sint32)(gd_access_until - SDL_GetTicks()) > 0) return 1;
+    snprintf(set, sizeof(set), "url = \"https://oauth2.googleapis.com/token\"\n"
+             "data = \"client_id=%s&client_secret=%s&refresh_token=%s&grant_type=refresh_token\"\n", gd_id, gd_secret, gd_refresh);
+    int code = gd_call(set, 25, ans, sizeof(ans));
+    if (code == 200 && gd_json(ans, "access_token", gd_access, sizeof(gd_access)) && gd_safe(gd_access)) {
+        gd_access_until = SDL_GetTicks() + (Uint32)((gd_json(ans, "expires_in", v, sizeof(v)) ? atoi(v) : 3000) - 120) * 1000u;
+        return 1;
+    }
+    gd_access[0] = 0;
+    if (code == 400 || code == 401) { /* the connection was taken back at Google: it has to be made again */
+        printf("google: the token is no longer accepted (%d) %.200s\n", code, ans);
+        gd_refresh[0] = 0;
+        gd_save();
+    }
+    return 0;
+}
+
+/* the first "id" in a list of files that Google answered with */
+static int gd_first_id(const char *ans, char *out, size_t n)
+{
+    const char *p = strstr(ans, "\"files\"");
+    return p && gd_json(p, "id", out, n) && gd_safe(out);
+}
+
+/* sends a file to the folder MangaDraw (made if it is not there), in place of one of the same name. 1 sent, -1 not */
+static int gd_upload(const char *path, const char *name)
+{
+    static char ans[12000];
+    char set[5000], id[160], loc[1200];
+    Uint32 t0 = SDL_GetTicks();
+    if (!gd_safe(path) || !gd_safe(name)) return -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!gd_token()) return -1;
+        if (!gd_folder[0]) { /* the folder: the one this program made before, or a new one */
+            snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/drive/v3/files?q=name%%3D%%27MangaDraw%%27%%20and%%20mimeType%%3D%%27application%%2Fvnd.google-apps.folder%%27"
+                     "%%20and%%20trashed%%3Dfalse&fields=files(id)\"\nheader = \"Authorization: Bearer %s\"\n", gd_access);
+            if (gd_call(set, 30, ans, sizeof(ans)) != 200) return -1;
+            if (!gd_first_id(ans, gd_folder, sizeof(gd_folder))) {
+                snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/drive/v3/files?fields=id\"\nheader = \"Authorization: Bearer %s\"\n"
+                         "header = \"Content-Type: application/json\"\n"
+                         "data = \"{\\\"name\\\":\\\"MangaDraw\\\",\\\"mimeType\\\":\\\"application/vnd.google-apps.folder\\\"}\"\n", gd_access);
+                if (gd_call(set, 30, ans, sizeof(ans)) != 200 || !gd_json(ans, "id", gd_folder, sizeof(gd_folder)) || !gd_safe(gd_folder)) {
+                    gd_folder[0] = 0;
+                    return -1;
+                }
+            }
+            gd_save();
+        }
+        /* is a file of this name there already? Then it is replaced */
+        snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/drive/v3/files?q=name%%3D%%27%s%%27%%20and%%20%%27%s%%27%%20in%%20parents%%20and%%20trashed%%3Dfalse&fields=files(id)\"\n"
+                 "header = \"Authorization: Bearer %s\"\n", name, gd_folder, gd_access);
+        int code = gd_call(set, 30, ans, sizeof(ans));
+        if (code != 200) return -1;
+        int have = gd_first_id(ans, id, sizeof(id));
+        /* tell Google a file is coming; it answers with the address to send it to */
+        if (have) snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/upload/drive/v3/files/%s?uploadType=resumable\"\nrequest = \"PATCH\"\n"
+                           "header = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json; charset=UTF-8\"\n"
+                           "header = \"X-Upload-Content-Type: application/pdf\"\ndata = \"{}\"\ndump-header = \"" GD_HDR "\"\n", id, gd_access);
+        else snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable\"\n"
+                      "header = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json; charset=UTF-8\"\n"
+                      "header = \"X-Upload-Content-Type: application/pdf\"\n"
+                      "data = \"{\\\"name\\\":\\\"%s\\\",\\\"parents\\\":[\\\"%s\\\"]}\"\ndump-header = \"" GD_HDR "\"\n", gd_access, name, gd_folder);
+        unlink(GD_HDR);
+        code = gd_call(set, 30, ans, sizeof(ans));
+        loc[0] = 0;
+        FILE *h = fopen(GD_HDR, "r");
+        if (h) {
+            char line[1400];
+            while (fgets(line, sizeof(line), h))
+                if (strncasecmp(line, "location:", 9) == 0) {
+                    char *v = line + 9;
+                    while (*v == ' ') v++;
+                    v[strcspn(v, "\r\n")] = 0;
+                    snprintf(loc, sizeof(loc), "%s", v);
+                }
+            fclose(h);
+            unlink(GD_HDR);
+        }
+        if (code == 404 && attempt == 0) { gd_folder[0] = 0; continue; } /* the folder was removed at Google: make it anew */
+        if (code != 200 || !gd_safe(loc)) { printf("google: upload not begun (%d) %.200s\n", code, ans); return -1; }
+        snprintf(set, sizeof(set), "url = \"%s\"\nupload-file = \"%s\"\nheader = \"Content-Type: application/pdf\"\n", loc, path);
+        code = gd_call(set, 900, ans, sizeof(ans));
+        printf("upload: %s -> %d, %u ms\n", name, code, (unsigned)(SDL_GetTicks() - t0));
+        fflush(stdout);
+        return code == 200 || code == 201 ? 1 : -1;
+    }
+    return -1;
+}
+
+/* pages of a book (their numbers, n of them) into one PDF; the name of the file comes from the book's title */
+static void export_pdf(int book, const int *pages, int n, int first_no)
+{
+    char dir[600], title[TITLE_MAX], name[TITLE_MAX + 8], path[700], tmp[720];
+    int k = 0;
+    title_load(book, title);
+    for (const char *p = title; *p && k < TITLE_MAX - 1; p++)
+        name[k++] = isalnum((unsigned char)*p) ? *p : '_';
+    name[k] = 0;
+    if (!k) snprintf(name, sizeof(name), "book_%04d", book);
+    snprintf(dir, sizeof(dir), "%s/export", data_dir);
+    mkdir(data_dir, 0755);
+    mkdir(dir, 0755);
+    if (first_no > 0) snprintf(path, sizeof(path), "%s/%s_p%02d.pdf", dir, name, first_no);
+    else snprintf(path, sizeof(path), "%s/%s.pdf", dir, name);
+    snprintf(tmp, sizeof(tmp), "%s.part", path);
+    pdf_fp = fopen(tmp, "wb");
+    if (!pdf_fp) { snprintf(export_msg, sizeof(export_msg), "Could not write %s", path); return; }
+    Uint32 t0 = SDL_GetTicks();
+    pdf_nobj = 0;
+    pdf_npat = 0;
+    fprintf(pdf_fp, "%%PDF-1.4\n%%\xe2\xe3\xcf\xd3\n");
+    int catalog = pdf_new(), tree = pdf_new();
+    pdf_pat_dict = pdf_new();
+    Buf kids = { 0 };
+    for (int i = 0; i < n; i++) {
+        page_load(book, pages[i]);
+        buf_f(&kids, "%d 0 R ", pdf_page(tree));
+        strokes_clear();
+    }
+    Buf b = { 0 };
+    buf_s(&b, "<< ");
+    for (int i = 0; i < pdf_npat; i++) buf_f(&b, "/P%d %d 0 R ", pdf_pat[i].id, pdf_pat[i].id);
+    buf_s(&b, ">>");
+    pdf_obj(pdf_pat_dict, b.d);
+    b.n = 0;
+    buf_f(&b, "<< /Type /Pages /Count %d /Kids [ %s] >>", n, kids.d ? kids.d : "");
+    pdf_obj(tree, b.d);
+    b.n = 0;
+    buf_f(&b, "<< /Type /Catalog /Pages %d 0 R >>", tree);
+    pdf_obj(catalog, b.d);
+    long xref = ftell(pdf_fp);
+    fprintf(pdf_fp, "xref\n0 %d\n0000000000 65535 f \n", pdf_nobj + 1);
+    for (int i = 1; i <= pdf_nobj; i++) fprintf(pdf_fp, "%010ld 00000 n \n", pdf_off[i]);
+    fprintf(pdf_fp, "trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%ld\n%%%%EOF\n", pdf_nobj + 1, catalog, xref);
+    int bad = ferror(pdf_fp);
+    fflush(pdf_fp);
+    fsync(fileno(pdf_fp));
+    long size = ftell(pdf_fp);
+    if (fclose(pdf_fp) != 0) bad = 1;
+    pdf_fp = NULL;
+    free(kids.d); free(b.d);
+    if (bad || rename(tmp, path) != 0) { unlink(tmp); snprintf(export_msg, sizeof(export_msg), "Could not write %s", path); return; }
+    printf("export: %s, %d pages, %ld bytes, %u ms\n", path, n, size, (unsigned)(SDL_GetTicks() - t0));
+    fflush(stdout);
+    const char *file = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    int sent = gd_setup() && gd_refresh[0] ? gd_upload(path, file) : 0;
+    if (sent > 0) { /* the copy on Google Drive is the export; the one here has done its work */
+        unlink(path);
+        rmdir(dir); /* goes only if nothing else is in it */
+        snprintf(export_msg, sizeof(export_msg), "Sent %s (%ld KB) to Google Drive, folder MangaDraw", file, (size + 1023) / 1024);
+    } else if (sent < 0) snprintf(export_msg, sizeof(export_msg), "Not sent, is the Wi-Fi on? Kept as export/%s (%ld KB)", file, (size + 1023) / 1024);
+    else snprintf(export_msg, sizeof(export_msg), "Saved %s  (%d page%s, %ld KB)", path, n, n == 1 ? "" : "s", (size + 1023) / 1024);
+}
+
+static void ui_draw(void);
+static void present(void);
+
 static void ui_button(int b)
 {
     if (moving) { ui_dirty = 1; move_button(b); return; }
@@ -3385,6 +4828,7 @@ static void ui_button(int b)
     int was_armed = del_armed;
     del_armed = 0; /* anything but a second X cancels a delete */
     ui_dirty = 1;
+    export_msg[0] = 0;
 
     if (!in_book) { /* the library is a list: one book per row */
         if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) { if (sel_book > 0) sel_book--; return; }
@@ -3452,6 +4896,28 @@ static void ui_button(int b)
             if (sel_book > nbooks) sel_book = nbooks;
         }
         break;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: /* export: the selected page, or in the library the whole selected book */
+        if ((in_book ? sel_page < npages : sel_book < nbooks) && gd_setup() && !gd_refresh[0] && !link_declined) {
+            link_open(); /* Google Drive is not connected yet: that comes first; then R1 again */
+            return;
+        }
+        {   /* it can take a while: say so first */
+            snprintf(export_msg, sizeof(export_msg), gd_setup() && gd_refresh[0] ? "Making the PDF and sending it to Google Drive ..." : "Making the PDF ...");
+            ui_draw();
+            present();
+            export_msg[0] = 0;
+        }
+        if (in_book && sel_page < npages) export_pdf(cur_book, &page_ids[sel_page], 1, sel_page + 1);
+        else if (!in_book && sel_book < nbooks) {
+            char dir[600];
+            int *ids = NULL;
+            book_path(dir, sizeof(dir), book_ids[sel_book]);
+            int n = scan_ids(dir, "page_", ".mdp", &ids);
+            if (n > 0) export_pdf(book_ids[sel_book], ids, n, 0);
+            else snprintf(export_msg, sizeof(export_msg), "This book has no pages to export.");
+            free(ids);
+        }
+        return; /* the message stays until the next button */
     case SDL_CONTROLLER_BUTTON_Y: /* pick up the selected page to move it */
         if (in_book && sel_page < npages && npages > 1) moving = 1;
         break;
@@ -3547,9 +5013,11 @@ static void lib_draw(void)
     if (nbooks == 0)
         text(font_small, "No books yet. Press A to make one.", ROW_X + 24, ROW_Y + ROW_H + 30, 0, grey);
 
-    const char *hint = "Up / down move      A open / add      Y title      X delete      MENU quit";
+    const char *hint = "Up / down move    A open / add    Y title    X delete    R1 book as PDF    MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
-    text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 } : grey);
+    if (export_msg[0]) hint = export_msg;
+    text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
+                                           : export_msg[0] ? (SDL_Color){ 130, 220, 150, 255 } : grey);
 }
 
 static void title_draw(void)
@@ -3627,11 +5095,42 @@ static void title_draw(void)
                                : "Arrows + A type, or tap keys with the pen      B delete      Y done", W / 2, H - 46, 1, grey);
 }
 
+/* the screen on which Google Drive is connected: where to go on the phone, and the code to type there */
+static void link_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 }, gold = { 255, 190, 60, 255 };
+    SDL_SetRenderDrawColor(ren, 20, 20, 20, 255);
+    SDL_RenderClear(ren);
+    text(font_big, "Connect Google Drive", W / 2, 40, 1, white);
+    if (link_state == LINK_WAIT) {
+        int m = 9, n = (QR_N + 8) * m, x0 = 90, y0 = 150; /* a white rim four squares wide belongs to the code */
+        box(x0, y0, n, n, 255, 255, 255);
+        for (int y = 0; y < QR_N; y++)
+            for (int x = 0; x < QR_N; x++)
+                if (qr[y][x]) box(x0 + (x + 4) * m, y0 + (y + 4) * m, m, m, 0, 0, 0);
+        int tx = x0 + n + 60;
+        text(font_small, "1.  Scan the code with your phone, or open", tx, 170, 0, white);
+        text(font_small, link_url, tx + 44, 206, 0, gold);
+        text(font_small, "2.  Type this code there:", tx, 270, 0, white);
+        rbox(tx + 40, 312, 380, 84, 14, 0, 0, 0);
+        text(font_big, link_code, tx + 230, 334, 1, gold);
+        text(font_small, "3.  Choose your Google account and allow.", tx, 430, 0, white);
+        text(font_small, "MangaDraw can then only reach the files", tx, 490, 0, grey);
+        text(font_small, "it has sent itself, nothing else in your Drive.", tx, 522, 0, grey);
+        text(font_small, "Waiting for you to finish on the phone ...          B  not now", W / 2, H - 46, 1, grey);
+    } else {
+        text(font_small, link_note, W / 2, H / 2 - 30, 1, link_state == LINK_DONE ? (SDL_Color){ 130, 220, 150, 255 } : white);
+        text(font_small, link_state == LINK_DONE ? "A or B  back.  Then R1 again to export." : "A  try again          B  not now (exports stay on the SD card)",
+             W / 2, H - 46, 1, grey);
+    }
+}
+
 static void ui_draw(void)
 {
     const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 }, dark = { 40, 40, 40, 255 };
     if (mode == MODE_LIBRARY) { lib_draw(); return; }
     if (mode == MODE_TITLE) { title_draw(); return; }
+    if (mode == MODE_LINK) { link_draw(); return; }
     int in_book = (mode == MODE_BOOK);
     int count = in_book ? npages : nbooks;
     int sel = in_book ? sel_page : sel_book;
@@ -3707,11 +5206,13 @@ static void ui_draw(void)
         text(font_small, in_book ? "This book has no pages yet. Press A to add one."
                                  : "No books yet. Press A to make one.", GRID_X + CELL_W + 17, GRID_Y + 100, 0, grey);
 
-    const char *hint = in_book ? "Arrows move    A open / add    B back    X delete    Y move page    MENU quit"
+    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move page   R1 page as PDF   MENU quit"
                                : "Arrows move      A open / add      X delete      MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
     if (moving) hint = "Arrows move the page.  A or Y puts it down.";
+    if (export_msg[0]) hint = export_msg;
     text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
+                                           : export_msg[0] ? (SDL_Color){ 130, 220, 150, 255 }
                                            : moving ? (SDL_Color){ 130, 190, 255, 255 } : grey);
 }
 
@@ -3861,6 +5362,9 @@ static SDL_Rect lp_rect(int row)
     return q;
 }
 
+static void tone_swatch(int t, int x, int y, int n, uint32_t color);
+static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 6 : type == OT_EFFECT ? 5 : 0; }
+
 /* button k of the right column */
 static SDL_Rect lp_brect(int k)
 {
@@ -3868,7 +5372,9 @@ static SDL_Rect lp_brect(int k)
         SDL_Rect q = { LP_RX + (k % 2) * 190, LP_Y + 56 + (k / 2) * 58, 182, 50 };
         return q;
     }
-    SDL_Rect q = { LP_RX, LP_Y + 286 + (k - LP_ADD) * 58, LP_RW, 50 };
+    int nset = obj_nset(lay_type[lay_order[lp_row_z(lpanel_sel)]]); /* many settings stand closer together */
+    int step = nset <= 5 ? 58 : nset <= 6 ? 54 : 42;
+    SDL_Rect q = { LP_RX, LP_Y + 274 + (k - LP_ADD) * step, LP_RW, step - (nset <= 6 ? 8 : 6) };
     return q;
 }
 
@@ -4377,7 +5883,6 @@ static void obj_overlay(void)
 
 /* ----- an object's settings: the buttons at the right of the layers panel ----- */
 
-static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 5 : type == OT_TEXT ? 4 : type == OT_EFFECT ? 5 : 0; }
 
 static float cyc(float v, const float *l, int n)
 {
@@ -4410,13 +5915,16 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
 {
     static const float lines_b[] = { 0.3f, 0.5f, 0.8f, 1.2f }, lines_p[] = { 0.3f, 0.5f, 0.8f, 1.2f, 2.0f };
     static const char *pstyle[] = { "SOLID", "DOUBLE", "NO LINE" };
-    static const float gut[] = { 1, 2, 3, 4, 6, 8, 12, 16, 24 }, tsz[] = { 2.5f, 3, 3.5f, 4, 5, 6, 8, 12, 16 };
+    static const float gut[] = { 1, 2, 3, 4, 6, 8, 12, 16, 24 };
     static const float cnt[] = { 40, 80, 140, 220 }, lw[] = { 0.3f, 0.6f, 1.0f, 1.6f }, gap[] = { 0.15f, 0.30f, 0.45f, 0.60f };
     static const char *shape[] = { "ROUND", "BOX", "SHOUT", "CLOUD" }, *kind[] = { "FOCUS LINES", "SPEED LINES", "BURST" };
     Obj *o = &lay_obj[id];
-    int type = lay_type[id], text_key = (type == OT_BUBBLE && k == 3) || (type == OT_TEXT && k == 2);
+    static const char *look[] = { "WHITE, BLACK LINE", "BLACK, WHITE LINE", "BLACK, BLACK LINE" };
+    static const float oln[] = { 0, 0.2f, 0.4f, 0.7f, 1.0f, 1.5f, 2.0f, 3.0f };
+    int type = lay_type[id], text_key = (type == OT_BUBBLE && k == 6) || (type == OT_TEXT && k == 4);
     buf[0] = 0;
     if (act && text_key) { obj_text_edit(id); return; }
+    if (act && type == OT_TEXT && (k == 1 || k == 2)) { panel_open_obj(id, k); return; } /* the chooser of colours and tones */
     if (act) ohist_push(id);
     switch (type) {
     case OT_PANELS:
@@ -4439,16 +5947,24 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         break;
     case OT_BUBBLE:
         if (k == 0) { if (act) o->style = (o->style + 1) % 4; snprintf(buf, n, "SHAPE   %s", shape[o->style & 3]); }
-        if (k == 1) { if (act) o->line = cyc(o->line, lines_b, 4); snprintf(buf, n, "LINE   %g mm", o->line); }
-        if (k == 2) { if (act) o->size = cyc(o->size, tsz, 7); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
-        if (k == 3) snprintf(buf, n, "EDIT TEXT");
-        if (k == 4) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FONT   %s", ed_font_name[o->font % 3]); }
+        if (k == 1) { if (act) o->look = (o->look + 1) % 3; snprintf(buf, n, "COLOURS   %s", look[o->look % 3]); }
+        if (k == 2) { if (act) o->line = cyc(o->line, lines_b, 4); snprintf(buf, n, "LINE   %g mm", o->line); }
+        if (k == 3) { if (act) o->dash = !o->dash; snprintf(buf, n, "LINE STYLE   %s", o->dash ? "DASHED" : "SOLID"); }
+        if (k == 4) { if (act) o->tailkind = !o->tailkind; snprintf(buf, n, "TAIL   %s", o->tailkind ? "SMALL BUBBLES" : "POINTED"); }
+        if (k == 5) { if (act) o->size = cyc(o->size, ed_sizes, ED_SIZES); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
+        if (k == 6) snprintf(buf, n, "EDIT TEXT");
+        if (k == 7) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FONT   %s", ed_font_name[o->font % 3]); }
         break;
     case OT_TEXT:
-        if (k == 0) { if (act) o->size = cyc(o->size, tsz, 9); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
-        if (k == 1) { if (act) o->color = o->color ? 0 : 0xffffff; snprintf(buf, n, "COLOUR   %s", o->color ? "WHITE" : "BLACK"); }
-        if (k == 2) snprintf(buf, n, "EDIT TEXT");
-        if (k == 3) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FONT   %s", ed_font_name[o->font % 3]); }
+        if (k == 0) { if (act) o->size = cyc(o->size, ed_sizes, ED_SIZES); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
+        if (k == 1) snprintf(buf, n, "FILL");       /* these two open the chooser of colours and tones */
+        if (k == 2) snprintf(buf, n, "OUTLINE");
+        if (k == 3) {
+            if (act) o->oline = cyc(o->oline, oln, 8);
+            if (o->oline > 0) snprintf(buf, n, "OUTLINE WIDTH   %g mm", o->oline); else snprintf(buf, n, "OUTLINE WIDTH   NONE");
+        }
+        if (k == 4) snprintf(buf, n, "EDIT TEXT");
+        if (k == 5) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FONT   %s", ed_font_name[o->font % 3]); }
         break;
     case OT_EFFECT:
         if (k == 0) { if (act) o->style = (o->style + 1) % 3; snprintf(buf, n, "KIND   %s", kind[o->style % 3]); }
@@ -4469,6 +5985,7 @@ static void lpanel_toggle(void)
     stroke_finish();
     lpanel_open = !lpanel_open;
     panel_open = 0;
+    panel_obj = 0;
     lpanel_del = 0;
     lp_focus = 0;
     og = -1;
@@ -4621,9 +6138,22 @@ static void lpanel_draw(void)
         if (k < LP_ADD) snprintf(buf, sizeof(buf), "+ %s", obj_type_name[k]);
         else obj_setting(sel_id, k - LP_ADD, 0, buf, sizeof(buf));
         text(font_small, buf, q.x + 16, q.y + q.h / 2 - 14, 0, can ? white : grey);
+        if (lay_type[sel_id] == OT_TEXT && (k == LP_ADD + 1 || k == LP_ADD + 2)) { /* what the fill / the outline is now */
+            const Obj *o = &lay_obj[sel_id];
+            uint32_t c = k == LP_ADD + 1 ? o->color : o->ocolor;
+            int sw = q.h - 12, sx = q.x + q.w - sw - 8, sy = q.y + 6, ti = 0;
+            float tp = k == LP_ADD + 1 ? o->tone : o->otone, td = k == LP_ADD + 1 ? o->tdens : o->otdens;
+            for (int t = 1; t < TONES; t++)
+                if (tones[t][0] == tp && tones[t][1] == td) ti = t;
+            rbox(sx - 2, sy - 2, sw + 4, sw + 4, 6, 120, 120, 120);
+            if (ti) {
+                rbox(sx, sy, sw, sw, 4, 255, 255, 255);
+                tone_swatch(ti, sx, sy, sw, c);
+            } else rbox(sx, sy, sw, sw, 4, (int)(c >> 16) & 0xff, (int)(c >> 8) & 0xff, (int)c & 0xff);
+        }
     }
     layer_label(sel_id, buf, sizeof(buf));
-    text(font_small, nset ? buf : "An ink layer: draw on it with the pen", LP_RX, LP_Y + 250, 0, grey);
+    text(font_small, nset ? buf : "An ink layer: draw on it with the pen", LP_RX, LP_Y + 238, 0, grey);
     text(font_small, "A work on it     Y name     L1 show / hide     X delete     B close", LP_X + LP_W / 2, LP_Y + LP_H - 74, 1, grey);
     text(font_small, "R1 / R2: move it up / down     Arrow right: the buttons     Pen: tap anything", LP_X + LP_W / 2, LP_Y + LP_H - 42, 1, grey);
 }
@@ -4660,14 +6190,18 @@ static void obj_reset(void)
  * so they can be tinted with any colour.
  */
 #define TONE_SW 56
-static void tone_swatch(int t, int x, int y, int n)
+static void tone_swatch(int t, int x, int y, int n, uint32_t color)
 {
     static SDL_Texture *tx[TONES];
     if (!tx[t]) {
         static uint32_t px[TONE_SW * TONE_SW];
-        Seg g = { .tone_pitch = tones[t][0], .tone_density = tones[t][1] };
-        g.tone_r = g.tone_pitch * sqrtf(g.tone_density / 3.14159265f);
-        View v = { 14.0f, 0, 0 }; /* 14 pixels per mm: the dots are clearly visible */
+        static const float sz[TONE_KINDS] = { 14, 14, 14, 14, 9, 12, 6.5f, 6.5f, 9 };
+        Seg g;
+        memset(&g, 0, sizeof(g));
+        seg_tone(&g, tones[t][0], tones[t][1], 0, 0);
+        View v = { sz[g.tone_kind], 0, 0 }; /* 14 pixels per mm: the dots are clearly visible; less for the large patterns */
+        g.gy0 = -TONE_SW * 0.5f / v.zoom;
+        g.gy1 = TONE_SW * 0.5f / v.zoom;
         int ocw = CW, och = CH;
         CW = CH = TONE_SW;
         for (int yy = 0; yy < TONE_SW; yy++)
@@ -4683,7 +6217,7 @@ static void tone_swatch(int t, int x, int y, int n)
         SDL_SetTextureBlendMode(tx[t], SDL_BLENDMODE_BLEND);
     }
     SDL_Rect src = { 0, 0, n < TONE_SW ? n : TONE_SW, n < TONE_SW ? n : TONE_SW }, dst = { x, y, n, n };
-    SDL_SetTextureColorMod(tx[t], (Uint8)(pen_color >> 16), (Uint8)(pen_color >> 8), (Uint8)pen_color);
+    SDL_SetTextureColorMod(tx[t], (Uint8)(color >> 16), (Uint8)(color >> 8), (Uint8)color);
     SDL_RenderCopy(ren, tx[t], &src, &dst);
 }
 
@@ -4771,18 +6305,24 @@ static void draw_frame(float dt)
     if (panel_open) {
         SDL_Rect f = swatch_rect(0), l = swatch_rect(PAL_N + TONES - 1);
         rbox(f.x - PANEL_PAD, f.y - PANEL_PAD, l.x + l.w - f.x + 2 * PANEL_PAD, l.y + l.h - f.y + 2 * PANEL_PAD, 18, 0, 0, 0);
+        if (panel_obj) { /* what is being set, and how to get back */
+            int pw = l.x + l.w - f.x + 2 * PANEL_PAD;
+            rbox(f.x - PANEL_PAD, f.y - PANEL_PAD - 58, pw, 48, 14, 0, 0, 0);
+            text(font_small, panel_part == 1 ? "FILL OF THE LETTERS: colour and tone      B done" : "OUTLINE OF THE LETTERS: colour and tone      B done",
+                 f.x - PANEL_PAD + pw / 2, f.y - PANEL_PAD - 48, 1, (SDL_Color){ 235, 235, 235, 255 });
+        }
         for (int t = 0; t < TONES; t++) { /* the tones, shown in the pen colour on paper */
             SDL_Rect q = swatch_rect(PAL_N + t);
             if (PAL_N + t == panel_sel) rbox(q.x - 6, q.y - 6, q.w + 12, q.h + 12, 14, 255, 170, 0);
-            else if (t == pen_tone) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 150, 150, 150);
+            else if (t == panel_tone()) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 150, 150, 150);
             rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
-            tone_swatch(t, q.x + 4, q.y + 4, q.w - 8);
+            tone_swatch(t, q.x + 4, q.y + 4, q.w - 8, panel_color());
         }
         for (int i = 0; i < PAL_ROWS * PAL_COLS; i++) {
             SDL_Rect q = swatch_rect(i);
             uint32_t c = palette[i];
             if (i == panel_sel) rbox(q.x - 6, q.y - 6, q.w + 12, q.h + 12, 14, 255, 170, 0);
-            else if (c == pen_color) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 235, 235, 235);
+            else if (c == panel_color()) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 235, 235, 235);
             rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70); /* a rim so that black shows on black */
             rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
         }
@@ -4897,7 +6437,7 @@ static void draw_frame(float dt)
             rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, (int)(pen_color >> 16), (int)((pen_color >> 8) & 0xff), (int)(pen_color & 0xff));
         } else { /* a halftone: its dots in the pen colour */
             rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, 255, 255, 255);
-            tone_swatch(pen_tone, q.x + 10, q.y + 10, ICON_N - 20);
+            tone_swatch(pen_tone, q.x + 10, q.y + 10, ICON_N - 20, pen_color);
         }
         /* the layer being drawn on; struck through in red while it is hidden */
         num_icon(2, ix0 + 4 * (ICON_N + 8), lname, lw);
@@ -4987,6 +6527,7 @@ static void button(int b)
         return;
     }
     if (mode == MODE_TITLE) { title_button(b); ui_dirty = 1; return; }
+    if (mode == MODE_LINK) { link_button(b); return; }
     ui_button(b);
     if (mode == MODE_DRAW) { /* a page was just opened */
         dirty_all();
@@ -5085,6 +6626,11 @@ static void script_step(void)
     case 's': case 'q': case 'j': /* the object's first / fourth / second setting, one step on */
         if (mode == MODE_DRAW && lay_type[lay_active]) { char sb[64]; obj_setting(lay_active, c == 's' ? 0 : c == 'q' ? 3 : 1, 1, sb, sizeof(sb)); }
         break;
+    case '5': case '6': case '7': case '8': case '9': /* its third to seventh setting, one step on */
+        if (mode == MODE_DRAW && lay_type[lay_active]) { char sb[64]; obj_setting(lay_active, c - '3', 1, sb, sizeof(sb)); }
+        break;
+    case 'h': pen_tone = (pen_tone + 1) % TONES; break; /* the next tone */
+    case 'c': pen_color = pen_color == 0 ? 0xe02020 : pen_color == 0xe02020 ? 0xffffff : 0; break; /* black, red, white */
     case 't': /* turn, enlarge and shift the selection box */
     case 'd': /* pull one corner of it away */
         if (mode == MODE_DRAW && sel_active) {
@@ -5186,6 +6732,14 @@ static void script_step(void)
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--test") == 0) return self_test(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--qr") == 0) { /* print a QR code as text, to check it */
+        if (!qr_make(argv[2])) return 1;
+        for (int y = 0; y < QR_N; y++) {
+            for (int x = 0; x < QR_N; x++) putchar(qr[y][x] ? '#' : '.');
+            putchar('\n');
+        }
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) return bench();
 
     signal(SIGTERM, on_signal);
@@ -5315,6 +6869,7 @@ int main(int argc, char **argv)
         /* library or book: nothing moves, so only redraw after a change */
         if (mode == MODE_BOOK && thumb_make_next()) ui_dirty = 1;
         if (mode == MODE_LIBRARY && lib_thumb_make_next()) ui_dirty = 1;
+        if (mode == MODE_LINK && link_tick()) ui_dirty = 1;
         {   /* keep reading the pen so nothing piles up; on the title screen it moves a pointer */
             static float px, py;
             static int pr;
