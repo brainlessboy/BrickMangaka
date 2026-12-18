@@ -44,6 +44,9 @@ typedef struct {
     float minx, miny, maxx, maxy; /* bounding box in mm, including line width */
     float erase_r; /* 0 for an ink line; for an eraser line, its radius in mm at full pressure */
     float width;   /* ink line: its width in mm at full pressure */
+    uint32_t color; /* ink line: 0xRRGGBB */
+    float opacity;  /* ink line: 1 = solid, less lets what is underneath show through */
+    int layer;      /* which layer of the page it is on (only layer 0 exists so far) */
 } Stroke;
 
 static Stroke *strokes;
@@ -60,6 +63,7 @@ static void stroke_init(Stroke *s)
 {
     memset(s, 0, sizeof(*s));
     s->width = 1.0f;
+    s->opacity = 1.0f;
     s->minx = s->miny = 1e9f;
     s->maxx = s->maxy = -1e9f;
 }
@@ -128,6 +132,8 @@ static void strokes_clear(void)
  */
 #define REC_REMOVE 0xFFFFFFFFu
 #define REC_ERASER 0xFFFFFFFEu
+#define REC_STROKE 0xFFFFFFFCu /* the record written today: kind (0 ink, 1 eraser), size in mm (ink width or
+                                  eraser radius), colour, opacity, layer, then a normal record */
 #define REC_WIDTH  0xFFFFFFFDu /* + the ink line's width in mm, then a normal record; without it the width is 1 mm */
 static char data_dir[512] = "/mnt/SDCARD/MangaDraw";
 static FILE *page_fp; /* the open page, for appending */
@@ -171,8 +177,17 @@ static void page_load(int book, int page)
                 good = ftell(f);
                 continue;
             }
-            float erase_r = 0, width = 1.0f;
-            if (n == REC_WIDTH) {
+            float erase_r = 0, width = 1.0f, opacity = 1.0f;
+            uint32_t color = 0, layer_no = 0;
+            if (n == REC_STROKE) {
+                uint32_t kind;
+                float size;
+                if (fread(&kind, 4, 1, f) != 1 || fread(&size, 4, 1, f) != 1 || fread(&color, 4, 1, f) != 1 ||
+                    fread(&opacity, 4, 1, f) != 1 || fread(&layer_no, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1) break;
+                if (!(size > 0 && size < 1000) || !(opacity >= 0 && opacity <= 1) || kind > 1) break;
+                if (kind == 1) erase_r = size; else width = size;
+                color &= 0xffffff;
+            } else if (n == REC_WIDTH) {
                 if (fread(&width, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1) break;
                 if (!(width > 0 && width < 1000)) break;
             } else if (n == REC_ERASER) {
@@ -188,6 +203,9 @@ static void page_load(int book, int page)
             s->n = s->cap = (int)n;
             s->erase_r = erase_r;
             s->width = width;
+            s->color = color;
+            s->opacity = opacity;
+            s->layer = (int)layer_no;
             for (uint32_t i = 0; i < n; i++) stroke_grow_bbox(s, pts[i]);
             good = ftell(f);
         }
@@ -211,15 +229,14 @@ static void page_append(const Stroke *s)
 {
     if (!page_fp || s->n <= 0) return;
     uint32_t n = (uint32_t)s->n;
-    if (s->erase_r > 0) {
-        uint32_t mark = REC_ERASER;
-        fwrite(&mark, 4, 1, page_fp);
-        fwrite(&s->erase_r, 4, 1, page_fp);
-    } else {
-        uint32_t mark = REC_WIDTH;
-        fwrite(&mark, 4, 1, page_fp);
-        fwrite(&s->width, 4, 1, page_fp);
-    }
+    uint32_t head[2] = { REC_STROKE, s->erase_r > 0 ? 1u : 0u };
+    float size = s->erase_r > 0 ? s->erase_r : s->width;
+    uint32_t layer_no = (uint32_t)s->layer;
+    fwrite(head, 4, 2, page_fp);
+    fwrite(&size, 4, 1, page_fp);
+    fwrite(&s->color, 4, 1, page_fp);
+    fwrite(&s->opacity, 4, 1, page_fp);
+    fwrite(&layer_no, 4, 1, page_fp);
     fwrite(&n, 4, 1, page_fp);
     fwrite(s->pts, sizeof(Pt), n, page_fp);
     fflush(page_fp);
@@ -368,16 +385,31 @@ static void page_clip(int *x0, int *y0, int *x1, int *y1)
 }
 
 /*
- * A stroke segment in screen pixels: an anti-aliased "capsule" whose radius
- * changes from a to b. Ink is opaque black, so each pixel keeps the darkest
- * value it has received; overlapping segments therefore never show seams.
- * An eraser segment does the opposite: it turns what is under it back into
- * paper. Because of that, segments must be drawn in the order they were made.
+ * The ink is kept apart from the paper. The "layer" is a picture of just the
+ * ink for the shown view: colour with transparency (premultiplied ARGB),
+ * clear where nothing is drawn. The canvas is the layer laid over the desk
+ * and the paper.
+ *
+ * A stroke is put down as a whole: first how much of each pixel it covers
+ * (the largest value of all its segments, so a stroke never shows seams or
+ * gets darker where it crosses itself), then that coverage is laid over the
+ * layer with the stroke's colour and opacity. Separate strokes do build up.
+ * An eraser stroke makes the layer clear again instead. Because of all this,
+ * strokes must be drawn in the order they were made.
  */
+static uint32_t *layer;      /* CW*CH, the ink of the shown view */
+static uint32_t *layer_base; /* the same, without the stroke that is being drawn right now */
+static int base_valid;
+static uint8_t *cur_cov;     /* CW*CH, how much of each pixel the stroke being drawn covers */
+static int cc_x0, cc_y0, cc_x1, cc_y1; /* the area that stroke has touched so far */
+
 typedef struct {
     float ax, ay, ra, bx, by, rb;
     int x0, y0, x1, y1; /* pixel bounding box, not yet clipped */
     int erase;
+    int sid;            /* number of the stroke it belongs to */
+    uint32_t color;     /* 0xRRGGBB */
+    int alpha;          /* opacity, 0..256 */
 } Seg;
 
 static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
@@ -385,6 +417,11 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
     g->ax = rv_sx(a.x); g->ay = rv_sy(a.y);
     g->bx = rv_sx(b.x); g->by = rv_sy(b.y);
     g->erase = st->erase_r > 0;
+    g->color = st->color & 0xffffff;
+    g->alpha = (int)lroundf(st->opacity * 256.0f);
+    if (g->alpha < 0) g->alpha = 0;
+    if (g->alpha > 256) g->alpha = 256;
+    g->sid = 0;
     g->ra = stroke_radius_mm(st, a.p) * rv.zoom;
     g->rb = stroke_radius_mm(st, b.p) * rv.zoom;
     if (!g->erase) {
@@ -398,8 +435,12 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
     g->y1 = (int)ceilf((g->ay > g->by ? g->ay : g->by) + rmax) + 1;
 }
 
-/* rasterise one segment into buf, limited to the clip rectangle */
-static void seg_raster(uint32_t *buf, const Seg *g, int cx0, int cy0, int cx1, int cy1)
+/*
+ * How much of each pixel one segment (an anti-aliased "capsule" whose radius
+ * changes from a to b) covers, 0..255, into a buffer whose first row is
+ * canvas row oy. A pixel keeps the largest value it has received.
+ */
+static void seg_cov(uint8_t *cov, int oy, const Seg *g, int cx0, int cy0, int cx1, int cy1)
 {
     int x0 = g->x0 > cx0 ? g->x0 : cx0, y0 = g->y0 > cy0 ? g->y0 : cy0;
     int x1 = g->x1 < cx1 ? g->x1 : cx1, y1 = g->y1 < cy1 ? g->y1 : cy1;
@@ -409,35 +450,10 @@ static void seg_raster(uint32_t *buf, const Seg *g, int cx0, int cy0, int cx1, i
     float dx = g->bx - ax, dy = g->by - ay;
     float len2 = dx * dx + dy * dy;
     float inv = len2 > 1e-6f ? 1.0f / len2 : 0.0f;
-
-    if (g->erase) {
-        for (int y = y0; y < y1; y++) {
-            uint32_t *row = buf + (size_t)y * CW;
-            float py = y + 0.5f - ay;
-            for (int x = x0; x < x1; x++) {
-                if (row[x] == 0xffffffffu) continue; /* already paper */
-                float px = x + 0.5f - ax;
-                float t = (px * dx + py * dy) * inv;
-                if (t < 0) t = 0; else if (t > 1) t = 1;
-                float ex = px - t * dx, ey = py - t * dy;
-                float d2 = ex * ex + ey * ey;
-                float r = ra + t * dr;
-                float ro = r + 0.5f;
-                if (d2 >= ro * ro) continue;
-                float ri = r - 0.5f;
-                if (ri > 0 && d2 <= ri * ri) { row[x] = 0xffffffffu; continue; }
-                float cov = ro - sqrtf(d2);
-                if (cov > 1) cov = 1;
-                float old = (float)(row[x] & 0xff);
-                uint32_t v = (uint32_t)(old + (255.0f - old) * cov + 0.5f);
-                row[x] = 0xff000000u | (v << 16) | (v << 8) | v;
-            }
-        }
-        return;
-    }
+    int thin_rule = !g->erase;
 
     for (int y = y0; y < y1; y++) {
-        uint32_t *row = buf + (size_t)y * CW;
+        uint8_t *row = cov + (size_t)(y - oy) * CW;
         float py = y + 0.5f - ay;
         for (int x = x0; x < x1; x++) {
             float px = x + 0.5f - ax;
@@ -449,18 +465,80 @@ static void seg_raster(uint32_t *buf, const Seg *g, int cx0, int cy0, int cx1, i
             float ro = r + 0.5f;
             if (d2 >= ro * ro) continue;
             float ri = r - 0.5f;
-            if (ri > 0 && d2 <= ri * ri) { row[x] = 0xff000000u; continue; } /* fully inside: no square root needed */
-            float cov = ro - sqrtf(d2);
-            if (cov > 1) cov = 1;
+            if (ri > 0 && d2 <= ri * ri) { row[x] = 255; continue; } /* fully inside: no square root needed */
+            float c = ro - sqrtf(d2);
+            if (c > 1) c = 1;
             float thin = 2.0f * r; /* lines thinner than a pixel get lighter, not jagged */
-            if (thin < 1 && cov > thin) cov = thin;
-            uint32_t v = (uint32_t)(255.0f - cov * 255.0f);
-            if (v < (row[x] & 0xff)) row[x] = 0xff000000u | (v << 16) | (v << 8) | v;
+            if (thin_rule && thin < 1 && c > thin) c = thin;
+            unsigned v = (unsigned)(c * 255.0f + 0.5f);
+            if (v > row[x]) row[x] = (uint8_t)v;
         }
     }
 }
 
-/* draw one new piece of the stroke being drawn, straight onto the canvas */
+static inline uint32_t div255(uint32_t x) { return (x + 1 + (x >> 8)) >> 8; }
+
+/* a layer pixel after ink of the given colour and opacity covers c/255 of it */
+static inline uint32_t px_ink(uint32_t d, uint32_t color, int alpha, int c)
+{
+    uint32_t a = ((uint32_t)c * (uint32_t)alpha) >> 8;
+    if (a == 0) return d;
+    if (a >= 255) return 0xff000000u | color;
+    uint32_t ia = 255 - a;
+    uint32_t A = a + div255((d >> 24) * ia);
+    uint32_t R = div255(((color >> 16) & 0xff) * a + ((d >> 16) & 0xff) * ia);
+    uint32_t G = div255(((color >> 8) & 0xff) * a + ((d >> 8) & 0xff) * ia);
+    uint32_t B = div255((color & 0xff) * a + (d & 0xff) * ia);
+    return (A << 24) | (R << 16) | (G << 8) | B;
+}
+
+/* a layer pixel after the eraser has covered c/255 of it */
+static inline uint32_t px_erase(uint32_t d, int c)
+{
+    if (d == 0 || c >= 255) return 0;
+    uint32_t k = 255 - (uint32_t)c;
+    return (div255((d >> 24) * k) << 24) | (div255(((d >> 16) & 0xff) * k) << 16) |
+           (div255(((d >> 8) & 0xff) * k) << 8) | div255((d & 0xff) * k);
+}
+
+/* a layer pixel laid over a solid background pixel */
+static inline uint32_t px_over(uint32_t l, uint32_t bg)
+{
+    uint32_t a = l >> 24;
+    if (a == 0) return bg;
+    if (a == 255) return l;
+    uint32_t ia = 255 - a;
+    uint32_t R = ((l >> 16) & 0xff) + div255(((bg >> 16) & 0xff) * ia);
+    uint32_t G = ((l >> 8) & 0xff) + div255(((bg >> 8) & 0xff) * ia);
+    uint32_t B = (l & 0xff) + div255((bg & 0xff) * ia);
+    if (R > 255) R = 255;
+    if (G > 255) G = 255;
+    if (B > 255) B = 255;
+    return 0xff000000u | (R << 16) | (G << 8) | B;
+}
+
+#define PAPER 0xffffffffu
+
+/* forget what is known about the stroke being drawn (the view was rendered afresh) */
+static void live_reset(void)
+{
+    for (int y = cc_y0; y < cc_y1; y++) memset(cur_cov + (size_t)y * CW + cc_x0, 0, (size_t)(cc_x1 - cc_x0));
+    cc_x0 = CW; cc_y0 = CH; cc_x1 = 0; cc_y1 = 0;
+    base_valid = 0;
+}
+
+/* the stroke that was being drawn is complete: it becomes part of the base */
+static void live_commit(void)
+{
+    for (int y = cc_y0; y < cc_y1; y++) {
+        size_t o = (size_t)y * CW + cc_x0, n = (size_t)(cc_x1 - cc_x0);
+        if (base_valid) memcpy(layer_base + o, layer + o, n * 4);
+        memset(cur_cov + o, 0, n);
+    }
+    cc_x0 = CW; cc_y0 = CH; cc_x1 = 0; cc_y1 = 0;
+}
+
+/* draw one new piece of the stroke being drawn, straight into the shown picture */
 static void draw_segment(Pt a, Pt b, const Stroke *st)
 {
     Seg g;
@@ -468,10 +546,28 @@ static void draw_segment(Pt a, Pt b, const Stroke *st)
     rv = shown; /* the canvas still shows this view, even if the sticks have moved on */
     seg_make(&g, a, b, st);
     page_clip(&cx0, &cy0, &cx1, &cy1);
-    seg_raster(canvas, &g, cx0, cy0, cx1, cy1);
     int x0 = g.x0 > cx0 ? g.x0 : cx0, y0 = g.y0 > cy0 ? g.y0 : cy0;
     int x1 = g.x1 < cx1 ? g.x1 : cx1, y1 = g.y1 < cy1 ? g.y1 : cy1;
-    if (x0 < x1 && y0 < y1) dirty_add(x0, y0, x1, y1);
+    if (x0 >= x1 || y0 >= y1) return;
+    if (!base_valid) { memcpy(layer_base, layer, (size_t)CW * CH * 4); base_valid = 1; }
+
+    seg_cov(cur_cov, 0, &g, cx0, cy0, cx1, cy1);
+    for (int y = y0; y < y1; y++) {
+        size_t o = (size_t)y * CW;
+        for (int x = x0; x < x1; x++) {
+            int c = cur_cov[o + x];
+            if (!c) continue;
+            /* always worked out from the base, so doing a pixel again changes nothing */
+            uint32_t l = g.erase ? px_erase(layer_base[o + x], c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
+            layer[o + x] = l;
+            canvas[o + x] = px_over(l, PAPER); /* ink only exists on the page, and the page is paper */
+        }
+    }
+    if (x0 < cc_x0) cc_x0 = x0;
+    if (y0 < cc_y0) cc_y0 = y0;
+    if (x1 > cc_x1) cc_x1 = x1;
+    if (y1 > cc_y1) cc_y1 = y1;
+    dirty_add(x0, y0, x1, y1);
 }
 
 /* fill a rectangle, limited to the rows ry0..ry1 */
@@ -501,7 +597,7 @@ static int opt_threads = 0;  /* 0 = one per CPU core */
 static Seg *segs;
 static int nsegs, capsegs;
 
-static void seg_push(Pt a, Pt b, const Stroke *st)
+static void seg_push(Pt a, Pt b, const Stroke *st, int sid)
 {
     if (nsegs == capsegs) {
         capsegs = capsegs ? capsegs * 2 : 4096;
@@ -510,27 +606,29 @@ static void seg_push(Pt a, Pt b, const Stroke *st)
     }
     Seg *g = &segs[nsegs];
     seg_make(g, a, b, st);
+    g->sid = sid;
     if (g->x1 <= 0 || g->y1 <= 0 || g->x0 >= CW || g->y0 >= CH) return; /* off screen */
     nsegs++;
 }
 
-static void build_segs(void)
+/* the segments of the first `count` strokes, in drawing order */
+static void build_segs(int count)
 {
     nsegs = 0;
     float vx0 = rv.cx - CW * 0.5f / rv.zoom, vy0 = rv.cy - CH * 0.5f / rv.zoom;
     float vx1 = rv.cx + CW * 0.5f / rv.zoom, vy1 = rv.cy + CH * 0.5f / rv.zoom;
     float tol = 0.75f / rv.zoom; /* mm */
     float tol2 = opt_lod ? tol * tol : -1.0f;
-    for (int i = 0; i < nstrokes; i++) {
+    for (int i = 0; i < count; i++) {
         Stroke *s = &strokes[i];
         if (s->maxx < vx0 || s->minx > vx1 || s->maxy < vy0 || s->miny > vy1) continue;
         Pt last = s->pts[0];
-        if (s->n == 1) { seg_push(last, last, s); continue; }
+        if (s->n == 1) { seg_push(last, last, s, i); continue; }
         for (int k = 1; k < s->n; k++) {
             Pt q = s->pts[k];
             float dx = q.x - last.x, dy = q.y - last.y;
             if (dx * dx + dy * dy < tol2 && k != s->n - 1) continue;
-            seg_push(last, q, s);
+            seg_push(last, q, s, i);
             last = q;
         }
     }
@@ -544,7 +642,9 @@ static int band_count;
 static int pg_x0, pg_y0, pg_x1, pg_y1; /* page rectangle on screen, unclipped */
 static SDL_sem *sem_start, *sem_done;
 static int nworkers = -1;
-static uint32_t *job_buf; /* the buffer the bands are rendered into */
+static uint32_t *job_buf;   /* the canvas the bands are rendered into */
+static uint32_t *job_layer; /* and its ink layer */
+#define MAX_CW 2048
 
 static void render_band(int b)
 {
@@ -555,11 +655,41 @@ static void render_band(int b)
     fill_rect(job_buf, pg_x0 - 1, pg_y0 - 1, pg_x1 + 1, pg_y1 + 1, 0xff202020, y0, y1);    /* edge */
     fill_rect(job_buf, pg_x0, pg_y0, pg_x1, pg_y1, 0xffffffff, y0, y1);                    /* paper */
 
+    memset(job_layer + (size_t)y0 * CW, 0, (size_t)(y1 - y0) * CW * 4);
     int cx0 = pg_x0 < 0 ? 0 : pg_x0, cx1 = pg_x1 > CW ? CW : pg_x1;
     int cy0 = pg_y0 > y0 ? pg_y0 : y0, cy1 = pg_y1 < y1 ? pg_y1 : y1;
     if (cx0 >= cx1 || cy0 >= cy1) return;
-    for (int i = 0; i < nsegs; i++)
-        if (segs[i].y1 > cy0 && segs[i].y0 < cy1) seg_raster(job_buf, &segs[i], cx0, cy0, cx1, cy1);
+
+    /* the ink, one stroke at a time: its coverage first, then laid over the layer */
+    uint8_t cov[BAND_H * MAX_CW];
+    memset(cov, 0, (size_t)(y1 - y0) * CW);
+    for (int i = 0; i < nsegs;) {
+        int sid = segs[i].sid, j = i, any = 0;
+        for (; j < nsegs && segs[j].sid == sid; j++)
+            if (segs[j].y1 > cy0 && segs[j].y0 < cy1) { seg_cov(cov, y0, &segs[j], cx0, cy0, cx1, cy1); any = 1; }
+        for (int k = i; any && k < j; k++) {
+            const Seg *g = &segs[k];
+            int bx0 = g->x0 > cx0 ? g->x0 : cx0, by0 = g->y0 > cy0 ? g->y0 : cy0;
+            int bx1 = g->x1 < cx1 ? g->x1 : cx1, by1 = g->y1 < cy1 ? g->y1 : cy1;
+            for (int y = by0; y < by1; y++) {
+                uint8_t *crow = cov + (size_t)(y - y0) * CW;
+                uint32_t *lrow = job_layer + (size_t)y * CW;
+                for (int x = bx0; x < bx1; x++) {
+                    int c = crow[x];
+                    if (!c) continue;
+                    crow[x] = 0; /* each pixel of the stroke is laid down once */
+                    lrow[x] = g->erase ? px_erase(lrow[x], c) : px_ink(lrow[x], g->color, g->alpha, c);
+                }
+            }
+        }
+        i = j;
+    }
+    /* the layer over the paper */
+    for (int y = cy0; y < cy1; y++) {
+        uint32_t *lrow = job_layer + (size_t)y * CW, *brow = job_buf + (size_t)y * CW;
+        for (int x = cx0; x < cx1; x++)
+            if (lrow[x]) brow[x] = px_over(lrow[x], brow[x]);
+    }
 }
 
 static void render_bands(void)
@@ -597,23 +727,24 @@ static void workers_init(void)
     nworkers = made;
 }
 
-/* prepare a full render of view v into buf */
-static void render_setup(uint32_t *buf, View v)
+/* prepare a full render of the first `count` strokes in view v into canvas buf and ink layer lay */
+static void render_setup(uint32_t *buf, uint32_t *lay, View v, int count)
 {
     if (nworkers < 0) workers_init();
     rv = v;
     pg_x0 = (int)floorf(rv_sx(0)); pg_y0 = (int)floorf(rv_sy(0));
     pg_x1 = (int)ceilf(rv_sx(PAGE_W_MM)); pg_y1 = (int)ceilf(rv_sy(PAGE_H_MM));
-    build_segs();
+    build_segs(count);
     job_buf = buf;
+    job_layer = lay;
     band_count = (CH + BAND_H - 1) / BAND_H;
     SDL_AtomicSet(&band_next, 0);
 }
 
-/* render view v into buf and wait until it is done */
-static void render_sync(uint32_t *buf, View v)
+/* render the first `count` strokes in view v into buf and lay, and wait until it is done */
+static void render_sync(uint32_t *buf, uint32_t *lay, View v, int count)
 {
-    render_setup(buf, v);
+    render_setup(buf, lay, v, count);
     int use = nworkers;
     if (opt_threads > 0 && opt_threads - 1 < use) use = opt_threads - 1;
     for (int i = 0; i < use; i++) SDL_SemPost(sem_start);
@@ -621,11 +752,26 @@ static void render_sync(uint32_t *buf, View v)
     for (int i = 0; i < use; i++) SDL_SemWait(sem_done);
 }
 
+static Stroke *cur; /* stroke being drawn, or NULL; it is always the last one in the list */
+
+/* after a fresh render that held the first `from` strokes: add the newer ones */
+static void live_replay(int from)
+{
+    live_reset();
+    for (int i = from; i < nstrokes; i++) {
+        Stroke *s = &strokes[i];
+        for (int k = 0; k < s->n; k++) draw_segment(s->pts[k ? k - 1 : 0], s->pts[k], s);
+        if (s != cur) live_commit();
+    }
+}
+
 /* re-render the canvas for the current view, and wait until it is done */
 static void redraw_all(void)
 {
-    render_sync(canvas, (View){ zoom, view_cx, view_cy });
+    int count = nstrokes - (cur ? 1 : 0); /* the stroke being drawn is added by live_replay */
+    render_sync(canvas, layer, (View){ zoom, view_cx, view_cy }, count);
     shown = rv;
+    live_replay(count);
     dirty_all();
 }
 
@@ -634,19 +780,17 @@ static void redraw_all(void)
  * second buffer while the main thread keeps the screen moving. When they
  * finish, the two buffers swap places.
  */
-static uint32_t *back;
+static uint32_t *back, *back_layer;
 static int job_active, job_use, job_done;
 static View job_view;
-static int job_strokes, job_last_n; /* how much of the drawing existed when the job started */
+static int job_strokes; /* how many strokes the job renders; newer ones are added when it is done */
 
-static void draw_segment(Pt a, Pt b, const Stroke *st);
 
 static void job_start(void)
 {
-    render_setup(back, (View){ zoom, view_cx, view_cy });
+    job_strokes = nstrokes - (cur ? 1 : 0);
+    render_setup(back, back_layer, (View){ zoom, view_cx, view_cy }, job_strokes);
     job_view = rv;
-    job_strokes = nstrokes;
-    job_last_n = nstrokes ? strokes[nstrokes - 1].n : 0;
     job_use = nworkers;
     job_done = 0;
     job_active = 1;
@@ -659,16 +803,10 @@ static int job_poll(void)
     while (job_done < job_use && SDL_SemTryWait(sem_done) == 0) job_done++;
     if (job_done < job_use) return 0;
     uint32_t *t = canvas; canvas = back; back = t;
+    t = layer; layer = back_layer; back_layer = t;
     shown = job_view;
     job_active = 0;
-    /* add whatever the pen drew while the job was running */
-    for (int i = job_strokes > 0 ? job_strokes - 1 : 0; i < nstrokes; i++) {
-        Stroke *s = &strokes[i];
-        int k0 = (i == job_strokes - 1) ? job_last_n : 0;
-        if (k0 > 0) draw_segment(s->pts[k0 - 1], s->pts[k0 - 1], s);
-        else if (s->n > 0) { draw_segment(s->pts[0], s->pts[0], s); k0 = 1; }
-        for (int k = k0; k < s->n; k++) draw_segment(s->pts[k - 1], s->pts[k], s);
-    }
+    live_replay(job_strokes); /* whatever the pen drew while the job was running */
     dirty_all();
     return 1;
 }
@@ -710,14 +848,13 @@ typedef struct {
 } Pen;
 
 static Pen pen;
-static Stroke *cur; /* stroke being drawn, or NULL */
 static float last_sx, last_sy;
 static int pen_block; /* ignore the pen until it is lifted (after picking a position in the overview) */
 
 /* the stroke in progress is complete: save it */
 static void stroke_finish(void)
 {
-    if (cur) page_append(cur);
+    if (cur) { page_append(cur); live_commit(); }
     cur = NULL;
 }
 
@@ -761,6 +898,10 @@ static int tool_erase;   /* 0 = pen, 1 = eraser */
 static const float pen_sizes[] = { 0.1f, 0.3f, 0.5f, 0.7f, 1.0f, 2.0f };
 #define PEN_SIZES ((int)(sizeof(pen_sizes) / sizeof(pen_sizes[0])))
 static int pen_size_i = 4;
+/* opacity steps: 1 = solid; lower lets what is underneath show through, and separate lines build up */
+static const float pen_opacities[] = { 0.10f, 0.25f, 0.50f, 0.75f, 1.00f };
+#define PEN_OPACITIES ((int)(sizeof(pen_opacities) / sizeof(pen_opacities[0])))
+static int pen_opacity_i = PEN_OPACITIES - 1;
 static int pen_fine;     /* 1 = fineliner: the pen ignores pressure and always draws its full width */
 
 static void tool_toggle(void)
@@ -808,7 +949,7 @@ static void pen_sample(void)
         if (!cur) {
             cur = stroke_begin();
             if (tool_erase) cur->erase_r = ERASER_R_PX / zoom;
-            else cur->width = pen_sizes[pen_size_i];
+            else { cur->width = pen_sizes[pen_size_i]; cur->opacity = pen_opacities[pen_opacity_i]; }
             stroke_add(cur, pt);
             draw_segment(pt, pt, cur);
         } else {
@@ -1001,6 +1142,20 @@ static int sticks_update(float dt)
 
 /* ---------- main ---------- */
 
+/* the pictures the renderer works in, for a canvas of CW x CH */
+static int buffers_alloc(void)
+{
+    size_t n = (size_t)CW * CH;
+    canvas = malloc(n * 4);
+    back = malloc(n * 4);
+    layer = calloc(n, 4);
+    back_layer = calloc(n, 4);
+    layer_base = calloc(n, 4);
+    cur_cov = calloc(n, 1);
+    cc_x0 = CW; cc_y0 = CH; cc_x1 = 0; cc_y1 = 0;
+    return canvas && back && layer && back_layer && layer_base && cur_cov;
+}
+
 static volatile sig_atomic_t quit_flag;
 static void on_signal(int s) { (void)s; quit_flag = 1; }
 
@@ -1008,7 +1163,7 @@ static int self_test(const char *out)
 {
     /* render a few synthetic strokes and save the picture, for checking on a PC */
     CW = W; CH = H;
-    canvas = malloc((size_t)W * H * 4);
+    buffers_alloc();
     view_reset();
     for (int k = 0; k < 5; k++) {
         Stroke *s = stroke_begin();
@@ -1037,7 +1192,7 @@ static int self_test(const char *out)
 /* time full redraws with synthetic drawings; runs without a screen */
 static int bench(void)
 {
-    canvas = malloc((size_t)W * H * 4);
+    buffers_alloc();
     view_reset();
     srand(1);
     int totals[] = { 300, 1000, 3000 };
@@ -1153,13 +1308,13 @@ static void library_scan(void)
 /* make a small picture of a page */
 static SDL_Texture *thumb_render(int book, int page, int w, int h)
 {
-    static uint32_t buf[THUMB_W * THUMB_H]; /* large enough for both thumbnail sizes */
+    static uint32_t buf[THUMB_W * THUMB_H], lay[THUMB_W * THUMB_H]; /* large enough for both thumbnail sizes */
     page_load(book, page);
     int ocw = CW, och = CH;
     CW = w;
     CH = h;
     min_radius_px = 0.45f;
-    render_sync(buf, (View){ w / PAGE_W_MM, PAGE_W_MM * 0.5f, PAGE_H_MM * 0.5f });
+    render_sync(buf, lay, (View){ w / PAGE_W_MM, PAGE_W_MM * 0.5f, PAGE_H_MM * 0.5f }, nstrokes);
     min_radius_px = 0;
     CW = ocw;
     CH = och;
@@ -1839,6 +1994,27 @@ static void icons_make(void)
     }
 }
 
+/* a blank icon with a number on it; the rendered number is kept until it changes */
+static void num_icon(int slot, int x, const char *label)
+{
+    static SDL_Texture *num[2];
+    static char shown_label[2][16];
+    static int num_w[2], num_h[2];
+    SDL_Rect q = { x, 10, ICON_N, ICON_N };
+    SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
+    if (strcmp(shown_label[slot], label) != 0 && font_small) {
+        SDL_Surface *sf = TTF_RenderUTF8_Blended(font_small, label, (SDL_Color){ 0, 0, 0, 255 });
+        if (num[slot]) SDL_DestroyTexture(num[slot]);
+        num[slot] = sf ? SDL_CreateTextureFromSurface(ren, sf) : NULL;
+        if (sf) { num_w[slot] = sf->w; num_h[slot] = sf->h; SDL_FreeSurface(sf); }
+        snprintf(shown_label[slot], sizeof(shown_label[slot]), "%s", label);
+    }
+    if (num[slot]) {
+        SDL_Rect r = { q.x + (ICON_N - num_w[slot]) / 2, q.y + (ICON_N - num_h[slot]) / 2, num_w[slot], num_h[slot] };
+        SDL_RenderCopy(ren, num[slot], NULL, &r);
+    }
+}
+
 static void draw_frame(float dt)
 {
     if (sticks_update(dt)) need_present = 1;
@@ -1909,28 +2085,17 @@ static void draw_frame(float dt)
     }
     if (!icon_tex[0]) icons_make();
     int icon = tool_erase ? 1 : pen_fine ? 3 : 0;
+    int ix0 = W / 2 - (3 * ICON_N + 16) / 2;
     if (icon_tex[icon]) {
-        SDL_Rect q = { W / 2 - ICON_N - 4, 10, ICON_N, ICON_N };
+        SDL_Rect q = { ix0, 10, ICON_N, ICON_N };
         SDL_RenderCopy(ren, icon_tex[icon], NULL, &q);
     }
-    if (icon_tex[2]) { /* the pen size as a number */
-        static SDL_Texture *num;
-        static int num_i = -1, num_w, num_h;
-        SDL_Rect q = { W / 2 + 4, 10, ICON_N, ICON_N };
-        SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
-        if (num_i != pen_size_i && font_small) {
-            char label[16];
-            snprintf(label, sizeof(label), "%g", pen_sizes[pen_size_i]);
-            SDL_Surface *sf = TTF_RenderUTF8_Blended(font_small, label, (SDL_Color){ 0, 0, 0, 255 });
-            if (num) SDL_DestroyTexture(num);
-            num = sf ? SDL_CreateTextureFromSurface(ren, sf) : NULL;
-            if (sf) { num_w = sf->w; num_h = sf->h; SDL_FreeSurface(sf); }
-            num_i = pen_size_i;
-        }
-        if (num) {
-            SDL_Rect r = { q.x + (ICON_N - num_w) / 2, q.y + (ICON_N - num_h) / 2, num_w, num_h };
-            SDL_RenderCopy(ren, num, NULL, &r);
-        }
+    if (icon_tex[2]) { /* the pen size in mm and the opacity in percent, as numbers */
+        char label[16];
+        snprintf(label, sizeof(label), "%g", pen_sizes[pen_size_i]);
+        num_icon(0, ix0 + ICON_N + 8, label);
+        snprintf(label, sizeof(label), "%d", (int)lroundf(pen_opacities[pen_opacity_i] * 100));
+        num_icon(1, ix0 + 2 * (ICON_N + 8), label);
     }
     present();
     shown_sx = pen.sx;
@@ -1968,6 +2133,11 @@ static void button(int b)
             if (pen_size_i < 0) pen_size_i = 0;
             if (pen_size_i > PEN_SIZES - 1) pen_size_i = PEN_SIZES - 1;
             need_present = 1; /* the stroke being drawn keeps its size; the next one gets the new size */
+        } else if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { /* pen opacity */
+            pen_opacity_i += (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) ? 1 : -1;
+            if (pen_opacity_i < 0) pen_opacity_i = 0;
+            if (pen_opacity_i > PEN_OPACITIES - 1) pen_opacity_i = PEN_OPACITIES - 1;
+            need_present = 1; /* like the size, it applies from the next stroke on */
         } else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { /* pen <-> eraser */
             tool_toggle();
             need_present = 1;
@@ -2010,6 +2180,22 @@ static void script_step(void)
     case 'Y': button(SDL_CONTROLLER_BUTTON_Y); break;
     case 'E': button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
     case 'F': fineliner_toggle(); break;
+    case 'P': /* a line that crosses itself and the other test lines */
+        if (mode == MODE_DRAW) {
+            static int pk;
+            cur = stroke_begin();
+            cur->width = pen_sizes[pen_size_i];
+            cur->opacity = pen_opacities[pen_opacity_i];
+            for (int i = 0; i <= 200; i++) {
+                float t = i / 200.0f * 6.2831853f * 1.5f;
+                Pt pt = { 105 + 14 * pk + 45 * cosf(t), 110 + 30 * pk + 60 * sinf(t * 2), 1 };
+                stroke_add(cur, pt);
+                draw_segment(cur->pts[i ? i - 1 : 0], pt, cur);
+            }
+            stroke_finish();
+            pk++;
+        }
+        break;
     case 'Z': /* rub the eraser down the page, a little further right each time */
         if (mode == MODE_DRAW) {
             static int z;
@@ -2029,6 +2215,7 @@ static void script_step(void)
             static int k;
             cur = stroke_begin();
             cur->width = pen_sizes[pen_size_i];
+            cur->opacity = pen_opacities[pen_opacity_i];
             for (int i = 0; i <= 150; i++) {
                 float t = i / 150.0f;
                 Pt pt = { 30 + 150 * t, 50 + 40 * (k % 6) + 20 * sinf(t * 7 + k), 0.05f + 0.95f * sinf(t * 3.14159f) };
@@ -2094,9 +2281,7 @@ int main(int argc, char **argv)
     CH = H + 2 * margin;
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); /* smooth scaling while zooming */
     tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, CW, CH);
-    canvas = malloc((size_t)CW * CH * 4);
-    back = malloc((size_t)CW * CH * 4);
-    if (!tex || !canvas || !back) { fprintf(stderr, "texture: %s\n", SDL_GetError()); return 1; }
+    if (!tex || !buffers_alloc()) { fprintf(stderr, "texture: %s\n", SDL_GetError()); return 1; }
 
     pad_open();
     view_reset();
