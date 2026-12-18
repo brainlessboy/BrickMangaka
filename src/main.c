@@ -50,6 +50,7 @@ typedef struct {
     long file_off;  /* where its record starts in the page file (undo cuts the file there) */
     float tone_pitch;   /* ink line: 0 = solid ink; otherwise a halftone, dots this many mm apart ... */
     float tone_density; /* ... covering this share of the area (0..1) */
+    int fill;           /* 1 = a filled shape: the points are its outline (lasso fill) */
 } Stroke;
 
 static Stroke *strokes;
@@ -252,6 +253,7 @@ static void page_load(int book, int page)
                 continue;
             }
             float erase_r = 0, width = 1.0f, opacity = 1.0f, tone[2] = { 0, 0 };
+            int fill = 0;
             uint32_t color = 0, layer_no = 0;
             if (n == REC_STROKE || n == REC_STROKE2) {
                 uint32_t kind;
@@ -262,8 +264,9 @@ static void page_load(int book, int page)
                 if (with_tone && fread(tone, 4, 2, f) != 2) break;
                 if (fread(&n, 4, 1, f) != 1) break;
                 if (!(tone[0] >= 0 && tone[0] < 100) || !(tone[1] >= 0 && tone[1] <= 1)) break;
-                if (!(size > 0 && size < 1000) || !(opacity >= 0 && opacity <= 1) || kind > 1) break;
+                if (!(size > 0 && size < 1000) || !(opacity >= 0 && opacity <= 1) || kind > 2) break;
                 if (kind == 1) erase_r = size; else width = size;
+                fill = (kind == 2);
                 color &= 0xffffff;
             } else if (n == REC_WIDTH) {
                 if (fread(&width, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1) break;
@@ -280,6 +283,7 @@ static void page_load(int book, int page)
             s->pts = pts;
             s->n = s->cap = (int)n;
             s->erase_r = erase_r;
+            s->fill = fill;
             s->width = width;
             s->color = color;
             s->opacity = opacity;
@@ -317,7 +321,7 @@ static void page_open_append(int book, int page)
 static long stroke_write(FILE *f, const Stroke *s)
 {
     uint32_t n = (uint32_t)s->n;
-    uint32_t head[2] = { REC_STROKE2, s->erase_r > 0 ? 1u : 0u };
+    uint32_t head[2] = { REC_STROKE2, s->fill ? 2u : s->erase_r > 0 ? 1u : 0u }; /* kind: ink, eraser, filled shape */
     float size = s->erase_r > 0 ? s->erase_r : s->width;
     uint32_t layer_no = (uint32_t)s->layer;
     fwrite(head, 4, 2, f);
@@ -586,6 +590,9 @@ typedef struct {
     uint32_t color;     /* 0xRRGGBB */
     int alpha;          /* opacity, 0..256 */
     float tone_pitch, tone_density, tone_r; /* halftone: dot spacing (0 = solid), density, dot radius in mm */
+    const float *poly;  /* a filled shape instead of a line: its outline as x, y pairs in pixels ... */
+    int poly_n;         /* ... and how many points (0 = a line segment) */
+    size_t poly_off;
 } Seg;
 
 static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
@@ -598,6 +605,8 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
     if (g->alpha < 0) g->alpha = 0;
     if (g->alpha > 256) g->alpha = 256;
     g->sid = 0;
+    g->poly = NULL;
+    g->poly_n = 0;
     g->tone_pitch = g->erase ? 0 : st->tone_pitch;
     g->tone_density = st->tone_density;
     g->tone_r = st->tone_pitch * sqrtf(st->tone_density / 3.14159265f);
@@ -653,6 +662,112 @@ static void seg_cov(uint8_t *cov, int oy, const Seg *g, int cx0, int cy0, int cx
             if (v > row[x]) row[x] = (uint8_t)v;
         }
     }
+}
+
+/*
+ * How much of each pixel a filled shape covers, into the same kind of buffer
+ * as seg_cov. The outline (n points as x, y pairs, closed automatically) is
+ * cut by four evenly spaced lines per pixel row; between the crossings the
+ * shape is inside. Where an outline crosses itself, everything it encloses
+ * counts as inside.
+ */
+typedef struct { float x; int dir; } Cross;
+static int cross_cmp(const void *a, const void *b)
+{
+    float d = ((const Cross *)a)->x - ((const Cross *)b)->x;
+    return d < 0 ? -1 : d > 0 ? 1 : 0;
+}
+
+static void poly_cov(uint8_t *cov, int oy, const float *xy, int n, int cx0, int cy0, int cx1, int cy1)
+{
+    if (n < 3 || cx0 >= cx1 || cy0 >= cy1) return;
+    /* only the edges that pass through these rows matter */
+    typedef struct { float x0, y0, x1, y1; } Edge;
+    Edge *ed = malloc((size_t)n * sizeof(Edge));
+    Cross *cr = malloc((size_t)n * sizeof(Cross));
+    int *acc = calloc((size_t)(cx1 - cx0), sizeof(int));
+    int ne = 0;
+    if (!ed || !cr || !acc) { free(ed); free(cr); free(acc); return; }
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        Edge e = { xy[2 * i], xy[2 * i + 1], xy[2 * j], xy[2 * j + 1] };
+        float lo = e.y0 < e.y1 ? e.y0 : e.y1, hi = e.y0 < e.y1 ? e.y1 : e.y0;
+        if (hi <= (float)cy0 || lo >= (float)cy1 || e.y0 == e.y1) continue;
+        ed[ne++] = e;
+    }
+    for (int y = cy0; y < cy1 && ne > 0; y++) {
+        int used0 = cx1, used1 = cx0;
+        for (int sub = 0; sub < 4; sub++) {
+            float sy = y + (sub + 0.5f) * 0.25f;
+            int nc = 0;
+            for (int i = 0; i < ne; i++) {
+                const Edge *e = &ed[i];
+                int dir;
+                if (e->y0 <= sy && e->y1 > sy) dir = 1;
+                else if (e->y1 <= sy && e->y0 > sy) dir = -1;
+                else continue;
+                cr[nc].x = e->x0 + (sy - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0);
+                cr[nc++].dir = dir;
+            }
+            if (nc < 2) continue;
+            qsort(cr, (size_t)nc, sizeof(Cross), cross_cmp);
+            int wind = 0;
+            for (int i = 0; i < nc - 1; i++) {
+                wind += cr[i].dir;
+                if (wind == 0) continue;
+                float xa = cr[i].x, xb = cr[i + 1].x; /* inside from xa to xb */
+                if (xa < (float)cx0) xa = (float)cx0;
+                if (xb > (float)cx1) xb = (float)cx1;
+                if (xb <= xa) continue;
+                int ia = (int)floorf(xa), ib = (int)floorf(xb);
+                if (ib >= cx1) ib = cx1 - 1;
+                if (ia == ib) {
+                    acc[ia - cx0] += (int)((xb - xa) * 64.0f);
+                } else {
+                    acc[ia - cx0] += (int)(((float)(ia + 1) - xa) * 64.0f);
+                    for (int x = ia + 1; x < ib; x++) acc[x - cx0] += 64;
+                    acc[ib - cx0] += (int)((xb - (float)ib) * 64.0f);
+                }
+                if (ia < used0) used0 = ia;
+                if (ib + 1 > used1) used1 = ib + 1;
+            }
+        }
+        uint8_t *row = cov + (size_t)(y - oy) * CW;
+        for (int x = used0; x < used1; x++) {
+            int v = acc[x - cx0];
+            acc[x - cx0] = 0;
+            if (v > 255) v = 255;
+            if (v > row[x]) row[x] = (uint8_t)v;
+        }
+    }
+    free(ed);
+    free(cr);
+    free(acc);
+}
+
+/* the outline of a filled shape in pixels of the render view, with needless points left out; returns the
+   number of points written (xy must have room for 2 * s->n floats) and the pixel bounding box */
+static int poly_points(const Stroke *s, float *xy, int *bx0, int *by0, int *bx1, int *by1)
+{
+    int n = 0;
+    float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+    for (int k = 0; k < s->n; k++) {
+        float x = rv_sx(s->pts[k].x), y = rv_sy(s->pts[k].y);
+        if (n > 0 && k != s->n - 1) {
+            float dx = x - xy[2 * n - 2], dy = y - xy[2 * n - 1];
+            if (dx * dx + dy * dy < 0.5f) continue; /* closer than 0.7 pixels to the last one kept */
+        }
+        xy[2 * n] = x;
+        xy[2 * n + 1] = y;
+        n++;
+        if (x < minx) minx = x;
+        if (y < miny) miny = y;
+        if (x > maxx) maxx = x;
+        if (y > maxy) maxy = y;
+    }
+    *bx0 = (int)floorf(minx); *by0 = (int)floorf(miny);
+    *bx1 = (int)ceilf(maxx) + 1; *by1 = (int)ceilf(maxy) + 1;
+    return n;
 }
 
 static inline uint32_t div255(uint32_t x) { return (x + 1 + (x >> 8)) >> 8; }
@@ -817,6 +932,8 @@ static void fill_rect(uint32_t *buf, int x0, int y0, int x1, int y1, uint32_t c,
 static int opt_lod = 1;      /* switches used by the benchmark */
 static int opt_threads = 0;  /* 0 = one per CPU core */
 
+static float *polybuf;      /* the outlines of the filled shapes of a render, in pixels */
+static size_t npoly, cappoly;
 static Seg *segs;
 static int nsegs, capsegs;
 
@@ -841,6 +958,7 @@ static int job_nz, job_z_id[MAX_LAYERS], job_z0[MAX_LAYERS], job_z1[MAX_LAYERS];
 static void build_segs(int count)
 {
     nsegs = 0;
+    npoly = 0;
     job_nz = 0;
     float vx0 = rv.cx - CW * 0.5f / rv.zoom, vy0 = rv.cy - CH * 0.5f / rv.zoom;
     float vx1 = rv.cx + CW * 0.5f / rv.zoom, vy1 = rv.cy + CH * 0.5f / rv.zoom;
@@ -856,6 +974,28 @@ static void build_segs(int count)
         if (s->layer != id) continue;
         if (s->maxx < vx0 || s->minx > vx1 || s->maxy < vy0 || s->miny > vy1) continue;
         Pt last = s->pts[0];
+        if (s->fill) { /* a filled shape is one entry: its outline is copied, so the list can change meanwhile */
+            if (s->n < 3) continue;
+            if (npoly + (size_t)s->n * 2 > cappoly) {
+                cappoly = (npoly + (size_t)s->n * 2) * 2;
+                polybuf = realloc(polybuf, cappoly * sizeof(float));
+                if (!polybuf) { fprintf(stderr, "out of memory\n"); exit(1); }
+            }
+            if (nsegs == capsegs) {
+                capsegs = capsegs ? capsegs * 2 : 4096;
+                segs = realloc(segs, (size_t)capsegs * sizeof(Seg));
+                if (!segs) { fprintf(stderr, "out of memory\n"); exit(1); }
+            }
+            Seg *g = &segs[nsegs];
+            seg_make(g, last, last, s); /* for the colour, opacity and tone */
+            g->sid = i;
+            g->poly_n = poly_points(s, polybuf + npoly, &g->x0, &g->y0, &g->x1, &g->y1);
+            g->poly_off = npoly; /* polybuf may still move: the pointer is set at the end */
+            if (g->x1 <= 0 || g->y1 <= 0 || g->x0 >= CW || g->y0 >= CH) continue; /* off screen */
+            npoly += (size_t)g->poly_n * 2;
+            nsegs++;
+            continue;
+        }
         if (s->n == 1) { seg_push(last, last, s, i); continue; }
         for (int k = 1; k < s->n; k++) {
             Pt q = s->pts[k];
@@ -867,6 +1007,8 @@ static void build_segs(int count)
       }
       job_z1[job_nz++] = nsegs;
     }
+    for (int i = 0; i < nsegs; i++)
+        if (segs[i].poly_n) segs[i].poly = polybuf + segs[i].poly_off;
 }
 
 #define BAND_H 32
@@ -905,7 +1047,14 @@ static void render_band(int b)
         for (int i = job_z0[z]; i < job_z1[z];) {
             int sid = segs[i].sid, j = i, any = 0;
             for (; j < job_z1[z] && segs[j].sid == sid; j++)
-                if (segs[j].y1 > cy0 && segs[j].y0 < cy1) { seg_cov(cov, y0, &segs[j], cx0, cy0, cx1, cy1); any = 1; }
+                if (segs[j].y1 > cy0 && segs[j].y0 < cy1) {
+                    const Seg *g = &segs[j];
+                    if (g->poly_n) /* a filled shape */
+                        poly_cov(cov, y0, g->poly, g->poly_n, g->x0 > cx0 ? g->x0 : cx0, g->y0 > cy0 ? g->y0 : cy0,
+                                 g->x1 < cx1 ? g->x1 : cx1, g->y1 < cy1 ? g->y1 : cy1);
+                    else seg_cov(cov, y0, g, cx0, cy0, cx1, cy1);
+                    any = 1;
+                }
             for (int k = i; any && k < j; k++) {
                 const Seg *g = &segs[k];
                 int bx0 = g->x0 > cx0 ? g->x0 : cx0, by0 = g->y0 > cy0 ? g->y0 : cy0;
@@ -996,13 +1145,61 @@ static void render_sync(uint32_t *buf, uint32_t **lay, View v, int count)
 
 static Stroke *cur; /* stroke being drawn, or NULL; it is always the last one in the list */
 
+/* put a filled shape straight into the shown picture, the way draw_segment does for a piece of a line */
+static void fill_draw_live(const Stroke *st)
+{
+    Seg g;
+    int cx0, cy0, cx1, cy1, bx0, by0, bx1, by1;
+    uint32_t *layer = layers[st->layer];
+    if (st->n < 3 || !layer || !lay_vis[st->layer]) return;
+    float *xy = malloc((size_t)st->n * 2 * sizeof(float));
+    if (!xy) return;
+    rv = shown;
+    seg_make(&g, st->pts[0], st->pts[0], st); /* for the colour, opacity and tone */
+    int n = poly_points(st, xy, &bx0, &by0, &bx1, &by1);
+    page_clip(&cx0, &cy0, &cx1, &cy1);
+    int x0 = bx0 > cx0 ? bx0 : cx0, y0 = by0 > cy0 ? by0 : cy0;
+    int x1 = bx1 < cx1 ? bx1 : cx1, y1 = by1 < cy1 ? by1 : cy1;
+    if (x0 >= x1 || y0 >= y1) { free(xy); return; }
+    if (!base_valid || base_layer != st->layer) {
+        memcpy(layer_base, layer, (size_t)CW * CH * 4);
+        base_valid = 1;
+        base_layer = st->layer;
+    }
+    poly_cov(cur_cov, 0, xy, n, x0, y0, x1, y1);
+    free(xy);
+    for (int y = y0; y < y1; y++) {
+        size_t o = (size_t)y * CW;
+        for (int x = x0; x < x1; x++) {
+            int c = cur_cov[o + x];
+            if (!c) continue;
+            if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
+            uint32_t l = px_ink(layer_base[o + x], g.color, g.alpha, c);
+            layer[o + x] = l;
+            canvas[o + x] = compose_px(o + x);
+        }
+    }
+    if (x0 < cc_x0) cc_x0 = x0;
+    if (y0 < cc_y0) cc_y0 = y0;
+    if (x1 > cc_x1) cc_x1 = x1;
+    if (y1 > cc_y1) cc_y1 = y1;
+    dirty_add(x0, y0, x1, y1);
+}
+
+/* put all of a stroke into the shown picture */
+static void stroke_draw_live(const Stroke *s)
+{
+    if (s->fill) { fill_draw_live(s); return; }
+    for (int k = 0; k < s->n; k++) draw_segment(s->pts[k ? k - 1 : 0], s->pts[k], s);
+}
+
 /* after a fresh render that held the first `from` strokes: add the newer ones */
 static void live_replay(int from)
 {
     live_reset();
     for (int i = from; i < nstrokes; i++) {
         Stroke *s = &strokes[i];
-        for (int k = 0; k < s->n; k++) draw_segment(s->pts[k ? k - 1 : 0], s->pts[k], s);
+        stroke_draw_live(s);
         if (s != cur) live_commit();
     }
 }
@@ -1144,7 +1341,7 @@ static void redo(void)
     Stroke *s = stroke_begin();
     *s = redo_stack[--nredo];
     page_append(s);
-    for (int k = 0; k < s->n; k++) draw_segment(s->pts[k ? k - 1 : 0], s->pts[k], s); /* put back like a drawn line */
+    stroke_draw_live(s); /* put back like a drawn line */
     live_commit();
 }
 
@@ -1280,9 +1477,88 @@ static void panel_button(int b)
     }
 }
 
+/*
+ * Lasso fill (the X button switches it on and off). The pen builds an
+ * outline that stays open until it is brought back to where it began:
+ * dragging the pen adds a freehand piece, and lifting it and putting it down
+ * somewhere else adds a straight line to that spot. So an outline can be
+ * straight-edged, freehand, or both. When the pen touches the starting point
+ * again, the shape is closed and filled with the pen's colour, opacity and
+ * tone. A filled shape is stored like a stroke: its points are the outline.
+ */
+#define LASSO_SNAP_PX 14.0f /* how close to the starting point counts as reaching it */
+#define LASSO_RUNS 256
+static int tool_lasso;
+static Pt *lasso_pts;
+static int lasso_n, lasso_cap;
+static int lasso_down;     /* the pen is on the page, adding to the outline */
+static int lasso_left;     /* the outline has moved away from its starting point */
+static int lasso_run[LASSO_RUNS], lasso_nrun; /* where each pen-down began, so the last piece can be taken back */
+static int need_present;
+
+static void lasso_cancel(void)
+{
+    lasso_n = 0;
+    lasso_down = lasso_left = 0;
+    lasso_nrun = 0;
+    need_present = 1;
+}
+
+/* take back the piece added since the pen was last put down */
+static void lasso_back(void)
+{
+    if (lasso_nrun > 0) lasso_n = lasso_run[--lasso_nrun];
+    else lasso_n = 0;
+    if (lasso_n <= 0) lasso_cancel();
+    lasso_down = 0;
+    need_present = 1;
+}
+
+static void lasso_add(Pt pt)
+{
+    if (lasso_n == lasso_cap) {
+        lasso_cap = lasso_cap ? lasso_cap * 2 : 256;
+        lasso_pts = realloc(lasso_pts, (size_t)lasso_cap * sizeof(Pt));
+        if (!lasso_pts) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    lasso_pts[lasso_n++] = pt;
+}
+
+/* the pen was lifted: the outline becomes a filled shape */
+static void lasso_finish(void)
+{
+    if (lasso_n >= 3) {
+        Stroke *s = stroke_begin();
+        s->fill = 1;
+        s->layer = lay_active;
+        s->color = pen_color;
+        s->opacity = pen_opacities[pen_opacity_i];
+        s->tone_pitch = tones[pen_tone][0];
+        s->tone_density = tones[pen_tone][1];
+        s->width = 0.01f; /* the outline itself has no width */
+        for (int i = 0; i < lasso_n; i++) stroke_add(s, lasso_pts[i]);
+        page_append(s);
+        stroke_draw_live(s);
+        live_commit();
+        redo_clear();
+    }
+    lasso_cancel();
+}
+
+static void lasso_toggle(void)
+{
+    stroke_finish();
+    lasso_cancel();
+    tool_lasso = !tool_lasso;
+    tool_erase = 0;
+    if (pen.touching) pen_block = 1;
+}
+
 static void tool_toggle(void)
 {
     stroke_finish();
+    lasso_cancel();
+    tool_lasso = 0;
     tool_erase = !tool_erase;
     if (pen.touching) pen_block = 1; /* a pen that is down must be lifted before it does the other thing */
 }
@@ -1306,6 +1582,7 @@ static void pen_sample(void)
     if (pen_block) {
         if (!pen.touching) pen_block = 0;
         stroke_finish();
+        lasso_down = 0; /* an outline in progress is kept */
         return;
     }
     if (panel_open || lpanel_open) {
@@ -1317,7 +1594,32 @@ static void pen_sample(void)
         was_down = pen.touching;
         return;
     }
-    if (!lay_vis[lay_active]) { stroke_finish(); return; } /* nothing can be drawn on a hidden layer */
+    if (!lay_vis[lay_active]) { stroke_finish(); lasso_cancel(); return; } /* nothing can be drawn on a hidden layer */
+    if (tool_lasso) {
+        if (!pen.touching) { lasso_down = 0; return; } /* lifting the pen leaves the outline open */
+        Pt pt = { sx_to_page(pen.sx), sy_to_page(pen.sy), 1 };
+        if (lasso_n > 0) {
+            /* back at the starting point: close and fill */
+            float sx = page_to_sx(lasso_pts[0].x) - pen.sx, sy = page_to_sy(lasso_pts[0].y) - pen.sy;
+            int at_start = sx * sx + sy * sy < LASSO_SNAP_PX * LASSO_SNAP_PX;
+            if (!at_start) lasso_left = 1;
+            else if (lasso_left && lasso_n >= 3) {
+                lasso_finish();
+                pen_block = 1; /* the pen must be lifted before the next outline starts */
+                return;
+            }
+        }
+        if (!lasso_down) { /* the pen was just put down: a straight line from the last point to here */
+            lasso_down = 1;
+            if (lasso_nrun < LASSO_RUNS) lasso_run[lasso_nrun++] = lasso_n;
+            lasso_add(pt);
+            need_present = 1;
+        } else {           /* dragging: freehand, a new point for every pixel the pen moves */
+            float dx = page_to_sx(lasso_pts[lasso_n - 1].x) - pen.sx, dy = page_to_sy(lasso_pts[lasso_n - 1].y) - pen.sy;
+            if (dx * dx + dy * dy >= 1.0f) { lasso_add(pt); need_present = 1; }
+        }
+        return;
+    }
     if (overview) {
         if (pen.touching) {
             float x = sx_to_page(pen.sx), y = sy_to_page(pen.sy);
@@ -1842,6 +2144,8 @@ static void page_open(int page)
     overview = 0;
     cur = NULL;
     tool_erase = 0; /* a page always opens with the pen */
+    tool_lasso = 0;
+    lasso_cancel();
     panel_open = 0;
     pen_block = pen.touching;
     view_reset();
@@ -2432,14 +2736,14 @@ static int shown_range;
  * black pen line while painting, black with a white eraser while erasing.
  */
 #define ICON_N 52
-static SDL_Texture *icon_tex[4]; /* pen, eraser, a blank one for the pen size, fineliner */
+static SDL_Texture *icon_tex[5]; /* pen, eraser, a blank one for the pen size, fineliner, lasso fill */
 
 static float cov(float d) { float c = 0.5f - d; return c < 0 ? 0 : c > 1 ? 1 : c; }
 
 static void icons_make(void)
 {
     static uint32_t px[ICON_N * ICON_N];
-    for (int t = 0; t < 4; t++) {
+    for (int t = 0; t < 5; t++) {
         for (int y = 0; y < ICON_N; y++)
             for (int x = 0; x < ICON_N; x++) {
                 float fx = x + 0.5f - ICON_N * 0.5f, fy = y + 0.5f - ICON_N * 0.5f;
@@ -2452,6 +2756,16 @@ static void icons_make(void)
                 float ink; /* how much of the "other" colour this pixel has */
                 if (t == 2) {
                     ink = 0;
+                } else if (t == 4) {
+                    /* lasso fill: a dashed loop, half of it filled */
+                    float ex = fx / 15.0f, ey = (fy + 1.0f) / 11.0f;
+                    float rr2 = sqrtf(ex * ex + ey * ey);
+                    float ring = fabsf(rr2 - 1.0f) * 12.0f - 1.1f; /* about pixels from the loop */
+                    float ang = atan2f(ey, ex) * (8.0f / 6.2831853f);
+                    float dash = fabsf(ang - floorf(ang) - 0.5f) < 0.3f ? 1.0f : 0.0f;
+                    float inside = cov((rr2 - 0.72f) * 12.0f) * cov(fx + fy * 0.6f);
+                    ink = cov(ring) * dash;
+                    if (inside > ink) ink = inside;
                 } else if (t == 0 || t == 3) {
                     /* fineliner: an even, straight line. pen: a line from thick to thin, bottom left to top right */
                     float ax = -11, ay = 11, bx = 12, by = -12, ra = t == 3 ? 2.0f : 4.2f, rb = t == 3 ? 2.0f : 0.9f;
@@ -2811,6 +3125,32 @@ static void draw_frame(float dt)
             rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
         }
     }
+    if (lasso_n > 0) {
+        /* the outline so far, a ring around its starting point (bring the pen back there to fill), and,
+           while the pen hovers, the straight line that putting it down would add */
+        static SDL_Point *lp;
+        static int lpcap;
+        if (lasso_n + 1 > lpcap) { lpcap = (lasso_n + 1) * 2; lp = realloc(lp, (size_t)lpcap * sizeof(SDL_Point)); }
+        if (lp) {
+            int np = lasso_n;
+            for (int i = 0; i < lasso_n; i++) {
+                lp[i].x = (int)lroundf(page_to_sx(lasso_pts[i].x));
+                lp[i].y = (int)lroundf(page_to_sy(lasso_pts[i].y));
+            }
+            if (pen.in_range && !lasso_down) { lp[np].x = (int)lroundf(pen.sx); lp[np].y = (int)lroundf(pen.sy); np++; }
+            SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
+            if (np > 1) SDL_RenderDrawLines(ren, lp, np);
+            SDL_Point ring[33];
+            for (int i = 0; i <= 32; i++) {
+                float a = i * (6.2831853f / 32);
+                ring[i].x = lp[0].x + (int)lroundf(cosf(a) * LASSO_SNAP_PX);
+                ring[i].y = lp[0].y + (int)lroundf(sinf(a) * LASSO_SNAP_PX);
+            }
+            SDL_RenderDrawLines(ren, ring, 33);
+            SDL_Rect dot = { lp[0].x - 3, lp[0].y - 3, 7, 7 };
+            SDL_RenderFillRect(ren, &dot);
+        }
+    }
     static int lpanel_was;
     if (lpanel_open != lpanel_was) { lpanel_was = lpanel_open; need_present = 1; }
     if (lpanel_open) lpanel_draw();
@@ -2819,7 +3159,7 @@ static void draw_frame(float dt)
            four cross lines from the circle's edge to the screen borders,
            so the spot being drawn on stays uncovered */
         float cx = pen.sx, cy = pen.sy;
-        float r = tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom;
+        float r = tool_lasso ? 4.0f : tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom;
         SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
         int seg = (int)(r * 0.8f) + 12;
         if (seg > 96) seg = 96;
@@ -2839,7 +3179,7 @@ static void draw_frame(float dt)
         if (iy + in < H - 1) SDL_RenderDrawLine(ren, ix, iy + in, ix, H - 1);
     }
     if (!icon_tex[0]) icons_make();
-    int icon = tool_erase ? 1 : pen_fine ? 3 : 0;
+    int icon = tool_lasso ? 4 : tool_erase ? 1 : pen_fine ? 3 : 0;
     char lname[48]; /* the layer being drawn on, by name; its icon is as wide as the name needs */
     layer_label(lay_active, lname, sizeof(lname));
     int lw = text_w(font_small, lname) + 28;
@@ -2916,8 +3256,12 @@ static void button(int b)
             if (pen_opacity_i < 0) pen_opacity_i = 0;
             if (pen_opacity_i > PEN_OPACITIES - 1) pen_opacity_i = PEN_OPACITIES - 1;
             need_present = 1; /* like the size, it applies from the next stroke on */
+        } else if (b == SDL_CONTROLLER_BUTTON_X) { /* lasso fill on / off */
+            lasso_toggle();
+            need_present = 1;
         } else if (b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) { /* undo (redo is the trigger below it) */
-            undo();
+            if (lasso_n > 0) lasso_back(); /* an outline in progress loses its last piece first */
+            else undo();
             need_present = 1;
         } else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { /* pen <-> eraser */
             tool_toggle();
@@ -2986,6 +3330,17 @@ static void script_step(void)
     case 'F': fineliner_toggle(); break;
     case 'C': top_button(0); break;
     case 'G': top_button(1); break;
+    case 'O': /* a lasso outline: a wobbly blob, further down each time */
+        if (mode == MODE_DRAW && tool_lasso) {
+            static int ok;
+            for (int i = 0; i < 120; i++) {
+                float t = i / 120.0f * 6.2831853f, r = 32 + 9 * sinf(t * 5);
+                lasso_add((Pt){ 80 + 30 * ok + r * cosf(t), 90 + 45 * ok + r * sinf(t), 1 });
+            }
+            lasso_finish();
+            ok++;
+        }
+        break;
     case 'z': if (mode == MODE_DRAW) { zoom *= 3; view_cx = 110; view_cy = 150; view_clamp(); } break;
     case 'u': button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER); break;
     case 'r': redo_button(); break;
