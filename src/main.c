@@ -136,6 +136,8 @@ static void strokes_clear(void)
 enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE };
 #define OBJ_TEXT_MAX 160
 #define LETTER_FONTS 6              /* choices of lettering: two fonts, each regular, bold and italic */
+#define LETTER_FILES (LETTER_FONTS + 1) /* and one more font that is not a choice: */
+#define PN_FONT LETTER_FONTS        /* the typewriter font of the page numbers */
 #define MAX_FRAMES 24
 typedef struct {
     float x0, y0, x1, y1;   /* its box on the page, mm (bubble, text, effect) */
@@ -616,6 +618,58 @@ static void title_save(int book, const char *t)
     fflush(f);
     fsync(fileno(f));
     fclose(f);
+}
+
+/*
+ * Page numbers are a setting of the book, kept in a small text file in its
+ * folder: on or off, where on the page, the number of the first page, and
+ * how large. A page's number follows from its place in the book, so it
+ * stays right when pages are added, deleted or moved.
+ */
+typedef struct { int on, pos, start, size; } PageNo;
+#define PN_POS 8
+static const char *pn_pos_name[PN_POS] = { "BOTTOM CENTRE", "BOTTOM LEFT", "BOTTOM RIGHT", "BOTTOM OUTER",
+                                           "TOP CENTRE", "TOP LEFT", "TOP RIGHT", "TOP OUTER" };
+static const int pn_sizes[] = { 3, 4, 5, 6, 8, 10 }; /* height of the type, mm */
+#define PN_SIZES ((int)(sizeof(pn_sizes) / sizeof(pn_sizes[0])))
+#define PN_EDGE 10.0f   /* from the edge of the paper to the number, mm */
+#define PN_START_MAX 9999
+static PageNo book_pn;  /* of the open book */
+static int pn_open, pn_row; /* its settings are shown over the list of pages; the row chosen there */
+static PageNo pn_as;    /* how the number of the page being rendered is set */
+static int pn_no = -1;  /* and that number; -1: none */
+
+static void pn_load(int book, PageNo *c)
+{
+    char path[640];
+    *c = (PageNo){ 0, 0, 1, 2 };
+    snprintf(path, sizeof(path), "%s/book_%04d/pagenum.txt", data_dir, book);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    int v[4];
+    if (fscanf(f, "%d %d %d %d", &v[0], &v[1], &v[2], &v[3]) == 4 && v[1] >= 0 && v[1] < PN_POS &&
+        v[2] >= 0 && v[2] <= PN_START_MAX && v[3] >= 0 && v[3] < PN_SIZES)
+        *c = (PageNo){ v[0] != 0, v[1], v[2], v[3] };
+    fclose(f);
+}
+
+static void pn_save(int book, const PageNo *c)
+{
+    char path[640];
+    snprintf(path, sizeof(path), "%s/book_%04d/pagenum.txt", data_dir, book);
+    FILE *f = fopen(path, "wb");
+    if (!f) { printf("cannot write %s: %s\n", path, strerror(errno)); return; }
+    fprintf(f, "%d %d %d %d\n", c->on, c->pos, c->start, c->size);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+}
+
+/* the page rendered next is the index-th of a book with these settings (index from 0) */
+static void pn_show(const PageNo *c, int index)
+{
+    pn_as = *c;
+    pn_no = c->on ? c->start + index : -1;
 }
 
 static void book_delete(int book)
@@ -1242,10 +1296,10 @@ static void seg_push(Pt a, Pt b, const Stroke *st, int sid)
  */
 static char font_path[256];
 /* the lettering of bubbles and texts: two fonts, each regular, bold and italic. A choice is font * 3 + style */
-static char letter_font[LETTER_FONTS][256];
+static char letter_font[LETTER_FILES][256];
 /* the files they come from. Where a font has no file for a style, the style is made from the regular one */
-static const char *letter_file[LETTER_FONTS] = { "BubbleSans.otf", "BubbleSans.otf", "BubbleSans.otf",
-                                                 "Bangers.ttf", "Bangers.ttf", "Bangers.ttf" };
+static const char *letter_file[LETTER_FILES] = { "BubbleSans.otf", "BubbleSans.otf", "BubbleSans.otf",
+                                                 "Bangers.ttf", "Bangers.ttf", "Bangers.ttf", "CourierPrime-Bold.ttf" };
 /* is the slant of this choice still to be made (1), or does its file have it (0)? */
 static int letter_lean(int style) { return style % 3 == 2 && style >= 0 && style < LETTER_FONTS && !strstr(letter_file[style], "_ital"); }
 static int osid;           /* numbers the pieces that are laid down as one */
@@ -1358,7 +1412,7 @@ static TTF_Font *font_at(int style, int px)
     static struct { int px; TTF_Font *f; unsigned used; } c[8];
     static unsigned tick;
     int k = 0;
-    if (style < 0 || style >= LETTER_FONTS || !letter_font[style][0]) style = 0;
+    if (style < 0 || style >= LETTER_FILES || !letter_font[style][0]) style = 0;
     const char *path = letter_font[style][0] ? letter_font[style] : font_path;
     if (!path[0]) return NULL;
     px = px * 8 + style; /* what is kept open is told apart by size and style together */
@@ -1391,11 +1445,11 @@ typedef struct {
     float asc, desc, skip; /* above and below the line the letters stand on, and from line to line, in heights of the text */
     struct { int cp, have, glyph, adv, nv; stbtt_vertex *v; } g[VG_KEEP];
 } VFont;
-static VFont vfont[LETTER_FONTS];
+static VFont vfont[LETTER_FILES];
 
 static VFont *vfont_get(int style)
 {
-    if (style < 0 || style >= LETTER_FONTS || !letter_font[style][0]) style = 0;
+    if (style < 0 || style >= LETTER_FILES || !letter_font[style][0]) style = 0;
     const char *path = letter_font[style][0] ? letter_font[style] : font_path;
     VFont *f = &vfont[style];
     if (!f->tried) {
@@ -1663,6 +1717,21 @@ static float oseg_text(const char *t, float cx, float cy, float maxw, float size
         }
     }
     return nl * skip;
+}
+
+/* the page number: black typewriter figures near an edge of the paper */
+static void pn_segs(void)
+{
+    char t[16];
+    VFont *f = vfont_get(PN_FONT);
+    if (pn_no < 0 || !f) return;
+    snprintf(t, sizeof(t), "%d", pn_no);
+    float size = (float)pn_sizes[pn_as.size], w = vtext_width(f, t) * size;
+    int side = pn_as.pos % 4; /* centre, left, right, outer */
+    if (side == 3) side = (pn_no & 1) ? 2 : 1; /* outer edge: odd pages are right-hand pages */
+    float cx = side == 0 ? PAGE_W_MM * 0.5f : side == 1 ? PN_EDGE + w * 0.5f : PAGE_W_MM - PN_EDGE - w * 0.5f;
+    float cy = pn_as.pos < 4 ? PAGE_H_MM - PN_EDGE : PN_EDGE;
+    oseg_text(t, cx, cy, PAGE_W_MM, size, 0x000000, 0, PN_FONT, 0, 0, 0, 0, 0, 0);
 }
 
 static uint32_t orng;
@@ -2053,6 +2122,14 @@ static void build_segs(int count)
         }
       }
       job_z1[job_nz++] = nsegs;
+    }
+    if (pn_no >= 0) { /* the page number lies over everything, like an object layer on top */
+        if (!run_open && nrun < MAX_RUNS) {
+            job_z_id[job_nz] = MAX_LAYERS + nrun++;
+            job_z0[job_nz] = job_z1[job_nz] = nsegs;
+            run_open = 1;
+        }
+        if (run_open) { pn_segs(); job_z1[job_nz] = nsegs; }
     }
     if (run_open) job_nz++;
     for (int i = 0; i < nsegs; i++)
@@ -3184,6 +3261,20 @@ static int mode = MODE_LIBRARY;
 static void kb_tap(float x, float y);
 static int ui_dirty = 1;
 
+/*
+ * A wide brush does not start as a hairline: the wider the pen, the larger
+ * the share of its full width it has at the lightest touch. Pens up to 1 mm
+ * go from 15 % to 100 % as before; 2 mm starts at 25 %, 5 mm at 35 %, 10 mm
+ * at 45 %, 20 mm at 50 %. The pressure kept with each point is raised to
+ * that floor, so lines drawn earlier stay as they are.
+ */
+static float pen_floor(float width, float p)
+{
+    float share = width <= 1.0f ? PRESSURE_MIN : width <= 2.0f ? 0.25f : width <= 5.0f ? 0.35f : width <= 10.0f ? 0.45f : 0.50f;
+    float m = (share - PRESSURE_MIN) / (1.0f - PRESSURE_MIN);
+    return m + (1.0f - m) * p;
+}
+
 /* called once per pen report */
 static void pen_sample(void)
 {
@@ -3268,6 +3359,7 @@ static void pen_sample(void)
     }
     if (pen.touching && pen.p > 0) {
         Pt pt = { sx_to_page(pen.sx), sy_to_page(pen.sy), (pen_fine && !tool_erase) ? 1.0f : pen.p };
+        if (!tool_erase && !pen_fine) pt.p = pen_floor(pen_sizes[pen_size_i], pt.p);
         if (!cur) {
             cur = stroke_begin();
             cur->layer = lay_active;
@@ -3777,6 +3869,9 @@ static int thumb_make_next(void)
 static void page_open(int page)
 {
     cur_page = page;
+    pn_no = -1;
+    for (int i = 0; i < npages; i++)
+        if (page_ids[i] == page) pn_show(&book_pn, i);
     page_load(cur_book, cur_page);
     if (page_legacy) page_rewrite(cur_book, cur_page);
     for (int z = 0; z < lay_n; z++)
@@ -3811,6 +3906,7 @@ static void page_leave(void)
     gone_clear();
     job_drain();
     page_close();
+    pn_no = -1; /* the small pictures of pages carry no number */
     printf("close book %d page %d: %d strokes\n", cur_book, cur_page, nstrokes);
     fflush(stdout);
     strokes_clear();
@@ -3819,12 +3915,14 @@ static void page_leave(void)
         if (page_ids[i] == cur_page) sel_page = i;
     mode = MODE_BOOK;
     del_armed = 0;
+    pn_open = 0;
     ui_dirty = 1;
 }
 
 static void book_open(int book)
 {
     cur_book = book;
+    pn_load(book, &book_pn);
     book_scan();
     sel_page = 0;
     mode = MODE_BOOK;
@@ -5070,11 +5168,15 @@ static void export_pdf(int book, const int *pages, int n, int first_no)
     int catalog = pdf_new(), tree = pdf_new();
     pdf_pat_dict = pdf_new();
     Buf kids = { 0 };
+    PageNo pn;
+    pn_load(book, &pn);
     for (int i = 0; i < n; i++) {
         page_load(book, pages[i]);
+        pn_show(&pn, (first_no > 0 ? first_no - 1 : 0) + i); /* a single page keeps the number of its place in the book */
         buf_f(&kids, "%d 0 R ", pdf_page(tree));
         strokes_clear();
     }
+    pn_no = -1;
     Buf b = { 0 };
     buf_s(&b, "<< ");
     for (int i = 0; i < pdf_npat; i++) buf_f(&b, "/P%d %d 0 R ", pdf_pat[i].id, pdf_pat[i].id);
@@ -5113,9 +5215,34 @@ static void export_pdf(int book, const int *pages, int n, int first_no)
 static void ui_draw(void);
 static void present(void);
 
+/* the page numbers of the open book: a small panel over the list of pages */
+
+static void pn_button(int b)
+{
+    int d = 0;
+    ui_dirty = 1;
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (pn_row > 0) pn_row--; return;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (pn_row < 3) pn_row++; return;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  d = -1; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+    case SDL_CONTROLLER_BUTTON_A:          d = 1; break;
+    case SDL_CONTROLLER_BUTTON_B:
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: pn_open = 0; return;
+    default: return;
+    }
+    PageNo *c = &book_pn;
+    if (pn_row == 0) c->on = !c->on;
+    if (pn_row == 1) c->pos = (c->pos + d + PN_POS) % PN_POS;
+    if (pn_row == 2) c->start = c->start + d < 0 ? 0 : c->start + d > PN_START_MAX ? PN_START_MAX : c->start + d;
+    if (pn_row == 3) c->size = (c->size + d + PN_SIZES) % PN_SIZES;
+    pn_save(cur_book, c);
+}
+
 static void ui_button(int b)
 {
     if (moving) { ui_dirty = 1; move_button(b); return; }
+    if (mode == MODE_BOOK && pn_open) { pn_button(b); return; }
 
     int in_book = (mode == MODE_BOOK);
     int count = in_book ? npages : nbooks;
@@ -5215,6 +5342,9 @@ static void ui_button(int b)
         return; /* the message stays until the next button */
     case SDL_CONTROLLER_BUTTON_Y: /* pick up the selected page to move it */
         if (in_book && sel_page < npages && npages > 1) moving = 1;
+        break;
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: /* the page numbers of this book */
+        if (in_book) { pn_open = 1; pn_row = 0; }
         break;
     default: break;
     }
@@ -5501,7 +5631,27 @@ static void ui_draw(void)
         text(font_small, in_book ? "This book has no pages yet. Press A to add one."
                                  : "No books yet. Press A to make one.", GRID_X + CELL_W + 17, GRID_Y + 100, 0, grey);
 
-    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move page   R1 page as PDF   MENU quit"
+    if (in_book && pn_open) { /* the page numbers, over the pages */
+        const int pw = 620, ph = 356, px = (W - pw) / 2, py = (H - ph) / 2 - 20;
+        char row[4][64];
+        rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
+        rbox(px, py, pw, ph, 18, 0, 0, 0);
+        text(font_big, "Page numbers", px + 30, py + 22, 0, white);
+        snprintf(row[0], sizeof(row[0]), "NUMBERS   %s", book_pn.on ? "ON" : "OFF");
+        snprintf(row[1], sizeof(row[1]), "POSITION   %s", pn_pos_name[book_pn.pos]);
+        snprintf(row[2], sizeof(row[2]), "FIRST PAGE IS   %d", book_pn.start);
+        snprintf(row[3], sizeof(row[3]), "SIZE   %d mm", pn_sizes[book_pn.size]);
+        for (int i = 0; i < 4; i++) {
+            int ry = py + 86 + i * 62;
+            if (i == pn_row) rbox(px + 21, ry - 3, pw - 42, 58, 13, 255, 170, 0);
+            if (i == pn_row) rbox(px + 24, ry, pw - 48, 52, 10, 235, 235, 235);
+            else rbox(px + 24, ry, pw - 48, 52, 10, 0x2b, 0x2b, 0x2b);
+            text(font_small, row[i], px + 44, ry + 11, 0, i == pn_row ? dark : (book_pn.on || i == 0 ? white : grey));
+        }
+        text(font_small, "Up / down choose    Left / right change    B done", W / 2, H - 46, 1, grey);
+        return;
+    }
+    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 numbers   R1 PDF   MENU quit"
                                : "Arrows move      A open / add      X delete      MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
     if (moving) hint = "Arrows move the page.  A or Y puts it down.";
@@ -7176,7 +7326,7 @@ int main(int argc, char **argv)
     }
     /* the lettering of bubbles and texts has a font of its own, which comes with the program */
     const char *ldir[] = { "/mnt/SDCARD/Apps/MangaDraw/", "", "app/" }, **lname = letter_file;
-    for (int k = 0; k < LETTER_FONTS; k++)
+    for (int k = 0; k < LETTER_FILES; k++)
         for (int d = 0; d < 3 && !letter_font[k][0]; d++) {
             char path[256];
             snprintf(path, sizeof(path), "%s%s", ldir[d], lname[k]);
