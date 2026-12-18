@@ -46,7 +46,8 @@ typedef struct {
     float width;   /* ink line: its width in mm at full pressure */
     uint32_t color; /* ink line: 0xRRGGBB */
     float opacity;  /* ink line: 1 = solid, less lets what is underneath show through */
-    int layer;      /* which layer of the page it is on (only layer 0 exists so far) */
+    int layer;      /* number of the layer of the page it is on */
+    long file_off;  /* where its record starts in the page file (undo cuts the file there) */
 } Stroke;
 
 static Stroke *strokes;
@@ -113,6 +114,34 @@ static void strokes_clear(void)
     nstrokes = 0;
 }
 
+/*
+ * Layers. A page has up to MAX_LAYERS layers, stacked over the paper. Every
+ * stroke belongs to one of them (by number); the eraser only takes ink off
+ * its own layer. The numbers stay the same when the order changes.
+ */
+#define MAX_LAYERS 6
+static int lay_n = 1;               /* how many layers the page has */
+static int lay_order[MAX_LAYERS];   /* their numbers, from the bottom one to the top one */
+static int lay_vis[MAX_LAYERS];     /* by number: shown or hidden */
+static int lay_active;              /* number of the layer being drawn on */
+#define LAYER_NAME_MAX 32
+static char lay_name[MAX_LAYERS][LAYER_NAME_MAX]; /* by number; "" = not named, shown as "Layer N" */
+
+static void layers_default(void)
+{
+    lay_n = 1;
+    lay_order[0] = 0;
+    for (int i = 0; i < MAX_LAYERS; i++) { lay_vis[i] = 1; lay_name[i][0] = 0; }
+    lay_active = 0;
+}
+
+static int layer_exists(int id)
+{
+    for (int z = 0; z < lay_n; z++)
+        if (lay_order[z] == id) return 1;
+    return 0;
+}
+
 /* ---------- storage ---------- */
 
 /*
@@ -134,9 +163,14 @@ static void strokes_clear(void)
 #define REC_ERASER 0xFFFFFFFEu
 #define REC_STROKE 0xFFFFFFFCu /* the record written today: kind (0 ink, 1 eraser), size in mm (ink width or
                                   eraser radius), colour, opacity, layer, then a normal record */
+#define REC_LAYERS 0xFFFFFFFAu /* the layers: how many, then number + shown for each from bottom to top, then
+                                  the number of the one being drawn on. The last such record counts. */
+#define REC_LNAME  0xFFFFFFF9u /* a layer's name: its number, then 32 bytes of text. Written after REC_LAYERS. */
 #define REC_WIDTH  0xFFFFFFFDu /* + the ink line's width in mm, then a normal record; without it the width is 1 mm */
 static char data_dir[512] = "/mnt/SDCARD/MangaDraw";
 static FILE *page_fp; /* the open page, for appending */
+static long page_len; /* length of the open page's file */
+static int page_legacy; /* the file holds records in older forms: rewrite it before editing */
 
 static void book_path(char *out, size_t n, int book) { snprintf(out, n, "%s/book_%04d", data_dir, book); }
 static void page_path(char *out, size_t n, int book, int page)
@@ -160,6 +194,9 @@ static void page_load(int book, int page)
 {
     char path[640];
     strokes_clear();
+    layers_default();
+    page_len = 0;
+    page_legacy = 0;
     page_path(path, sizeof(path), book, page);
     FILE *f = fopen(path, "rb");
     if (!f) return;
@@ -169,7 +206,40 @@ static void page_load(int book, int page)
         good = 4;
         for (;;) {
             uint32_t n;
+            long rec_start = ftell(f);
             if (fread(&n, 4, 1, f) != 1) break;
+            if (n == REC_LAYERS) {
+                uint32_t cnt, v[2 * MAX_LAYERS], act;
+                if (fread(&cnt, 4, 1, f) != 1 || cnt < 1 || cnt > MAX_LAYERS) break;
+                if (fread(v, 8, cnt, f) != cnt || fread(&act, 4, 1, f) != 1) break;
+                layers_default();
+                lay_n = 0;
+                for (uint32_t i = 0; i < cnt; i++)
+                    if (v[2 * i] < MAX_LAYERS && !layer_exists((int)v[2 * i])) {
+                        lay_order[lay_n++] = (int)v[2 * i];
+                        lay_vis[v[2 * i]] = v[2 * i + 1] != 0;
+                    }
+                if (lay_n == 0) layers_default();
+                lay_active = (act < MAX_LAYERS && layer_exists((int)act)) ? (int)act : lay_order[lay_n - 1];
+                good = ftell(f);
+                continue;
+            }
+            if (n == REC_LNAME) {
+                uint32_t id;
+                char nm[LAYER_NAME_MAX];
+                if (fread(&id, 4, 1, f) != 1 || fread(nm, 1, sizeof(nm), f) != sizeof(nm)) break;
+                if (id < MAX_LAYERS) {
+                    nm[LAYER_NAME_MAX - 1] = 0;
+                    for (int i = 0; nm[i]; i++) {
+                        if ((unsigned char)nm[i] < 32 || (unsigned char)nm[i] > 126) { nm[i] = 0; break; }
+                        nm[i] = (char)toupper((unsigned char)nm[i]); /* layer names are capitals only */
+                    }
+                    memcpy(lay_name[id], nm, sizeof(nm));
+                }
+                good = ftell(f);
+                continue;
+            }
+            if (n != REC_STROKE) page_legacy = 1;
             if (n == REC_REMOVE) {
                 uint32_t idx;
                 if (fread(&idx, 4, 1, f) != 1) break;
@@ -206,6 +276,7 @@ static void page_load(int book, int page)
             s->color = color;
             s->opacity = opacity;
             s->layer = (int)layer_no;
+            s->file_off = rec_start;
             for (uint32_t i = 0; i < n; i++) stroke_grow_bbox(s, pts[i]);
             good = ftell(f);
         }
@@ -215,6 +286,13 @@ static void page_load(int book, int page)
     fclose(f);
     /* remove a damaged tail so that new strokes are appended after good data */
     if (good >= 4 && size > good && truncate(path, good) != 0) printf("truncate %s: %s\n", path, strerror(errno));
+    page_len = good;
+    /* every stroke must be on a layer the page has */
+    for (int i = 0; i < nstrokes; i++) {
+        Stroke *st = &strokes[i];
+        if (st->layer < 0 || st->layer >= MAX_LAYERS) st->layer = lay_order[0];
+        if (!layer_exists(st->layer)) lay_order[lay_n++] = st->layer;
+    }
 }
 
 static void page_open_append(int book, int page)
@@ -225,22 +303,107 @@ static void page_open_append(int book, int page)
     if (!page_fp) printf("cannot open %s for saving: %s\n", path, strerror(errno));
 }
 
-static void page_append(const Stroke *s)
+/* write one stroke record; returns its length in bytes */
+static long stroke_write(FILE *f, const Stroke *s)
 {
-    if (!page_fp || s->n <= 0) return;
     uint32_t n = (uint32_t)s->n;
     uint32_t head[2] = { REC_STROKE, s->erase_r > 0 ? 1u : 0u };
     float size = s->erase_r > 0 ? s->erase_r : s->width;
     uint32_t layer_no = (uint32_t)s->layer;
-    fwrite(head, 4, 2, page_fp);
-    fwrite(&size, 4, 1, page_fp);
-    fwrite(&s->color, 4, 1, page_fp);
-    fwrite(&s->opacity, 4, 1, page_fp);
-    fwrite(&layer_no, 4, 1, page_fp);
-    fwrite(&n, 4, 1, page_fp);
-    fwrite(s->pts, sizeof(Pt), n, page_fp);
+    fwrite(head, 4, 2, f);
+    fwrite(&size, 4, 1, f);
+    fwrite(&s->color, 4, 1, f);
+    fwrite(&s->opacity, 4, 1, f);
+    fwrite(&layer_no, 4, 1, f);
+    fwrite(&n, 4, 1, f);
+    fwrite(s->pts, sizeof(Pt), n, f);
+    return 28 + (long)n * (long)sizeof(Pt);
+}
+
+/* write the layer record; returns its length in bytes */
+static long layers_write(FILE *f)
+{
+    uint32_t head[2] = { REC_LAYERS, (uint32_t)lay_n }, act = (uint32_t)lay_active;
+    fwrite(head, 4, 2, f);
+    for (int z = 0; z < lay_n; z++) {
+        uint32_t v[2] = { (uint32_t)lay_order[z], (uint32_t)lay_vis[lay_order[z]] };
+        fwrite(v, 4, 2, f);
+    }
+    fwrite(&act, 4, 1, f);
+    long len = 12 + 8L * lay_n;
+    for (int z = 0; z < lay_n; z++) { /* the names of the layers that have one */
+        int id = lay_order[z];
+        uint32_t nh[2] = { REC_LNAME, (uint32_t)id };
+        char nm[LAYER_NAME_MAX] = {0};
+        if (!lay_name[id][0]) continue;
+        snprintf(nm, sizeof(nm), "%s", lay_name[id]);
+        fwrite(nh, 4, 2, f);
+        fwrite(nm, 1, sizeof(nm), f);
+        len += 8 + (long)sizeof(nm);
+    }
+    return len;
+}
+
+static int layers_are_default(void)
+{
+    return lay_n == 1 && lay_order[0] == 0 && lay_vis[0] && lay_active == 0 && !lay_name[0][0];
+}
+
+/* the layers changed: remember that in the page file */
+static void layers_save(void)
+{
+    if (!page_fp) return;
+    page_len += layers_write(page_fp);
     fflush(page_fp);
     fsync(fileno(page_fp));
+}
+
+static void page_append(Stroke *s)
+{
+    if (!page_fp || s->n <= 0) return;
+    s->file_off = page_len;
+    page_len += stroke_write(page_fp, s);
+    fflush(page_fp);
+    fsync(fileno(page_fp));
+}
+
+/*
+ * Write the page file afresh from the stroke list, all in today's record
+ * form. The new file is written next to the old one and only then takes its
+ * place, so the page is never half written. The page must not be open.
+ */
+static void page_rewrite(int book, int page)
+{
+    char path[640], tmp[660];
+    page_path(path, sizeof(path), book, page);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { printf("cannot write %s: %s\n", tmp, strerror(errno)); return; }
+    long len = 4;
+    fwrite("MDP1", 1, 4, f);
+    for (int i = 0; i < nstrokes; i++) {
+        if (strokes[i].n <= 0) continue;
+        strokes[i].file_off = len;
+        len += stroke_write(f, &strokes[i]);
+    }
+    if (!layers_are_default()) len += layers_write(f);
+    int ok = !ferror(f) && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    fclose(f);
+    if (ok && rename(tmp, path) == 0) { page_len = len; page_legacy = 0; return; }
+    printf("rewrite %s: %s\n", path, strerror(errno));
+    unlink(tmp);
+    for (int i = 0; i < nstrokes; i++) strokes[i].file_off = -1; /* the old file stays; undo cannot cut it */
+}
+
+/* undo: cut the last stroke's record off the end of the file */
+static void page_cut(long off)
+{
+    if (!page_fp || off < 4) return;
+    fflush(page_fp);
+    if (ftruncate(fileno(page_fp), off) != 0) { printf("undo: %s\n", strerror(errno)); return; }
+    fsync(fileno(page_fp));
+    page_len = off;
+    if (!layers_are_default()) layers_save(); /* a layer record may have been cut off with it */
 }
 
 static void page_close(void)
@@ -397,9 +560,9 @@ static void page_clip(int *x0, int *y0, int *x1, int *y1)
  * An eraser stroke makes the layer clear again instead. Because of all this,
  * strokes must be drawn in the order they were made.
  */
-static uint32_t *layer;      /* CW*CH, the ink of the shown view */
-static uint32_t *layer_base; /* the same, without the stroke that is being drawn right now */
-static int base_valid;
+static uint32_t *layers[MAX_LAYERS]; /* by layer number: CW*CH, the ink of that layer in the shown view */
+static uint32_t *layer_base; /* one layer without the stroke that is being drawn right now */
+static int base_valid, base_layer; /* whether layer_base is up to date, and which layer it is of */
 static uint8_t *cur_cov;     /* CW*CH, how much of each pixel the stroke being drawn covers */
 static int cc_x0, cc_y0, cc_x1, cc_y1; /* the area that stroke has touched so far */
 
@@ -519,6 +682,17 @@ static inline uint32_t px_over(uint32_t l, uint32_t bg)
 
 #define PAPER 0xffffffffu
 
+/* what a pixel of the page looks like: all shown layers over the paper */
+static inline uint32_t compose_px(size_t o)
+{
+    uint32_t c = PAPER;
+    for (int z = 0; z < lay_n; z++) {
+        int id = lay_order[z];
+        if (lay_vis[id] && layers[id]) c = px_over(layers[id][o], c);
+    }
+    return c;
+}
+
 /* forget what is known about the stroke being drawn (the view was rendered afresh) */
 static void live_reset(void)
 {
@@ -532,7 +706,7 @@ static void live_commit(void)
 {
     for (int y = cc_y0; y < cc_y1; y++) {
         size_t o = (size_t)y * CW + cc_x0, n = (size_t)(cc_x1 - cc_x0);
-        if (base_valid) memcpy(layer_base + o, layer + o, n * 4);
+        if (base_valid) memcpy(layer_base + o, layers[base_layer] + o, n * 4);
         memset(cur_cov + o, 0, n);
     }
     cc_x0 = CW; cc_y0 = CH; cc_x1 = 0; cc_y1 = 0;
@@ -549,7 +723,13 @@ static void draw_segment(Pt a, Pt b, const Stroke *st)
     int x0 = g.x0 > cx0 ? g.x0 : cx0, y0 = g.y0 > cy0 ? g.y0 : cy0;
     int x1 = g.x1 < cx1 ? g.x1 : cx1, y1 = g.y1 < cy1 ? g.y1 : cy1;
     if (x0 >= x1 || y0 >= y1) return;
-    if (!base_valid) { memcpy(layer_base, layer, (size_t)CW * CH * 4); base_valid = 1; }
+    uint32_t *layer = layers[st->layer];
+    if (!layer || !lay_vis[st->layer]) return;
+    if (!base_valid || base_layer != st->layer) {
+        memcpy(layer_base, layer, (size_t)CW * CH * 4);
+        base_valid = 1;
+        base_layer = st->layer;
+    }
 
     seg_cov(cur_cov, 0, &g, cx0, cy0, cx1, cy1);
     for (int y = y0; y < y1; y++) {
@@ -560,7 +740,7 @@ static void draw_segment(Pt a, Pt b, const Stroke *st)
             /* always worked out from the base, so doing a pixel again changes nothing */
             uint32_t l = g.erase ? px_erase(layer_base[o + x], c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
             layer[o + x] = l;
-            canvas[o + x] = px_over(l, PAPER); /* ink only exists on the page, and the page is paper */
+            canvas[o + x] = compose_px(o + x); /* ink only exists on the page, and the page is paper */
         }
     }
     if (x0 < cc_x0) cc_x0 = x0;
@@ -611,16 +791,26 @@ static void seg_push(Pt a, Pt b, const Stroke *st, int sid)
     nsegs++;
 }
 
-/* the segments of the first `count` strokes, in drawing order */
+/* what a render works on: the shown layers from the bottom up, and each one's run of segments */
+static int job_nz, job_z_id[MAX_LAYERS], job_z0[MAX_LAYERS], job_z1[MAX_LAYERS];
+
+/* the segments of the first `count` strokes: layer by layer, in drawing order within a layer */
 static void build_segs(int count)
 {
     nsegs = 0;
+    job_nz = 0;
     float vx0 = rv.cx - CW * 0.5f / rv.zoom, vy0 = rv.cy - CH * 0.5f / rv.zoom;
     float vx1 = rv.cx + CW * 0.5f / rv.zoom, vy1 = rv.cy + CH * 0.5f / rv.zoom;
     float tol = 0.75f / rv.zoom; /* mm */
     float tol2 = opt_lod ? tol * tol : -1.0f;
-    for (int i = 0; i < count; i++) {
+    for (int z = 0; z < lay_n; z++) {
+      int id = lay_order[z];
+      if (!lay_vis[id]) continue;
+      job_z_id[job_nz] = id;
+      job_z0[job_nz] = nsegs;
+      for (int i = 0; i < count; i++) {
         Stroke *s = &strokes[i];
+        if (s->layer != id) continue;
         if (s->maxx < vx0 || s->minx > vx1 || s->maxy < vy0 || s->miny > vy1) continue;
         Pt last = s->pts[0];
         if (s->n == 1) { seg_push(last, last, s, i); continue; }
@@ -631,6 +821,8 @@ static void build_segs(int count)
             seg_push(last, q, s, i);
             last = q;
         }
+      }
+      job_z1[job_nz++] = nsegs;
     }
 }
 
@@ -643,7 +835,7 @@ static int pg_x0, pg_y0, pg_x1, pg_y1; /* page rectangle on screen, unclipped */
 static SDL_sem *sem_start, *sem_done;
 static int nworkers = -1;
 static uint32_t *job_buf;   /* the canvas the bands are rendered into */
-static uint32_t *job_layer; /* and its ink layer */
+static uint32_t **job_layers; /* and its ink layers, by layer number */
 #define MAX_CW 2048
 
 static void render_band(int b)
@@ -655,40 +847,44 @@ static void render_band(int b)
     fill_rect(job_buf, pg_x0 - 1, pg_y0 - 1, pg_x1 + 1, pg_y1 + 1, 0xff202020, y0, y1);    /* edge */
     fill_rect(job_buf, pg_x0, pg_y0, pg_x1, pg_y1, 0xffffffff, y0, y1);                    /* paper */
 
-    memset(job_layer + (size_t)y0 * CW, 0, (size_t)(y1 - y0) * CW * 4);
     int cx0 = pg_x0 < 0 ? 0 : pg_x0, cx1 = pg_x1 > CW ? CW : pg_x1;
     int cy0 = pg_y0 > y0 ? pg_y0 : y0, cy1 = pg_y1 < y1 ? pg_y1 : y1;
-    if (cx0 >= cx1 || cy0 >= cy1) return;
-
-    /* the ink, one stroke at a time: its coverage first, then laid over the layer */
     uint8_t cov[BAND_H * MAX_CW];
     memset(cov, 0, (size_t)(y1 - y0) * CW);
-    for (int i = 0; i < nsegs;) {
-        int sid = segs[i].sid, j = i, any = 0;
-        for (; j < nsegs && segs[j].sid == sid; j++)
-            if (segs[j].y1 > cy0 && segs[j].y0 < cy1) { seg_cov(cov, y0, &segs[j], cx0, cy0, cx1, cy1); any = 1; }
-        for (int k = i; any && k < j; k++) {
-            const Seg *g = &segs[k];
-            int bx0 = g->x0 > cx0 ? g->x0 : cx0, by0 = g->y0 > cy0 ? g->y0 : cy0;
-            int bx1 = g->x1 < cx1 ? g->x1 : cx1, by1 = g->y1 < cy1 ? g->y1 : cy1;
-            for (int y = by0; y < by1; y++) {
-                uint8_t *crow = cov + (size_t)(y - y0) * CW;
-                uint32_t *lrow = job_layer + (size_t)y * CW;
-                for (int x = bx0; x < bx1; x++) {
-                    int c = crow[x];
-                    if (!c) continue;
-                    crow[x] = 0; /* each pixel of the stroke is laid down once */
-                    lrow[x] = g->erase ? px_erase(lrow[x], c) : px_ink(lrow[x], g->color, g->alpha, c);
+
+    for (int z = 0; z < job_nz; z++) { /* layer by layer, from the bottom */
+        uint32_t *lay = job_layers[job_z_id[z]];
+        memset(lay + (size_t)y0 * CW, 0, (size_t)(y1 - y0) * CW * 4);
+        if (cx0 >= cx1 || cy0 >= cy1) continue;
+
+        /* the ink, one stroke at a time: its coverage first, then laid over the layer */
+        for (int i = job_z0[z]; i < job_z1[z];) {
+            int sid = segs[i].sid, j = i, any = 0;
+            for (; j < job_z1[z] && segs[j].sid == sid; j++)
+                if (segs[j].y1 > cy0 && segs[j].y0 < cy1) { seg_cov(cov, y0, &segs[j], cx0, cy0, cx1, cy1); any = 1; }
+            for (int k = i; any && k < j; k++) {
+                const Seg *g = &segs[k];
+                int bx0 = g->x0 > cx0 ? g->x0 : cx0, by0 = g->y0 > cy0 ? g->y0 : cy0;
+                int bx1 = g->x1 < cx1 ? g->x1 : cx1, by1 = g->y1 < cy1 ? g->y1 : cy1;
+                for (int y = by0; y < by1; y++) {
+                    uint8_t *crow = cov + (size_t)(y - y0) * CW;
+                    uint32_t *lrow = lay + (size_t)y * CW;
+                    for (int x = bx0; x < bx1; x++) {
+                        int c = crow[x];
+                        if (!c) continue;
+                        crow[x] = 0; /* each pixel of the stroke is laid down once */
+                        lrow[x] = g->erase ? px_erase(lrow[x], c) : px_ink(lrow[x], g->color, g->alpha, c);
+                    }
                 }
             }
+            i = j;
         }
-        i = j;
-    }
-    /* the layer over the paper */
-    for (int y = cy0; y < cy1; y++) {
-        uint32_t *lrow = job_layer + (size_t)y * CW, *brow = job_buf + (size_t)y * CW;
-        for (int x = cx0; x < cx1; x++)
-            if (lrow[x]) brow[x] = px_over(lrow[x], brow[x]);
+        /* this layer over the paper and the layers below it */
+        for (int y = cy0; y < cy1; y++) {
+            uint32_t *lrow = lay + (size_t)y * CW, *brow = job_buf + (size_t)y * CW;
+            for (int x = cx0; x < cx1; x++)
+                if (lrow[x]) brow[x] = px_over(lrow[x], brow[x]);
+        }
     }
 }
 
@@ -728,7 +924,7 @@ static void workers_init(void)
 }
 
 /* prepare a full render of the first `count` strokes in view v into canvas buf and ink layer lay */
-static void render_setup(uint32_t *buf, uint32_t *lay, View v, int count)
+static void render_setup(uint32_t *buf, uint32_t **lay, View v, int count)
 {
     if (nworkers < 0) workers_init();
     rv = v;
@@ -736,13 +932,13 @@ static void render_setup(uint32_t *buf, uint32_t *lay, View v, int count)
     pg_x1 = (int)ceilf(rv_sx(PAGE_W_MM)); pg_y1 = (int)ceilf(rv_sy(PAGE_H_MM));
     build_segs(count);
     job_buf = buf;
-    job_layer = lay;
+    job_layers = lay;
     band_count = (CH + BAND_H - 1) / BAND_H;
     SDL_AtomicSet(&band_next, 0);
 }
 
 /* render the first `count` strokes in view v into buf and lay, and wait until it is done */
-static void render_sync(uint32_t *buf, uint32_t *lay, View v, int count)
+static void render_sync(uint32_t *buf, uint32_t **lay, View v, int count)
 {
     render_setup(buf, lay, v, count);
     int use = nworkers;
@@ -769,7 +965,7 @@ static void live_replay(int from)
 static void redraw_all(void)
 {
     int count = nstrokes - (cur ? 1 : 0); /* the stroke being drawn is added by live_replay */
-    render_sync(canvas, layer, (View){ zoom, view_cx, view_cy }, count);
+    render_sync(canvas, layers, (View){ zoom, view_cx, view_cy }, count);
     shown = rv;
     live_replay(count);
     dirty_all();
@@ -780,7 +976,8 @@ static void redraw_all(void)
  * second buffer while the main thread keeps the screen moving. When they
  * finish, the two buffers swap places.
  */
-static uint32_t *back, *back_layer;
+static uint32_t *back, *back_layers[MAX_LAYERS];
+static int rerender_pending; /* the picture must be made afresh although the view has not moved */
 static int job_active, job_use, job_done;
 static View job_view;
 static int job_strokes; /* how many strokes the job renders; newer ones are added when it is done */
@@ -789,7 +986,8 @@ static int job_strokes; /* how many strokes the job renders; newer ones are adde
 static void job_start(void)
 {
     job_strokes = nstrokes - (cur ? 1 : 0);
-    render_setup(back, back_layer, (View){ zoom, view_cx, view_cy }, job_strokes);
+    rerender_pending = 0;
+    render_setup(back, back_layers, (View){ zoom, view_cx, view_cy }, job_strokes);
     job_view = rv;
     job_use = nworkers;
     job_done = 0;
@@ -803,7 +1001,10 @@ static int job_poll(void)
     while (job_done < job_use && SDL_SemTryWait(sem_done) == 0) job_done++;
     if (job_done < job_use) return 0;
     uint32_t *t = canvas; canvas = back; back = t;
-    t = layer; layer = back_layer; back_layer = t;
+    for (int z = 0; z < job_nz; z++) { /* the layers the job has made */
+        int id = job_z_id[z];
+        t = layers[id]; layers[id] = back_layers[id]; back_layers[id] = t;
+    }
     shown = job_view;
     job_active = 0;
     live_replay(job_strokes); /* whatever the pen drew while the job was running */
@@ -851,11 +1052,54 @@ static Pen pen;
 static float last_sx, last_sy;
 static int pen_block; /* ignore the pen until it is lifted (after picking a position in the overview) */
 
+/*
+ * Undo and redo. A page is nothing but its list of strokes (ink and eraser
+ * alike), so undo takes the last stroke off the list and redo puts it back.
+ * Undo goes back as far as the empty page, also for strokes from earlier
+ * sessions; what can be redone is forgotten as soon as something new is drawn
+ * or the page is closed.
+ */
+static Stroke *redo_stack;
+static int nredo, capredo;
+
+static void redo_clear(void)
+{
+    for (int i = 0; i < nredo; i++) free(redo_stack[i].pts);
+    nredo = 0;
+}
+
 /* the stroke in progress is complete: save it */
 static void stroke_finish(void)
 {
-    if (cur) { page_append(cur); live_commit(); }
+    if (cur) { page_append(cur); live_commit(); redo_clear(); }
     cur = NULL;
+}
+
+static void undo(void)
+{
+    stroke_finish();
+    if (pen.touching) pen_block = 1;
+    if (nstrokes == 0 || strokes[nstrokes - 1].file_off < 4) return;
+    if (nredo == capredo) {
+        capredo = capredo ? capredo * 2 : 64;
+        redo_stack = realloc(redo_stack, (size_t)capredo * sizeof(Stroke));
+        if (!redo_stack) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    redo_stack[nredo++] = strokes[--nstrokes]; /* the points move to the redo list */
+    page_cut(redo_stack[nredo - 1].file_off);
+    rerender_pending = 1; /* taking ink away needs the picture made afresh */
+}
+
+static void redo(void)
+{
+    stroke_finish();
+    if (pen.touching) pen_block = 1;
+    if (nredo == 0) return;
+    Stroke *s = stroke_begin();
+    *s = redo_stack[--nredo];
+    page_append(s);
+    for (int k = 0; k < s->n; k++) draw_segment(s->pts[k ? k - 1 : 0], s->pts[k], s); /* put back like a drawn line */
+    live_commit();
 }
 
 /*
@@ -904,6 +1148,79 @@ static const float pen_opacities[] = { 0.10f, 0.25f, 0.50f, 0.75f, 1.00f };
 static int pen_opacity_i = PEN_OPACITIES - 1;
 static int pen_fine;     /* 1 = fineliner: the pen ignores pressure and always draws its full width */
 
+/*
+ * Colours. The pen colour is picked from a panel that the first of the two
+ * lit top buttons opens over the drawing: tap a colour with the pen, or move with the
+ * arrows and press A.
+ */
+#define PAL_COLS 8
+#define PAL_ROWS 4
+static const uint32_t palette[PAL_ROWS * PAL_COLS] = {
+    /* black to white */
+    0x000000, 0x242424, 0x494949, 0x6d6d6d, 0x929292, 0xb6b6b6, 0xdbdbdb, 0xffffff,
+    /* strong:  red, orange, yellow, green, turquoise, blue, violet, pink */
+    0xe02020, 0xf08010, 0xf5d000, 0x30a838, 0x10a8b0, 0x2060e0, 0x8040d0, 0xe040a0,
+    /* light */
+    0xf4a0a0, 0xf8c890, 0xfaec90, 0xa8dcac, 0x98dce0, 0xa0bcf4, 0xc8acec, 0xf4acd8,
+    /* dark */
+    0x801010, 0x8a4808, 0x8a7400, 0x1a6020, 0x086068, 0x103880, 0x482478, 0x80205c,
+};
+static uint32_t pen_color = 0x000000;
+static int panel_open, panel_sel;
+static int lpanel_open; /* the layers panel (second lit top button) */
+static void lpanel_tap(float x, float y);
+#define SW 64          /* a colour square */
+#define SW_STEP 74
+#define PANEL_PAD 22
+
+static SDL_Rect swatch_rect(int i)
+{
+    int pw = PAL_COLS * SW_STEP - (SW_STEP - SW), ph = PAL_ROWS * SW_STEP - (SW_STEP - SW);
+    SDL_Rect q = { (W - pw) / 2 + (i % PAL_COLS) * SW_STEP, (H - ph) / 2 + (i / PAL_COLS) * SW_STEP, SW, SW };
+    return q;
+}
+
+static void panel_toggle(void)
+{
+    stroke_finish();
+    panel_open = !panel_open;
+    if (panel_open) {
+        panel_sel = 0;
+        for (int i = 0; i < PAL_ROWS * PAL_COLS; i++)
+            if (palette[i] == pen_color) panel_sel = i;
+    }
+    if (pen.touching) pen_block = 1;
+}
+
+static void panel_pick(int i)
+{
+    pen_color = palette[i];
+    panel_open = 0;
+    pen_block = pen.touching; /* the tap that picked the colour must not draw */
+}
+
+/* the pen touched the screen while the panel is open */
+static void panel_tap(float x, float y)
+{
+    for (int i = 0; i < PAL_ROWS * PAL_COLS; i++) {
+        SDL_Rect q = swatch_rect(i);
+        if (x >= q.x - 5 && x < q.x + q.w + 5 && y >= q.y - 5 && y < q.y + q.h + 5) { panel_pick(i); return; }
+    }
+}
+
+static void panel_button(int b)
+{
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  if (panel_sel % PAL_COLS > 0) panel_sel--; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: if (panel_sel % PAL_COLS < PAL_COLS - 1) panel_sel++; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (panel_sel >= PAL_COLS) panel_sel -= PAL_COLS; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (panel_sel < (PAL_ROWS - 1) * PAL_COLS) panel_sel += PAL_COLS; break;
+    case SDL_CONTROLLER_BUTTON_A: panel_pick(panel_sel); break;
+    case SDL_CONTROLLER_BUTTON_B: panel_toggle(); break;
+    default: break;
+    }
+}
+
 static void tool_toggle(void)
 {
     stroke_finish();
@@ -932,6 +1249,16 @@ static void pen_sample(void)
         stroke_finish();
         return;
     }
+    if (panel_open || lpanel_open) {
+        static int was_down;
+        if (pen.touching && !was_down) {
+            if (panel_open) panel_tap(pen.sx, pen.sy);
+            else lpanel_tap(pen.sx, pen.sy);
+        }
+        was_down = pen.touching;
+        return;
+    }
+    if (!lay_vis[lay_active]) { stroke_finish(); return; } /* nothing can be drawn on a hidden layer */
     if (overview) {
         if (pen.touching) {
             float x = sx_to_page(pen.sx), y = sy_to_page(pen.sy);
@@ -948,8 +1275,9 @@ static void pen_sample(void)
         Pt pt = { sx_to_page(pen.sx), sy_to_page(pen.sy), (pen_fine && !tool_erase) ? 1.0f : pen.p };
         if (!cur) {
             cur = stroke_begin();
+            cur->layer = lay_active;
             if (tool_erase) cur->erase_r = ERASER_R_PX / zoom;
-            else { cur->width = pen_sizes[pen_size_i]; cur->opacity = pen_opacities[pen_opacity_i]; }
+            else { cur->width = pen_sizes[pen_size_i]; cur->opacity = pen_opacities[pen_opacity_i]; cur->color = pen_color; }
             stroke_add(cur, pt);
             draw_segment(pt, pt, cur);
         } else {
@@ -1073,8 +1401,60 @@ static void pen_poll(void)
         }
     }
 }
+
+/*
+ * The two lit buttons at the top of the device are not controller buttons:
+ * the device's controller reports them as the keyboard keys F1 and F2. They
+ * are read here directly, the same way as the pen.
+ */
+static void top_button(int which);
+static int fk_fd = -1;
+
+static void fkeys_poll(void)
+{
+    static Uint32 next_scan;
+    if (fk_fd < 0) {
+        Uint32 now = SDL_GetTicks();
+        if (!SDL_TICKS_PASSED(now, next_scan)) return;
+        next_scan = now + 1000;
+        for (int i = 0; i < 32 && fk_fd < 0; i++) {
+            char path[64];
+            snprintf(path, sizeof(path), "/dev/input/event%d", i);
+            int fd = open(path, O_RDONLY | O_NONBLOCK);
+            if (fd < 0) continue;
+            unsigned char keyb[(KEY_MAX + 8) / 8] = {0};
+            ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keyb)), keyb);
+            if (TESTBIT(keyb, KEY_F1) && TESTBIT(keyb, KEY_F2) && TESTBIT(keyb, BTN_SOUTH)) {
+                char name[128] = "?";
+                ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+                printf("top buttons: %s (%s)\n", name, path);
+                fflush(stdout);
+                fk_fd = fd;
+            } else {
+                close(fd);
+            }
+        }
+        if (fk_fd < 0) return;
+    }
+    struct input_event ev[32];
+    for (;;) {
+        ssize_t n = read(fk_fd, ev, sizeof(ev));
+        if (n < 0) {
+            if (errno != EAGAIN) { close(fk_fd); fk_fd = -1; }
+            break;
+        }
+        if (n == 0) break;
+        int cnt = (int)(n / (ssize_t)sizeof(ev[0]));
+        for (int i = 0; i < cnt; i++)
+            if (ev[i].type == EV_KEY && ev[i].value == 1) {
+                if (ev[i].code == KEY_F1) top_button(0);
+                else if (ev[i].code == KEY_F2) top_button(1);
+            }
+    }
+}
 #else
 static void pen_poll(void) {}
+static void fkeys_poll(void) {}
 #endif
 
 /* ---------- sticks ---------- */
@@ -1142,18 +1522,26 @@ static int sticks_update(float dt)
 
 /* ---------- main ---------- */
 
+/* make sure a layer has its two pictures (shown and being made); returns 0 if memory ran out */
+static int layer_buffers(int id)
+{
+    size_t n = (size_t)CW * CH;
+    if (!layers[id]) layers[id] = calloc(n, 4);
+    if (!back_layers[id]) back_layers[id] = calloc(n, 4);
+    return layers[id] && back_layers[id];
+}
+
 /* the pictures the renderer works in, for a canvas of CW x CH */
 static int buffers_alloc(void)
 {
     size_t n = (size_t)CW * CH;
     canvas = malloc(n * 4);
     back = malloc(n * 4);
-    layer = calloc(n, 4);
-    back_layer = calloc(n, 4);
     layer_base = calloc(n, 4);
     cur_cov = calloc(n, 1);
     cc_x0 = CW; cc_y0 = CH; cc_x1 = 0; cc_y1 = 0;
-    return canvas && back && layer && back_layer && layer_base && cur_cov;
+    layers_default();
+    return canvas && back && layer_buffers(0) && layer_base && cur_cov;
 }
 
 static volatile sig_atomic_t quit_flag;
@@ -1314,7 +1702,9 @@ static SDL_Texture *thumb_render(int book, int page, int w, int h)
     CW = w;
     CH = h;
     min_radius_px = 0.45f;
-    render_sync(buf, lay, (View){ w / PAGE_W_MM, PAGE_W_MM * 0.5f, PAGE_H_MM * 0.5f }, nstrokes);
+    uint32_t *all[MAX_LAYERS]; /* a small picture needs no layers kept: they take turns in one buffer */
+    for (int i = 0; i < MAX_LAYERS; i++) all[i] = lay;
+    render_sync(buf, all, (View){ w / PAGE_W_MM, PAGE_W_MM * 0.5f, PAGE_H_MM * 0.5f }, nstrokes);
     min_radius_px = 0;
     CW = ocw;
     CH = och;
@@ -1375,12 +1765,19 @@ static void page_open(int page)
 {
     cur_page = page;
     page_load(cur_book, cur_page);
+    if (page_legacy) page_rewrite(cur_book, cur_page);
+    for (int z = 0; z < lay_n; z++)
+        if (!layer_buffers(lay_order[z])) printf("no memory for layer %d\n", lay_order[z] + 1);
+    lpanel_open = 0;
+    redo_clear();
+    rerender_pending = 0;
     page_open_append(cur_book, cur_page);
     printf("open book %d page %d: %d strokes\n", cur_book, cur_page, nstrokes);
     fflush(stdout);
     overview = 0;
     cur = NULL;
     tool_erase = 0; /* a page always opens with the pen */
+    panel_open = 0;
     pen_block = pen.touching;
     view_reset();
     redraw_all();
@@ -1391,6 +1788,7 @@ static void page_open(int page)
 static void page_leave(void)
 {
     stroke_finish();
+    redo_clear();
     job_drain();
     page_close();
     printf("close book %d page %d: %d strokes\n", cur_book, cur_page, nstrokes);
@@ -1504,6 +1902,9 @@ static const char *kb_rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl-", "zxc
 static const char *kb_wide[4] = { "Shift", "Space", "Delete", "Done" };
 static int kb_r = 1, kb_c, kb_shift;
 static char title_buf[TITLE_MAX];
+static int title_layer = -1; /* -1: editing the title of a book; otherwise the name of this layer */
+#define LAYER_NAME_W 230     /* room for a name in a row of the layers panel */
+static int need_present, startup_frames;
 #define KB_X 52
 #define KB_Y 300
 #define KB_STEP_X 92
@@ -1522,6 +1923,18 @@ static void title_open(void)
     kb_r = 1;
     kb_c = 0;
     kb_shift = !title_buf[0]; /* a new title starts with a capital */
+    title_layer = -1;
+    mode = MODE_TITLE;
+}
+
+/* the same keyboard, for the name of a layer of the open page */
+static void title_open_layer(int id)
+{
+    snprintf(title_buf, sizeof(title_buf), "%s", lay_name[id]);
+    kb_r = 1;
+    kb_c = 0;
+    kb_shift = 0;
+    title_layer = id;
     mode = MODE_TITLE;
 }
 
@@ -1529,6 +1942,15 @@ static void title_done(void)
 {
     int n = (int)strlen(title_buf);
     while (n > 0 && title_buf[n - 1] == ' ') title_buf[--n] = 0;
+    if (title_layer >= 0) { /* back to the drawing, with the layers panel still open */
+        snprintf(lay_name[title_layer], LAYER_NAME_MAX, "%s", title_buf);
+        layers_save();
+        mode = MODE_DRAW;
+        dirty_all();
+        startup_frames = 3;
+        need_present = 1;
+        return;
+    }
     title_save(book_ids[sel_book], title_buf);
     printf("book %d title: \"%s\"\n", book_ids[sel_book], title_buf);
     fflush(stdout);
@@ -1544,6 +1966,10 @@ static void title_type(char ch)
     if (ch == ' ' && (n == 0 || title_buf[n - 1] == ' ')) return;
     title_buf[n] = ch;
     title_buf[n + 1] = 0;
+    if (title_layer >= 0) { /* a layer name is one line */
+        if (n + 1 >= LAYER_NAME_MAX || text_w(font_small, title_buf) > LAYER_NAME_W) title_buf[n] = 0;
+        return;
+    }
     if (!title_wrap(title_buf, l1, l2)) title_buf[n] = 0; /* no room left on the two lines */
 }
 
@@ -1552,10 +1978,10 @@ static void kb_press(int r, int c)
     int n = (int)strlen(title_buf);
     if (r < 4) {
         char ch = kb_rows[r][c];
-        if (kb_shift) ch = (char)toupper((unsigned char)ch);
+        if (kb_shift || title_layer >= 0) ch = (char)toupper((unsigned char)ch); /* layer names are capitals only */
         title_type(ch);
         kb_shift = 0; /* Shift is for one letter */
-    } else if (c == 0) kb_shift = !kb_shift;
+    } else if (c == 0) { if (title_layer < 0) kb_shift = !kb_shift; }
     else if (c == 1) title_type(' ');
     else if (c == 2) { if (n > 0) title_buf[n - 1] = 0; }
     else title_done();
@@ -1785,7 +2211,7 @@ static void title_draw(void)
 
     SDL_SetRenderDrawColor(ren, 0x2b, 0x2b, 0x2b, 255);
     SDL_RenderClear(ren);
-    text(font_big, "Book title", KB_X, 34, 0, white);
+    text(font_big, title_layer >= 0 ? "Layer name" : "Book title", KB_X, 34, 0, white);
 
     /* the title so far, with a cursor bar after it */
     rbox(KB_X, 120, 914, 110, 14, 0, 0, 0);
@@ -1800,7 +2226,7 @@ static void title_draw(void)
             if (on) rbox(q.x, q.y, q.w, q.h, 9, 235, 235, 235);
             else rbox(q.x, q.y, q.w, q.h, 9, 0, 0, 0);
             if (r < 4) {
-                label[0] = kb_shift ? (char)toupper((unsigned char)kb_rows[r][c]) : kb_rows[r][c];
+                label[0] = (kb_shift || title_layer >= 0) ? (char)toupper((unsigned char)kb_rows[r][c]) : kb_rows[r][c];
                 label[1] = 0;
             } else {
                 snprintf(label, sizeof(label), "%s", kb_wide[c]);
@@ -1933,8 +2359,6 @@ static void present(void)
 
 /* ---------- drawing screen ---------- */
 
-static int need_present = 1;
-static int startup_frames;
 static float shown_sx = -1, shown_sy = -1;
 static int shown_range;
 
@@ -1994,14 +2418,223 @@ static void icons_make(void)
     }
 }
 
-/* a blank icon with a number on it; the rendered number is kept until it changes */
-static void num_icon(int slot, int x, const char *label)
+/* ---------- layers panel ---------- */
+
+static int need_present = 1;
+static int lpanel_sel; /* row under the cursor: "new layer" first (while there is room), then the layers from the top one down */
+static int lpanel_del; /* X was pressed once on this row */
+#define LP_W 520
+#define LP_ROW 62
+#define LP_STEP 70
+
+static int lp_has_new(void) { return lay_n < MAX_LAYERS; }
+static int lp_rows(void) { return lay_n + lp_has_new(); }
+/* which layer a row shows, as a position in lay_order; -1 for the "new layer" row */
+static int lp_row_z(int row) { return lay_n - 1 - (row - lp_has_new()) >= lay_n ? -1 : lay_n - 1 - (row - lp_has_new()); }
+static int lp_z_row(int z) { return lay_n - 1 - z + lp_has_new(); }
+
+static SDL_Rect lp_rect(int row)
 {
-    static SDL_Texture *num[2];
-    static char shown_label[2][16];
-    static int num_w[2], num_h[2];
-    SDL_Rect q = { x, 10, ICON_N, ICON_N };
-    SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
+    int h = lp_rows() * LP_STEP - (LP_STEP - LP_ROW);
+    SDL_Rect q = { (W - LP_W) / 2, (H - h) / 2 - 20 + row * LP_STEP, LP_W, LP_ROW };
+    return q;
+}
+
+/* what a layer is called on screen: its name, or "LAYER n" */
+static const char *layer_label(int id, char *buf, size_t n)
+{
+    if (lay_name[id][0]) snprintf(buf, n, "%s", lay_name[id]);
+    else snprintf(buf, n, "LAYER %d", id + 1);
+    return buf;
+}
+
+static void layer_changed(void)
+{
+    layers_save();
+    rerender_pending = 1;
+    need_present = 1;
+}
+
+static void layer_select(int id)
+{
+    stroke_finish();
+    lay_active = id;
+    layers_save();
+}
+
+static void layer_new(void)
+{
+    if (lay_n >= MAX_LAYERS) return;
+    int id = 0;
+    while (layer_exists(id)) id++;
+    if (!layer_buffers(id)) { printf("no memory for another layer\n"); return; }
+    stroke_finish();
+    lay_order[lay_n++] = id; /* on top */
+    lay_vis[id] = 1;
+    lay_active = id;
+    layer_changed();
+}
+
+static void layer_toggle(int id)
+{
+    stroke_finish();
+    lay_vis[id] = !lay_vis[id];
+    layer_changed();
+}
+
+static void layer_move(int z, int dir)
+{
+    if (z + dir < 0 || z + dir >= lay_n) return;
+    stroke_finish();
+    int t = lay_order[z]; lay_order[z] = lay_order[z + dir]; lay_order[z + dir] = t;
+    layer_changed();
+}
+
+/* delete a layer and everything drawn on it; this cannot be undone */
+static void layer_delete(int z)
+{
+    if (lay_n <= 1) return;
+    int id = lay_order[z], k = 0;
+    stroke_finish();
+    redo_clear();
+    job_drain();
+    for (int i = 0; i < nstrokes; i++) {
+        if (strokes[i].layer == id) free(strokes[i].pts);
+        else strokes[k++] = strokes[i];
+    }
+    nstrokes = k;
+    for (int i = z; i < lay_n - 1; i++) lay_order[i] = lay_order[i + 1];
+    lay_n--;
+    lay_vis[id] = 1;
+    lay_name[id][0] = 0;
+    if (lay_active == id) lay_active = lay_order[z < lay_n ? z : lay_n - 1];
+    page_close();
+    page_rewrite(cur_book, cur_page);
+    page_open_append(cur_book, cur_page);
+    rerender_pending = 1;
+    need_present = 1;
+}
+
+static void lpanel_toggle(void)
+{
+    stroke_finish();
+    lpanel_open = !lpanel_open;
+    panel_open = 0;
+    lpanel_del = 0;
+    if (lpanel_open)
+        for (int z = 0; z < lay_n; z++)
+            if (lay_order[z] == lay_active) lpanel_sel = lp_z_row(z);
+    if (pen.touching) pen_block = 1;
+}
+
+/* A, or a pen tap, on a row */
+static void lpanel_activate(int row)
+{
+    int z = lp_row_z(row);
+    if (z < 0) { /* new layer: it appears at the top, selected; the panel stays open */
+        layer_new();
+        lpanel_sel = lp_z_row(lay_n - 1);
+        return;
+    }
+    layer_select(lay_order[z]);
+    lpanel_open = 0;
+    pen_block = pen.touching; /* the tap that chose the layer must not draw */
+}
+
+static void lpanel_tap(float x, float y)
+{
+    for (int row = 0; row < lp_rows(); row++) {
+        SDL_Rect q = lp_rect(row);
+        if (x < q.x || x >= q.x + q.w || y < q.y - 4 || y >= q.y + q.h + 4) continue;
+        int z = lp_row_z(row);
+        lpanel_sel = row;
+        lpanel_del = 0;
+        if (z >= 0 && x >= q.x + q.w - 72) layer_toggle(lay_order[z]); /* the square at the right: show / hide */
+        else lpanel_activate(row);
+        need_present = 1;
+        return;
+    }
+}
+
+static void lpanel_button(int b)
+{
+    int was = lpanel_del, z = lp_row_z(lpanel_sel);
+    lpanel_del = 0;
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (lpanel_sel > 0) lpanel_sel--; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (lpanel_sel < lp_rows() - 1) lpanel_sel++; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  /* one step down in the stack */
+        if (z > 0) { layer_move(z, -1); lpanel_sel = lp_z_row(z - 1); }
+        break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: /* one step up in the stack */
+        if (z >= 0 && z < lay_n - 1) { layer_move(z, 1); lpanel_sel = lp_z_row(z + 1); }
+        break;
+    case SDL_CONTROLLER_BUTTON_A: lpanel_activate(lpanel_sel); break;
+    case SDL_CONTROLLER_BUTTON_Y: if (z >= 0) { stroke_finish(); title_open_layer(lay_order[z]); } break; /* name, as for books */
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: if (z >= 0) layer_toggle(lay_order[z]); break;
+    case SDL_CONTROLLER_BUTTON_X:
+        if (z < 0 || lay_n <= 1) break;
+        if (!was) { lpanel_del = 1; break; }
+        layer_delete(z);
+        if (lpanel_sel > lp_rows() - 1) lpanel_sel = lp_rows() - 1;
+        break;
+    case SDL_CONTROLLER_BUTTON_B: lpanel_toggle(); break;
+    default: break;
+    }
+}
+
+static void lpanel_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 130, 130, 130, 255 }, black = { 0, 0, 0, 255 };
+    SDL_Rect f = lp_rect(0), l = lp_rect(lp_rows() - 1);
+    char buf[48];
+    rbox(f.x - 22, f.y - 22, LP_W + 44, l.y + l.h - f.y + 44 + 76, 18, 0, 0, 0);
+    for (int row = 0; row < lp_rows(); row++) {
+        SDL_Rect q = lp_rect(row);
+        int z = lp_row_z(row);
+        if (row == lpanel_sel) rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
+        if (z < 0) {
+            rbox(q.x, q.y, q.w, q.h, 10, 44, 44, 44);
+            box(q.x + 24, q.y + q.h / 2 - 2, 26, 4, 170, 170, 170);
+            box(q.x + 35, q.y + q.h / 2 - 13, 4, 26, 170, 170, 170);
+            text(font_small, "New layer", q.x + 70, q.y + q.h / 2 - 14, 0, grey);
+            continue;
+        }
+        int id = lay_order[z], active = (id == lay_active), bg = active ? 235 : 44;
+        rbox(q.x, q.y, q.w, q.h, 10, bg, bg, bg); /* the layer being drawn on is the white row */
+        layer_label(id, buf, sizeof(buf));
+        text(font_small, buf, q.x + 24, q.y + q.h / 2 - 14, 0, active ? black : lay_vis[id] ? white : grey);
+        if (!lay_vis[id]) text(font_small, "hidden", q.x + q.w - 140, q.y + q.h / 2 - 14, 0, grey);
+        /* the square at the right: filled = shown, empty = hidden */
+        int fg = active ? 0 : 235;
+        rbox(q.x + q.w - 52, q.y + (q.h - 30) / 2, 30, 30, 7, fg, fg, fg);
+        if (!lay_vis[id]) rbox(q.x + q.w - 49, q.y + (q.h - 30) / 2 + 3, 24, 24, 5, bg, bg, bg);
+        if (lpanel_del && row == lpanel_sel) {
+            rbox(q.x, q.y, q.w, q.h, 10, 230, 40, 40);
+            text(font_small, "Delete with its drawing?  X again", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+        }
+    }
+    text(font_small, "A draw on it    Y name    L1 show / hide", W / 2, l.y + l.h + 22, 1, grey);
+    text(font_small, "Left / right: move down / up    X delete    B close", W / 2, l.y + l.h + 52, 1, grey);
+}
+
+/* a blank icon with a number on it; the rendered number is kept until it changes */
+static void num_icon(int slot, int x, const char *label, int w)
+{
+    static SDL_Texture *num[3];
+    static char shown_label[3][48];
+    static int num_w[3], num_h[3];
+    SDL_Rect q = { x, 10, w, ICON_N };
+    if (w == ICON_N) {
+        SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
+    } else { /* a wide one: the two ends of the blank icon with its middle stretched between them */
+        int e = ICON_N / 2 - 4;
+        SDL_Rect sl = { 0, 0, e, ICON_N }, sm = { e, 0, ICON_N - 2 * e, ICON_N }, sr = { ICON_N - e, 0, e, ICON_N };
+        SDL_Rect dl = { x, 10, e, ICON_N }, dm = { x + e, 10, w - 2 * e, ICON_N }, dr = { x + w - e, 10, e, ICON_N };
+        SDL_RenderCopy(ren, icon_tex[2], &sl, &dl);
+        SDL_RenderCopy(ren, icon_tex[2], &sm, &dm);
+        SDL_RenderCopy(ren, icon_tex[2], &sr, &dr);
+    }
     if (strcmp(shown_label[slot], label) != 0 && font_small) {
         SDL_Surface *sf = TTF_RenderUTF8_Blended(font_small, label, (SDL_Color){ 0, 0, 0, 255 });
         if (num[slot]) SDL_DestroyTexture(num[slot]);
@@ -2010,7 +2643,7 @@ static void num_icon(int slot, int x, const char *label)
         snprintf(shown_label[slot], sizeof(shown_label[slot]), "%s", label);
     }
     if (num[slot]) {
-        SDL_Rect r = { q.x + (ICON_N - num_w[slot]) / 2, q.y + (ICON_N - num_h[slot]) / 2, num_w[slot], num_h[slot] };
+        SDL_Rect r = { q.x + (w - num_w[slot]) / 2, q.y + (ICON_N - num_h[slot]) / 2, num_w[slot], num_h[slot] };
         SDL_RenderCopy(ren, num[slot], NULL, &r);
     }
 }
@@ -2022,9 +2655,9 @@ static void draw_frame(float dt)
 
     /* keep a sharp picture coming whenever the view is ahead of the canvas */
     if (job_active && job_poll()) need_present = 1;
-    if (!job_active && (zoom != shown.zoom || view_cx != shown.cx || view_cy != shown.cy)) {
+    if (!job_active && (rerender_pending || zoom != shown.zoom || view_cx != shown.cx || view_cy != shown.cy)) {
         if (nworkers > 0) job_start();
-        else redraw_all();
+        else { redraw_all(); rerender_pending = 0; }
     }
     if (zoom != shown.zoom || view_cx != shown.cx || view_cy != shown.cy) need_present = 1;
 
@@ -2059,6 +2692,23 @@ static void draw_frame(float dt)
         };
         SDL_RenderCopyF(ren, tex, NULL, &dst);
     }
+    static int panel_was;
+    if (panel_open != panel_was) { panel_was = panel_open; need_present = 1; }
+    if (panel_open) {
+        SDL_Rect f = swatch_rect(0), l = swatch_rect(PAL_ROWS * PAL_COLS - 1);
+        rbox(f.x - PANEL_PAD, f.y - PANEL_PAD, l.x + l.w - f.x + 2 * PANEL_PAD, l.y + l.h - f.y + 2 * PANEL_PAD, 18, 0, 0, 0);
+        for (int i = 0; i < PAL_ROWS * PAL_COLS; i++) {
+            SDL_Rect q = swatch_rect(i);
+            uint32_t c = palette[i];
+            if (i == panel_sel) rbox(q.x - 6, q.y - 6, q.w + 12, q.h + 12, 14, 255, 170, 0);
+            else if (c == pen_color) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 235, 235, 235);
+            rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70); /* a rim so that black shows on black */
+            rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+        }
+    }
+    static int lpanel_was;
+    if (lpanel_open != lpanel_was) { lpanel_was = lpanel_open; need_present = 1; }
+    if (lpanel_open) lpanel_draw();
     if (pen.in_range) {
         /* cursor: a circle the size of the brush at full pressure, plus
            four cross lines from the circle's edge to the screen borders,
@@ -2085,7 +2735,11 @@ static void draw_frame(float dt)
     }
     if (!icon_tex[0]) icons_make();
     int icon = tool_erase ? 1 : pen_fine ? 3 : 0;
-    int ix0 = W / 2 - (3 * ICON_N + 16) / 2;
+    char lname[48]; /* the layer being drawn on, by name; its icon is as wide as the name needs */
+    layer_label(lay_active, lname, sizeof(lname));
+    int lw = text_w(font_small, lname) + 28;
+    if (lw < ICON_N) lw = ICON_N;
+    int ix0 = W / 2 - (4 * ICON_N + lw + 32) / 2;
     if (icon_tex[icon]) {
         SDL_Rect q = { ix0, 10, ICON_N, ICON_N };
         SDL_RenderCopy(ren, icon_tex[icon], NULL, &q);
@@ -2093,9 +2747,21 @@ static void draw_frame(float dt)
     if (icon_tex[2]) { /* the pen size in mm and the opacity in percent, as numbers */
         char label[16];
         snprintf(label, sizeof(label), "%g", pen_sizes[pen_size_i]);
-        num_icon(0, ix0 + ICON_N + 8, label);
+        num_icon(0, ix0 + ICON_N + 8, label, ICON_N);
         snprintf(label, sizeof(label), "%d", (int)lroundf(pen_opacities[pen_opacity_i] * 100));
-        num_icon(1, ix0 + 2 * (ICON_N + 8), label);
+        num_icon(1, ix0 + 2 * (ICON_N + 8), label, ICON_N);
+        /* the pen colour: the blank icon with the colour inside */
+        SDL_Rect q = { ix0 + 3 * (ICON_N + 8), 10, ICON_N, ICON_N };
+        SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
+        rbox(q.x + 8, q.y + 8, ICON_N - 16, ICON_N - 16, 6, 0, 0, 0);
+        rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, (int)(pen_color >> 16), (int)((pen_color >> 8) & 0xff), (int)(pen_color & 0xff));
+        /* the layer being drawn on; struck through in red while it is hidden */
+        num_icon(2, ix0 + 4 * (ICON_N + 8), lname, lw);
+        if (!lay_vis[lay_active]) {
+            int lx = ix0 + 4 * (ICON_N + 8);
+            SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
+            for (int k = -1; k <= 1; k++) SDL_RenderDrawLine(ren, lx + 10, 10 + ICON_N - 12 + k, lx + lw - 10, 22 + k);
+        }
     }
     present();
     shown_sx = pen.sx;
@@ -2124,6 +2790,8 @@ static int physical_button(int b)
 static void button(int b)
 {
     if (b == SDL_CONTROLLER_BUTTON_GUIDE) { quit_flag = 1; return; } /* MENU leaves the program */
+    if (mode == MODE_DRAW && panel_open) { panel_button(b); need_present = 1; return; }
+    if (mode == MODE_DRAW && lpanel_open) { lpanel_button(b); need_present = 1; return; }
     if (mode == MODE_DRAW) {
         if (b == SDL_CONTROLLER_BUTTON_LEFTSTICK) { /* page overview */
             if (overview) overview_cancel(); else overview_enter();
@@ -2138,6 +2806,9 @@ static void button(int b)
             if (pen_opacity_i < 0) pen_opacity_i = 0;
             if (pen_opacity_i > PEN_OPACITIES - 1) pen_opacity_i = PEN_OPACITIES - 1;
             need_present = 1; /* like the size, it applies from the next stroke on */
+        } else if (b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) { /* undo (redo is the trigger below it) */
+            undo();
+            need_present = 1;
         } else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { /* pen <-> eraser */
             tool_toggle();
             need_present = 1;
@@ -2153,6 +2824,29 @@ static void button(int b)
         startup_frames = 3;
         need_present = 1;
     }
+}
+
+/* one of the two lit buttons at the top: 0 = the first (F1), 1 = the second (F2) */
+static void top_button(int which)
+{
+    printf("top button %d\n", which + 1);
+    fflush(stdout);
+    if (mode != MODE_DRAW) return;
+    if (overview) overview_cancel();
+    if (which == 0) { /* colour panel */
+        lpanel_open = 0;
+        panel_toggle();
+    } else {          /* layers panel */
+        lpanel_toggle();
+    }
+    need_present = 1;
+}
+
+static void redo_button(void)
+{
+    if (mode != MODE_DRAW || panel_open || lpanel_open || overview) return;
+    redo();
+    need_present = 1;
 }
 
 /* pressure-sensitive pen <-> fineliner; the line being drawn is finished first */
@@ -2180,12 +2874,18 @@ static void script_step(void)
     case 'Y': button(SDL_CONTROLLER_BUTTON_Y); break;
     case 'E': button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
     case 'F': fineliner_toggle(); break;
+    case 'C': top_button(0); break;
+    case 'G': top_button(1); break;
+    case 'u': button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER); break;
+    case 'r': redo_button(); break;
     case 'P': /* a line that crosses itself and the other test lines */
         if (mode == MODE_DRAW) {
             static int pk;
             cur = stroke_begin();
+            cur->layer = lay_active;
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = pen_opacities[pen_opacity_i];
+            cur->color = pen_color;
             for (int i = 0; i <= 200; i++) {
                 float t = i / 200.0f * 6.2831853f * 1.5f;
                 Pt pt = { 105 + 14 * pk + 45 * cosf(t), 110 + 30 * pk + 60 * sinf(t * 2), 1 };
@@ -2201,6 +2901,7 @@ static void script_step(void)
             static int z;
             Pt q[3] = { { 70 + 40 * z, 20, 0.05f }, { 80 + 40 * z, 150, 1 }, { 60 + 40 * z, 290, 0.3f } };
             cur = stroke_begin();
+            cur->layer = lay_active;
             cur->erase_r = ERASER_R_PX / zoom;
             for (int i = 0; i < 3; i++) {
                 stroke_add(cur, q[i]);
@@ -2214,8 +2915,10 @@ static void script_step(void)
         if (mode == MODE_DRAW) {
             static int k;
             cur = stroke_begin();
+            cur->layer = lay_active;
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = pen_opacities[pen_opacity_i];
+            cur->color = pen_color;
             for (int i = 0; i <= 150; i++) {
                 float t = i / 150.0f;
                 Pt pt = { 30 + 150 * t, 50 + 40 * (k % 6) + 20 * sinf(t * 7 + k), 0.05f + 0.95f * sinf(t * 3.14159f) };
@@ -2305,6 +3008,11 @@ int main(int argc, char **argv)
                 if (!l2_down && e.caxis.value > 16000) { l2_down = 1; fineliner_toggle(); }
                 else if (l2_down && e.caxis.value < 8000) l2_down = 0;
             }
+            if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+                static int r2_down; /* R2: redo */
+                if (!r2_down && e.caxis.value > 16000) { r2_down = 1; redo_button(); }
+                else if (r2_down && e.caxis.value < 8000) r2_down = 0;
+            }
             if (e.type == SDL_KEYDOWN) { /* keyboard, for running on a computer */
                 switch (e.key.keysym.sym) {
                 case SDLK_UP: button(SDL_CONTROLLER_BUTTON_DPAD_UP); break;
@@ -2316,6 +3024,8 @@ int main(int argc, char **argv)
                 case SDLK_x: button(SDL_CONTROLLER_BUTTON_X); break;
                 case SDLK_e: button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
                 case SDLK_f: fineliner_toggle(); break;
+                case SDLK_c: top_button(0); break;
+                case SDLK_g: top_button(1); break;
                 case SDLK_ESCAPE: quit_flag = 1; break;
                 default: break;
                 }
@@ -2326,6 +3036,7 @@ int main(int argc, char **argv)
             SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK))
             quit_flag = 1;
 
+        fkeys_poll();
         if (script) {
             if (!script[script_pos]) break;
             script_step();
