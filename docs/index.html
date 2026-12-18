@@ -48,6 +48,17 @@ h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 .feature.flip .shot { transform: rotate(-1.2deg); box-shadow: -12px 12px 0 var(--pop); }
 .shot img { display: block; width: 100%; height: auto; }
 
+/* how it works: the device with numbers on it, and what each number does */
+.how { display: grid; grid-template-columns: 4fr 6fr; gap: 56px; align-items: center; padding: 64px 24px 10px; }
+.device { margin: 0; }
+.device svg { display: block; width: 100%; max-width: 380px; height: auto; margin: 0 auto; }
+.howlead { margin: 0 0 18px; font-size: 20px; }
+.keys { counter-reset: key; list-style: none; margin: 0; padding: 0; }
+.keys li { counter-increment: key; position: relative; padding: 9px 0 9px 58px; border-bottom: 2px solid var(--ink); }
+.keys li::before { content: counter(key); position: absolute; left: 0; top: 6px; width: 38px; height: 38px; border-radius: 50%;
+                   border: 4px solid var(--ink); background: var(--pop); font: 24px/32px "Bangers", "Arial Black", sans-serif; text-align: center; }
+.hownote { margin: 18px 0 0; color: var(--grey); }
+
 /* install */
 #install { padding: 64px 0 30px; }
 .steps { counter-reset: step; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
@@ -67,6 +78,8 @@ footer a { color: var(--pop); }
   .feature.flip .words { order: 0; }
   .shot, .feature.flip .shot { transform: none; box-shadow: 8px 8px 0 var(--pop); }
   .steps { grid-template-columns: 1fr; gap: 44px; }
+  .how { grid-template-columns: 1fr; gap: 30px; padding-top: 46px; }
+  .device svg { max-width: 300px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .btn { transition: none; } }
 </style>
@@ -78,11 +91,11 @@ footer a { color: var(--pop); }
   <img src="header.png" alt="A pen tablet with a pen on it, connected by a cable to a Trimui Brick Pro handheld showing a manga page" width="1920" height="780">
   <p class="quote"><span>A full manga comic production in your pocket.</span></p>
   <p class="lead">Plug a small Wacom tablet into a Trimui Brick Pro and draw complete manga pages: ink, tones, panels, bubbles and all. Then send them off as PDFs without ever touching a computer.</p>
-  <p class="go"><a class="btn pop" href="#features">See what it does</a><a class="btn" href="#install">Install it</a></p>
+  <p class="go"><a class="btn pop" href="#features">What it does</a><a class="btn" href="#controls">How it works</a><a class="btn" href="#install">Install it</a></p>
 </header>
 
 <div class="tone"></div>
-<div class="bar" id="features"><h2>What it can do</h2></div>
+<div class="bar" id="features"><h2>What it does</h2></div>
 
 <main class="wrap">
     <section class="feature">
@@ -192,7 +205,62 @@ footer a { color: var(--pop); }
 </main>
 
 <div class="tone"></div>
-<div class="bar"><h2>Install</h2></div>
+<div class="bar" id="controls"><h2>How it works</h2></div>
+
+<section class="wrap how">
+  <figure class="device">
+<svg viewBox="0 0 420 640" role="img" aria-label="Drawing of the handheld with its controls numbered 1 to 8">
+<g font-family="Bangers, Arial Black, sans-serif" text-anchor="middle">
+<rect x="62" y="34" width="96" height="40" rx="12" fill="#111"/><rect x="262" y="34" width="96" height="40" rx="12" fill="#111"/>
+<rect x="60" y="56" width="300" height="560" rx="34" fill="#111" opacity="0.22" transform="translate(12 12)"/>
+<rect x="60" y="56" width="300" height="560" rx="34" fill="#ff8c00" stroke="#111" stroke-width="8"/>
+<rect x="170" y="70" width="34" height="12" rx="6" fill="#fff" stroke="#111" stroke-width="4"/><rect x="216" y="70" width="34" height="12" rx="6" fill="#fff" stroke="#111" stroke-width="4"/>
+<rect x="78" y="96" width="264" height="206" rx="10" fill="#111"/><rect x="88" y="106" width="244" height="186" rx="4" fill="#4a4a4a"/>
+<rect x="150" y="112" width="120" height="174" fill="#fff"/><path d="M162 160 C185 120 205 190 228 150 S250 130 258 150" fill="none" stroke="#111" stroke-width="4" stroke-linecap="round"/><ellipse cx="205" cy="225" rx="38" ry="22" fill="none" stroke="#111" stroke-width="3"/><path d="M188 244 l-8 18 l20 -14" fill="#fff" stroke="#111" stroke-width="3"/>
+<rect x="112" y="340" width="26" height="86" rx="5" fill="#111"/><rect x="82" y="370" width="86" height="26" rx="5" fill="#111"/>
+<circle cx="295" cy="348" r="15" fill="#111"/>
+<circle cx="327" cy="383" r="15" fill="#111"/>
+<circle cx="263" cy="383" r="15" fill="#111"/>
+<circle cx="295" cy="418" r="15" fill="#111"/>
+<circle cx="135" cy="500" r="34" fill="#fff" stroke="#111" stroke-width="8"/><circle cx="135" cy="500" r="16" fill="#111"/>
+<circle cx="285" cy="500" r="34" fill="#fff" stroke="#111" stroke-width="8"/><circle cx="285" cy="500" r="16" fill="#111"/>
+<rect x="190" y="560" width="40" height="14" rx="7" fill="#111"/>
+<line x1="70" y1="50" x2="30" y2="44" stroke="#111" stroke-width="4"/>
+<circle cx="30" cy="44" r="21" fill="#fff" stroke="#111" stroke-width="5"/><text x="30" y="54" font-size="28" fill="#111">1</text>
+<line x1="350" y1="50" x2="390" y2="44" stroke="#111" stroke-width="4"/>
+<circle cx="390" cy="44" r="21" fill="#fff" stroke="#111" stroke-width="5"/><text x="390" y="54" font-size="28" fill="#111">2</text>
+<line x1="210" y1="70" x2="210" y2="26" stroke="#111" stroke-width="4"/>
+<circle cx="210" cy="26" r="21" fill="#fff" stroke="#111" stroke-width="5"/><text x="210" y="36" font-size="28" fill="#111">3</text>
+<line x1="84" y1="383" x2="30" y2="383" stroke="#111" stroke-width="4"/>
+<circle cx="30" cy="383" r="21" fill="#fff" stroke="#111" stroke-width="5"/><text x="30" y="393" font-size="28" fill="#111">4</text>
+<line x1="342" y1="383" x2="392" y2="383" stroke="#111" stroke-width="4"/>
+<circle cx="392" cy="383" r="21" fill="#fff" stroke="#111" stroke-width="5"/><text x="392" y="393" font-size="28" fill="#111">5</text>
+<line x1="100" y1="500" x2="30" y2="500" stroke="#111" stroke-width="4"/>
+<circle cx="30" cy="500" r="21" fill="#fff" stroke="#111" stroke-width="5"/><text x="30" y="510" font-size="28" fill="#111">6</text>
+<line x1="320" y1="500" x2="392" y2="500" stroke="#111" stroke-width="4"/>
+<circle cx="392" cy="500" r="21" fill="#fff" stroke="#111" stroke-width="5"/><text x="392" y="510" font-size="28" fill="#111">7</text>
+<line x1="210" y1="574" x2="210" y2="612" stroke="#111" stroke-width="4"/>
+<circle cx="210" cy="612" r="21" fill="#fff" stroke="#111" stroke-width="5"/><text x="210" y="622" font-size="28" fill="#111">8</text>
+</g></svg>
+  </figure>
+  <div>
+    <p class="howlead">The pen draws. Everything else is on the buttons, so your drawing hand never leaves the tablet.</p>
+    <ol class="keys">
+      <li><strong>L1</strong> pen or eraser. <strong>L2</strong> its other style: pressure or fineliner, rub or whole strokes.</li>
+      <li><strong>R1</strong> undo. <strong>R2</strong> redo.</li>
+      <li><strong>Top buttons</strong> open colours and tones, and the layers.</li>
+      <li><strong>D-pad</strong> up and down for pen size, left and right for opacity.</li>
+      <li><strong>X</strong> lasso fill. <strong>Y</strong> select and transform. <strong>A</strong> yes. <strong>B</strong> back.</li>
+      <li><strong>Left stick</strong> pans. Press it to see the whole page.</li>
+      <li><strong>Right stick</strong> zooms.</li>
+      <li><strong>Menu</strong> quits. Everything is already saved.</li>
+    </ol>
+    <p class="hownote">In the library: <strong>A</strong> opens or adds, <strong>X</strong> twice deletes, <strong>R1</strong> exports a PDF.</p>
+  </div>
+</section>
+
+<div class="tone"></div>
+<div class="bar"><h2>Install it</h2></div>
 
 <section class="wrap" id="install">
   <ol class="steps">
