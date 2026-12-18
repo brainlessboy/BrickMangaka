@@ -142,7 +142,7 @@ typedef struct {
     uint32_t color;         /* of the text or the effect, 0xRRGGBB */
     uint32_t seed;          /* what the "random" parts of its shape are made from */
     char text[OBJ_TEXT_MAX];
-    int nfr;                /* panels: the frames, each an outline of up to 8 corners (x y pairs, mm) */
+    int nfr;                /* panels: the strips of tape, each with n = 2 and xy = from x, y, to x, y, width (mm) */
     struct { int n; float xy[16]; } fr[MAX_FRAMES];
     /* added later, at the end so that older pages still read right; all 0 = as before */
     float tail;             /* bubble: half the width of the tail where it leaves the bubble, as an angle; 0 = usual */
@@ -150,6 +150,18 @@ typedef struct {
     float rot;              /* bubble, text: how far the text is turned, radians */
     int font;               /* bubble, text: 0 regular, 1 bold, 2 italic */
 } Obj;
+/* a panels layer as it starts: tape along the four edges of the page, which leaves a margin of 12 mm */
+static void panels_default(Obj *o)
+{
+    const float e[4][4] = { { 0, 0, PAGE_W_MM, 0 }, { PAGE_W_MM, 0, PAGE_W_MM, PAGE_H_MM },
+                            { PAGE_W_MM, PAGE_H_MM, 0, PAGE_H_MM }, { 0, PAGE_H_MM, 0, 0 } };
+    o->nfr = 4;
+    for (int i = 0; i < 4; i++) {
+        o->fr[i].n = 2;
+        memcpy(o->fr[i].xy, e[i], sizeof(e[i]));
+        o->fr[i].xy[4] = 24.0f; /* half of it lies off the page */
+    }
+}
 static int lay_type[MAX_LAYERS];    /* by number */
 static Obj lay_obj[MAX_LAYERS];     /* by number: the object of an object layer */
 static int lay_n = 1;               /* how many layers the page has */
@@ -292,6 +304,13 @@ static void page_load(int book, int page)
                         if (o.fr[i].n < 0 || o.fr[i].n > 8) o.fr[i].n = 0;
                         for (int k = 0; k < 16; k++)
                             if (!isfinite(o.fr[i].xy[k])) o.fr[i].n = 0;
+                    }
+                    if (h[1] == OT_PANELS) {
+                        int tape = o.nfr > 0;
+                        for (int i = 0; i < o.nfr; i++)
+                            if (o.fr[i].n != 2 || !(o.fr[i].xy[4] > 0.2f && o.fr[i].xy[4] < 300)) tape = 0;
+                        if (!tape) panels_default(&o); /* panels of the first kind (cut frames) start again as tape */
+                        if (o.style < 0 || o.style > 2) o.style = 0;
                     }
                     lay_type[h[0]] = (int)h[1];
                     lay_obj[h[0]] = o;
@@ -1311,41 +1330,42 @@ static int bubble_outline(const Obj *o, float *p)
     return n;
 }
 
-static float poly_area(const float *p, int n)
+/* the four corners of a strip of tape (from x, y, to x, y, width), made larger all round by grow mm */
+static void tape_rect(const float *t, float grow, float *p)
 {
-    float s = 0;
-    for (int i = 0; i < n; i++) {
-        int j = (i + 1) % n;
-        s += p[2 * i] * p[2 * j + 1] - p[2 * j] * p[2 * i + 1];
-    }
-    return s * 0.5f;
+    float dx = t[2] - t[0], dy = t[3] - t[1], len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-4f) { dx = 1; dy = 0; } else { dx /= len; dy /= len; }
+    float h = t[4] * 0.5f + grow;
+    float ax = t[0] - dx * grow, ay = t[1] - dy * grow, bx = t[2] + dx * grow, by = t[3] + dy * grow;
+    p[0] = ax - dy * h; p[1] = ay + dx * h;
+    p[2] = bx - dy * h; p[3] = by + dx * h;
+    p[4] = bx + dy * h; p[5] = by - dx * h;
+    p[6] = ax + dy * h; p[7] = ay - dx * h;
 }
 
-/* panels: paper white over everything outside the frames, and the frames' borders */
+/*
+ * Panels are what masking tape leaves open. Every strip of tape covers what
+ * lies below it with paper white; all strips together are one shape, and
+ * that shape has an outline. The outline is made by laying the same shape
+ * down larger in black first: what sticks out from under the white is the
+ * line (twice for a double line).
+ */
 static void panels_segs(const Obj *o)
 {
-    float m[(5 + MAX_FRAMES * 10) * 2];
-    int n = 0;
-    const float page[10] = { 0, 0, PAGE_W_MM, 0, PAGE_W_MM, PAGE_H_MM, 0, PAGE_H_MM, 0, 0 };
-    memcpy(m, page, sizeof(page));
-    n = 5;
-    /* one outline: around the page, with a detour around every frame the other way, which leaves the frame open */
-    for (int f = 0; f < o->nfr; f++) {
-        int k = o->fr[f].n;
-        const float *q = o->fr[f].xy;
-        if (k < 3) continue;
-        int rev = poly_area(q, k) > 0; /* the page outline above runs the positive way */
-        for (int i = 0; i <= k; i++) {
-            int v = (rev ? k - i : i) % k;
-            m[2 * n] = q[2 * v]; m[2 * n + 1] = q[2 * v + 1];
-            n++;
+    float w = o->line, grow[4] = { 0, 0, 0, 0 };
+    int passes = 1;
+    if (o->style == 0) { passes = 2; grow[0] = w; }
+    if (o->style == 1) { passes = 4; grow[0] = 3 * w; grow[1] = 2 * w; grow[2] = w; }
+    for (int k = 0; k < passes; k++) {
+        int sid = ++osid;
+        uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : 0xffffff; /* the last one is the white tape itself */
+        for (int f = 0; f < o->nfr; f++) {
+            float p[8];
+            if (o->fr[f].n != 2) continue;
+            tape_rect(o->fr[f].xy, grow[k], p);
+            oseg_poly(p, 4, color, sid);
         }
-        m[2 * n] = 0; m[2 * n + 1] = 0;
-        n++;
     }
-    oseg_poly(m, n, 0xffffff, ++osid);
-    for (int f = 0; f < o->nfr; f++)
-        if (o->fr[f].n >= 3) oseg_outline(o->fr[f].xy, o->fr[f].n, o->line, 0x000000, ++osid);
 }
 
 /* the part of the line p + t d that lies in the box: narrows t0..t1, returns 0 if nothing is left */
@@ -3807,9 +3827,9 @@ static int need_present = 1;
 static int lpanel_sel; /* row under the cursor: "new layer" first (while there is room), then the layers from the top one down */
 static int lpanel_del; /* X was pressed once on this row */
 #define LP_X 52
-#define LP_Y 66
+#define LP_Y 46
 #define LP_W 920
-#define LP_H 640
+#define LP_H 684
 #define LP_LIST_W 470
 #define LP_ROW 62
 #define LP_STEP 70
@@ -3915,11 +3935,14 @@ static int og_moved;
 static Obj og_o0;
 static float og_pen0[2];
 
+static int pan_sel = -1; /* the strip of tape last touched: the settings act on it */
+
 static void layer_select(int id)
 {
     stroke_finish();
     if (lay_type[id]) tool_set(0); /* an object is moved by its handles: no drawing tool stays half used */
     og = -1;
+    pan_sel = -1;
     lay_active = id;
     layers_save();
 }
@@ -3941,10 +3964,8 @@ static void obj_default(int id, int type)
     switch (type) {
     case OT_PANELS:
         o->line = 0.8f;
-        o->size = 3.0f; /* the gutter */
-        o->nfr = 1;
-        o->fr[0].n = 4;
-        memcpy(o->fr[0].xy, (float[8]){ 12, 12, PAGE_W_MM - 12, 12, PAGE_W_MM - 12, PAGE_H_MM - 12, 12, PAGE_H_MM - 12 }, 8 * sizeof(float));
+        o->size = 4.0f; /* the width of new tape */
+        panels_default(o);
         return;
     case OT_BUBBLE:
         w = clampf(vw * 0.28f, 16, 70); h = w * 0.7f;
@@ -4103,9 +4124,22 @@ static int obj_hit(float sx, float sy)
     int type = lay_type[lay_active];
     float mx = sx_to_page(sx), my = sy_to_page(sy);
     if (type == OT_PANELS) {
-        for (int f = 0; f < o->nfr; f++)
-            for (int v = 0; v < o->fr[f].n; v++)
-                if (near_px(o->fr[f].xy[2 * v], o->fr[f].xy[2 * v + 1], sx, sy)) return 100 + f * 8 + v;
+        /* the ends of a strip first (the chosen strip before the others), then the strips themselves, top one first */
+        for (int pass = 0; pass < 2; pass++)
+            for (int f = o->nfr - 1; f >= 0; f--) {
+                if ((pass == 0) != (f == pan_sel)) continue;
+                for (int v = 0; v < 2; v++)
+                    if (near_px(o->fr[f].xy[2 * v], o->fr[f].xy[2 * v + 1], sx, sy)) return 100 + f * 8 + v;
+            }
+        for (int f = o->nfr - 1; f >= 0; f--) {
+            const float *t = o->fr[f].xy;
+            float dx = t[2] - t[0], dy = t[3] - t[1], l2 = dx * dx + dy * dy;
+            float u = l2 > 1e-6f ? ((mx - t[0]) * dx + (my - t[1]) * dy) / l2 : 0;
+            u = u < 0 ? 0 : u > 1 ? 1 : u;
+            float ex = mx - (t[0] + u * dx), ey = my - (t[1] + u * dy), reach = t[4] * 0.5f;
+            if (reach < 8.0f / zoom) reach = 8.0f / zoom; /* thin tape can still be grabbed */
+            if (ex * ex + ey * ey < reach * reach) return 100 + f * 8 + 2;
+        }
         return (mx >= 0 && mx <= PAGE_W_MM && my >= 0 && my <= PAGE_H_MM) ? 200 : -2;
     }
     if (obj_has_knob(type) && near_px(o->tx, o->ty, sx, sy)) return 8;
@@ -4125,63 +4159,26 @@ static int obj_hit(float sx, float sy)
     return obj_in_box(o, mx, my) ? 9 : -2;
 }
 
-/* keep the points of a frame for which nx x + ny y <= d; out has room for 16 points */
-static int half_clip(const float *in, int n, float nx, float ny, float d, float *out)
+/* lay a new strip of tape from a to b; nearly level or upright ones are made exactly so */
+static int panels_add(Obj *o, float ax, float ay, float bx, float by)
 {
-    int m = 0;
-    for (int i = 0; i < n; i++) {
-        int j = (i + 1) % n;
-        float px = in[2 * i], py = in[2 * i + 1], qx = in[2 * j], qy = in[2 * j + 1];
-        float sp = nx * px + ny * py - d, sq = nx * qx + ny * qy - d;
-        if (sp <= 0 && m < 16) { out[2 * m] = px; out[2 * m + 1] = py; m++; }
-        if ((sp <= 0) != (sq <= 0) && m < 16) {
-            float u = sp / (sp - sq);
-            out[2 * m] = px + u * (qx - px); out[2 * m + 1] = py + u * (qy - py);
-            m++;
-        }
-    }
-    return m;
+    float dx = bx - ax, dy = by - ay;
+    if (fabsf(dy) < fabsf(dx) * 0.14f) by = ay;
+    else if (fabsf(dx) < fabsf(dy) * 0.14f) bx = ax;
+    if ((bx - ax) * (bx - ax) + (by - ay) * (by - ay) < 16.0f || o->nfr >= MAX_FRAMES) return 0;
+    float *t = o->fr[o->nfr].xy;
+    o->fr[o->nfr].n = 2;
+    t[0] = ax; t[1] = ay; t[2] = bx; t[3] = by; t[4] = o->size;
+    pan_sel = o->nfr++;
+    return 1;
 }
 
-/* cut the frames that the line from a to b passes through in two, leaving a gutter between the halves */
-static int panels_cut(Obj *o, float ax, float ay, float bx, float by)
+static void panels_remove(Obj *o, int f)
 {
-    float dx = bx - ax, dy = by - ay, done = 0;
-    if (fabsf(dy) < fabsf(dx) * 0.14f) dy = 0;      /* nearly level: level */
-    else if (fabsf(dx) < fabsf(dy) * 0.14f) dx = 0; /* nearly upright: upright */
-    float len = sqrtf(dx * dx + dy * dy);
-    if (len < 4.0f) return 0;
-    float nx = -dy / len, ny = dx / len, d0 = nx * ax + ny * ay, g = o->size * 0.5f;
-    int nf = o->nfr;
-    for (int f = 0; f < nf; f++) {
-        const float *q = o->fr[f].xy;
-        int k = o->fr[f].n, cnt = 0;
-        float tmin = 1e9f, tmax = -1e9f;
-        for (int i = 0; i < k; i++) {
-            int j = (i + 1) % k;
-            float sp = nx * q[2 * i] + ny * q[2 * i + 1] - d0, sq = nx * q[2 * j] + ny * q[2 * j + 1] - d0;
-            if ((sp < 0) == (sq < 0)) continue;
-            float u = sp / (sp - sq);
-            float x = q[2 * i] + u * (q[2 * j] - q[2 * i]), y = q[2 * i + 1] + u * (q[2 * j + 1] - q[2 * i + 1]);
-            float t = ((x - ax) * dx + (y - ay) * dy) / (len * len);
-            if (t < tmin) tmin = t;
-            if (t > tmax) tmax = t;
-            cnt++;
-        }
-        float tm = (tmin + tmax) * 0.5f;
-        if (cnt < 2 || tm < 0 || tm > 1) continue; /* the line was not drawn through this frame */
-        float A[32], B[32];
-        int na = half_clip(q, k, nx, ny, d0 - g, A), nb = half_clip(q, k, -nx, -ny, -(d0 + g), B);
-        if (na < 3 || nb < 3 || na > 8 || nb > 8 || o->nfr >= MAX_FRAMES) continue;
-        if (fabsf(poly_area(A, na)) < 9.0f || fabsf(poly_area(B, nb)) < 9.0f) continue; /* a sliver is no panel */
-        o->fr[f].n = na;
-        memcpy(o->fr[f].xy, A, (size_t)na * 2 * sizeof(float));
-        o->fr[o->nfr].n = nb;
-        memcpy(o->fr[o->nfr].xy, B, (size_t)nb * 2 * sizeof(float));
-        o->nfr++;
-        done = 1;
-    }
-    return done != 0;
+    if (f < 0 || f >= o->nfr) return;
+    for (int i = f; i < o->nfr - 1; i++) o->fr[i] = o->fr[i + 1];
+    o->nfr--;
+    pan_sel = -1;
 }
 
 /* the pen, while the layer being edited is an object */
@@ -4193,7 +4190,7 @@ static void obj_pen(void)
     if (!pen.touching) {
         if (og >= 0) {
             if (og == 200 && og_moved) { /* the cut is made when the pen is lifted */
-                if (panels_cut(o, og_pen0[0], og_pen0[1], px, py)) obj_save(id);
+                if (panels_add(o, og_pen0[0], og_pen0[1], px, py)) obj_save(id);
                 else nohist--;
             } else if (og_moved) {
                 if (type != OT_PANELS) { /* a box turned inside out is put right; none gets too small to grab */
@@ -4202,6 +4199,9 @@ static void obj_pen(void)
                     if (o->y0 > o->y1) { t = o->y0; o->y0 = o->y1; o->y1 = t; }
                     if (o->x1 - o->x0 < 4) o->x1 = o->x0 + 4;
                     if (o->y1 - o->y0 < 4) o->y1 = o->y0 + 4;
+                } else if (og >= 100 && og < 200) { /* a strip shrunk to nothing is taken off */
+                    const float *t = o->fr[(og - 100) / 8].xy;
+                    if ((t[2] - t[0]) * (t[2] - t[0]) + (t[3] - t[1]) * (t[3] - t[1]) < 9.0f) panels_remove(o, (og - 100) / 8);
                 }
                 obj_save(id);
             } else if (nohist > 0) nohist--; /* a tap changed nothing */
@@ -4225,6 +4225,7 @@ static void obj_pen(void)
                 break;
             }
         }
+        if (og >= 100 && og < 200) pan_sel = (og - 100) / 8;
         if (og >= 0) {
             ohist_push(id);
             og_o0 = *o;
@@ -4243,8 +4244,17 @@ static void obj_pen(void)
     if (og == 200) return; /* a cut: only its line is shown until the pen is lifted */
     if (og >= 100) {
         int f = (og - 100) / 8, v = (og - 100) % 8;
-        o->fr[f].xy[2 * v] = clampf(px, 0, PAGE_W_MM);
-        o->fr[f].xy[2 * v + 1] = clampf(py, 0, PAGE_H_MM);
+        float *t = o->fr[f].xy;
+        const float *t0 = og_o0.fr[f].xy;
+        if (v == 2) { /* the whole strip */
+            t[0] = t0[0] + dx; t[1] = t0[1] + dy; t[2] = t0[2] + dx; t[3] = t0[3] + dy;
+        } else {      /* one end; nearly level or upright snaps exactly so */
+            float x = clampf(px, 0, PAGE_W_MM), y = clampf(py, 0, PAGE_H_MM);
+            float ox = t[2 - 2 * v], oy = t[3 - 2 * v];
+            if (fabsf(y - oy) < fabsf(x - ox) * 0.05f) y = oy;
+            else if (fabsf(x - ox) < fabsf(y - oy) * 0.05f) x = ox;
+            t[2 * v] = x; t[2 * v + 1] = y;
+        }
     } else if (og == 9) {
         o->x0 = og_o0.x0 + dx; o->x1 = og_o0.x1 + dx; o->tx = og_o0.tx + dx;
         o->y0 = og_o0.y0 + dy; o->y1 = og_o0.y1 + dy; o->ty = og_o0.ty + dy;
@@ -4277,9 +4287,17 @@ static void obj_pen(void)
 static void handle_draw(float mx, float my, int round)
 {
     int x = (int)lroundf(page_to_sx(mx)), y = (int)lroundf(page_to_sy(my));
-    rbox(x - 8, y - 8, 17, 17, round ? 8 : 2, 255, 255, 255);
-    if (round == 2) rbox(x - 5, y - 5, 11, 11, 5, 255, 140, 0);
-    else rbox(x - 5, y - 5, 11, 11, round ? 5 : 1, 40, 120, 255);
+    rbox(x - 16, y - 16, 33, 33, round ? 16 : 4, 255, 255, 255);
+    if (round == 2) rbox(x - 10, y - 10, 21, 21, 10, 255, 140, 0);
+    else rbox(x - 10, y - 10, 21, 21, round ? 10 : 2, 40, 120, 255);
+}
+
+/* a helper line of the overlay, two pixels wide, in the colour set */
+static void oline(int x0, int y0, int x1, int y1)
+{
+    SDL_RenderDrawLine(ren, x0, y0, x1, y1);
+    if (abs(x1 - x0) > abs(y1 - y0)) SDL_RenderDrawLine(ren, x0, y0 + 1, x1, y1 + 1);
+    else SDL_RenderDrawLine(ren, x0 + 1, y0, x1 + 1, y1);
 }
 
 /* the handles of the object being edited, drawn over the picture */
@@ -4291,12 +4309,29 @@ static void obj_overlay(void)
     if (!type || !lay_vis[lay_active]) return;
     SDL_SetRenderDrawColor(ren, 40, 120, 255, 255);
     if (type == OT_PANELS) {
-        for (int f = 0; f < o->nfr; f++)
-            for (int v = 0; v < o->fr[f].n; v++) {
-                int x = (int)lroundf(page_to_sx(o->fr[f].xy[2 * v])), y = (int)lroundf(page_to_sy(o->fr[f].xy[2 * v + 1]));
-                box(x - 5, y - 5, 11, 11, 255, 255, 255);
-                box(x - 3, y - 3, 7, 7, 40, 120, 255);
+        for (int f = 0; f < o->nfr; f++) { /* every strip: a line down its middle and a handle at each end */
+            const float *t = o->fr[f].xy;
+            int x0 = (int)lroundf(page_to_sx(t[0])), y0 = (int)lroundf(page_to_sy(t[1]));
+            int x1 = (int)lroundf(page_to_sx(t[2])), y1 = (int)lroundf(page_to_sy(t[3]));
+            if (f == pan_sel) { /* the chosen one: its whole shape, in orange */
+                float p[8];
+                SDL_Point q[5];
+                tape_rect(t, 0, p);
+                for (int i = 0; i < 5; i++) {
+                    q[i].x = (int)lroundf(page_to_sx(p[2 * (i % 4)]));
+                    q[i].y = (int)lroundf(page_to_sy(p[2 * (i % 4) + 1]));
+                }
+                SDL_SetRenderDrawColor(ren, 255, 140, 0, 255);
+                for (int i = 0; i < 4; i++) oline(q[i].x, q[i].y, q[i + 1].x, q[i + 1].y);
+            } else SDL_SetRenderDrawColor(ren, 40, 120, 255, 255);
+            oline(x0, y0, x1, y1);
+            for (int v = 0; v < 2; v++) {
+                int x = v ? x1 : x0, y = v ? y1 : y0;
+                box(x - 11, y - 11, 23, 23, 255, 255, 255);
+                if (f == pan_sel) box(x - 7, y - 7, 15, 15, 255, 140, 0);
+                else box(x - 7, y - 7, 15, 15, 40, 120, 255);
             }
+        }
         if (og == 200 && og_moved) { /* the cut being drawn */
             float ax = page_to_sx(og_pen0[0]), ay = page_to_sy(og_pen0[1]), bx = pen.sx, by = pen.sy;
             if (fabsf(by - ay) < fabsf(bx - ax) * 0.14f) by = ay;
@@ -4305,14 +4340,13 @@ static void obj_overlay(void)
             for (int k = -1; k <= 1; k++) SDL_RenderDrawLine(ren, (int)ax + k, (int)ay, (int)bx + k, (int)by);
             for (int k = -1; k <= 1; k++) SDL_RenderDrawLine(ren, (int)ax, (int)ay + k, (int)bx, (int)by + k);
         }
-        hint = "PANELS: draw a line across a panel to cut it, drag a corner to move it      R1 undo";
     } else {
         int x0 = (int)lroundf(page_to_sx(o->x0)), y0 = (int)lroundf(page_to_sy(o->y0));
         int x1 = (int)lroundf(page_to_sx(o->x1)), y1 = (int)lroundf(page_to_sy(o->y1));
-        SDL_RenderDrawLine(ren, x0, y0, x1, y0);
-        SDL_RenderDrawLine(ren, x1, y0, x1, y1);
-        SDL_RenderDrawLine(ren, x1, y1, x0, y1);
-        SDL_RenderDrawLine(ren, x0, y1, x0, y0);
+        oline(x0, y0, x1, y0);
+        oline(x1, y0, x1, y1);
+        oline(x1, y1, x0, y1);
+        oline(x0, y1, x0, y0);
         for (int i = 0; i < 4; i++) {
             float x, y;
             obj_corner(o, i, &x, &y);
@@ -4324,7 +4358,7 @@ static void obj_overlay(void)
             obj_text_mid(o, &mx, &my);
             obj_turn_knob(o, &kx, &ky);
             SDL_SetRenderDrawColor(ren, 255, 140, 0, 255);
-            SDL_RenderDrawLine(ren, (int)page_to_sx(mx), (int)page_to_sy(my), (int)page_to_sx(kx), (int)page_to_sy(ky));
+            oline((int)page_to_sx(mx), (int)page_to_sy(my), (int)page_to_sx(kx), (int)page_to_sy(ky));
             handle_draw(kx, ky, 2);
             if (type == OT_BUBBLE) {
                 handle_draw(mx, my, 2);
@@ -4336,13 +4370,14 @@ static void obj_overlay(void)
              : o->style == 1     ? "SPEED LINES: drag the box or its corners, the knob sets the direction      R1 undo"
                                  : "EFFECT: drag the box or its corners, the knob is the centre      R1 undo";
     }
+    if (!hint[0]) return; /* the panels need no words */
     rbox(W / 2 - 480, H - 58, 960, 44, 12, 0, 0, 0);
     text(font_small, hint, W / 2, H - 50, 1, (SDL_Color){ 235, 235, 235, 255 });
 }
 
 /* ----- an object's settings: the buttons at the right of the layers panel ----- */
 
-static int obj_nset(int type) { return type == OT_PANELS ? 3 : type == OT_BUBBLE ? 5 : type == OT_TEXT ? 4 : type == OT_EFFECT ? 5 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 5 : type == OT_TEXT ? 4 : type == OT_EFFECT ? 5 : 0; }
 
 static float cyc(float v, const float *l, int n)
 {
@@ -4374,7 +4409,8 @@ static void obj_text_done(int id, const char *t, float size, int font)
 static void obj_setting(int id, int k, int act, char *buf, size_t n)
 {
     static const float lines_b[] = { 0.3f, 0.5f, 0.8f, 1.2f }, lines_p[] = { 0.3f, 0.5f, 0.8f, 1.2f, 2.0f };
-    static const float gut[] = { 2, 3, 4, 6, 8 }, tsz[] = { 2.5f, 3, 3.5f, 4, 5, 6, 8, 12, 16 };
+    static const char *pstyle[] = { "SOLID", "DOUBLE", "NO LINE" };
+    static const float gut[] = { 1, 2, 3, 4, 6, 8, 12, 16, 24 }, tsz[] = { 2.5f, 3, 3.5f, 4, 5, 6, 8, 12, 16 };
     static const float cnt[] = { 40, 80, 140, 220 }, lw[] = { 0.3f, 0.6f, 1.0f, 1.6f }, gap[] = { 0.15f, 0.30f, 0.45f, 0.60f };
     static const char *shape[] = { "ROUND", "BOX", "SHOUT", "CLOUD" }, *kind[] = { "FOCUS LINES", "SPEED LINES", "BURST" };
     Obj *o = &lay_obj[id];
@@ -4384,11 +4420,21 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
     if (act) ohist_push(id);
     switch (type) {
     case OT_PANELS:
-        if (k == 0) { if (act) o->line = cyc(o->line, lines_p, 5); snprintf(buf, n, "BORDER   %g mm", o->line); }
-        if (k == 1) { if (act) o->size = cyc(o->size, gut, 5); snprintf(buf, n, "GUTTER OF NEW CUTS   %g mm", o->size); }
-        if (k == 2) {
-            if (act) { float l = o->line, g = o->size; obj_default(id, OT_PANELS); o->line = l; o->size = g; }
-            snprintf(buf, n, "BACK TO ONE PANEL");
+        if (pan_sel >= o->nfr) pan_sel = -1;
+        if (k == 0) { if (act) o->line = cyc(o->line, lines_p, 5); snprintf(buf, n, "OUTLINE   %g mm", o->line); }
+        if (k == 1) { if (act) o->style = (o->style + 1) % 3; snprintf(buf, n, "LINE STYLE   %s", pstyle[o->style % 3]); }
+        if (k == 2) { /* the width of the chosen strip, and of the strips laid from now on */
+            float *w = pan_sel >= 0 ? &o->fr[pan_sel].xy[4] : &o->size;
+            if (act) { *w = cyc(*w, gut, 9); o->size = *w; }
+            snprintf(buf, n, "%s   %g mm", pan_sel >= 0 ? "WIDTH OF THIS TAPE" : "WIDTH OF NEW TAPE", *w);
+        }
+        if (k == 3) {
+            if (act) panels_remove(o, pan_sel);
+            snprintf(buf, n, pan_sel >= 0 ? "REMOVE THIS TAPE" : "(tap a tape to choose it)");
+        }
+        if (k == 4) {
+            if (act) { panels_default(o); pan_sel = -1; }
+            snprintf(buf, n, "START AGAIN: MARGINS ONLY");
         }
         break;
     case OT_BUBBLE:
@@ -4582,8 +4628,28 @@ static void lpanel_draw(void)
     text(font_small, "R1 / R2: move it up / down     Arrow right: the buttons     Pen: tap anything", LP_X + LP_W / 2, LP_Y + LP_H - 42, 1, grey);
 }
 
+/* the width in mm of the chosen strip of tape, or of the strips laid next */
+static float tape_width(void)
+{
+    const Obj *o = &lay_obj[lay_active];
+    return (pan_sel >= 0 && pan_sel < o->nfr) ? o->fr[pan_sel].xy[4] : o->size;
+}
+
+/* arrow up / down on a panels layer: that width, one mm at a time */
+static void tape_width_step(int dir)
+{
+    Obj *o = &lay_obj[lay_active];
+    float w = clampf(floorf(tape_width() + 0.5f) + dir, 1, 60);
+    if (w == tape_width()) return;
+    ohist_push(lay_active);
+    if (pan_sel >= 0 && pan_sel < o->nfr) o->fr[pan_sel].xy[4] = w;
+    o->size = w;
+    obj_save(lay_active);
+}
+
 static void obj_reset(void)
 {
+    pan_sel = -1;
     nohist = 0;
     og = -1;
 }
@@ -4818,7 +4884,8 @@ static void draw_frame(float dt)
     }
     if (icon_tex[2]) { /* the pen size in mm and the opacity in percent, as numbers */
         char label[16];
-        snprintf(label, sizeof(label), "%g", pen_sizes[pen_size_i]);
+        if (lay_type[lay_active] == OT_PANELS) snprintf(label, sizeof(label), "%g", tape_width()); /* the tape, in mm */
+        else snprintf(label, sizeof(label), "%g", pen_sizes[pen_size_i]);
         num_icon(0, ix0 + ICON_N + 8, label, ICON_N);
         snprintf(label, sizeof(label), "%d", (int)lroundf(pen_opacities[pen_opacity_i] * 100));
         num_icon(1, ix0 + 2 * (ICON_N + 8), label, ICON_N);
@@ -4882,6 +4949,8 @@ static void button(int b)
         b != SDL_CONTROLLER_BUTTON_RIGHTSHOULDER && b != SDL_CONTROLLER_BUTTON_B) {
         /* an object layer: the drawing tools rest; A opens the keyboard for a bubble's or a text's words */
         if (b == SDL_CONTROLLER_BUTTON_A) obj_text_edit(lay_active);
+        else if (lay_type[lay_active] == OT_PANELS && b == SDL_CONTROLLER_BUTTON_DPAD_UP) tape_width_step(1);
+        else if (lay_type[lay_active] == OT_PANELS && b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) tape_width_step(-1);
         need_present = 1;
         return;
     }
@@ -4990,8 +5059,8 @@ static void script_step(void)
     case 'k': case 'K': /* cut the panels: level, or slanted */
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_PANELS) {
             ohist_push(lay_active);
-            if (c == 'k') panels_cut(&lay_obj[lay_active], 40, 120, 170, 122);
-            else panels_cut(&lay_obj[lay_active], 90, 20, 125, 110);
+            if (c == 'k') panels_add(&lay_obj[lay_active], 0, 120, 210, 122);
+            else panels_add(&lay_obj[lay_active], 90, 0, 125, 121);
             obj_save(lay_active);
         }
         break;
@@ -5013,8 +5082,8 @@ static void script_step(void)
             obj_save(lay_active);
         }
         break;
-    case 's': case 'q': /* the object's first / fourth setting, one step on */
-        if (mode == MODE_DRAW && lay_type[lay_active]) { char sb[64]; obj_setting(lay_active, c == 's' ? 0 : 3, 1, sb, sizeof(sb)); }
+    case 's': case 'q': case 'j': /* the object's first / fourth / second setting, one step on */
+        if (mode == MODE_DRAW && lay_type[lay_active]) { char sb[64]; obj_setting(lay_active, c == 's' ? 0 : c == 'q' ? 3 : 1, 1, sb, sizeof(sb)); }
         break;
     case 't': /* turn, enlarge and shift the selection box */
     case 'd': /* pull one corner of it away */
