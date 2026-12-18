@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BrickMangaka: a full manga comic production in your pocket</title>
+<meta name="description" content="A vector manga drawing app for the Trimui Brick Pro and a Wacom pen tablet: ink, screen tones, panels, bubbles, effects, perspective helpers and PDF export.">
+<style>
+@font-face { font-family: "Bangers"; src: url("fonts/Bangers.ttf") format("truetype"); font-display: swap; }
+@font-face { font-family: "Bubble Sans"; src: url("fonts/BubbleSans.otf") format("opentype"); font-display: swap; }
+:root { --ink: #111; --paper: #fff; --pop: #ff8c00; --grey: #555; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--paper); color: var(--ink);
+       font: 18px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+h1, h2, .tag, .quote, .btn { font-family: "Bangers", "Arial Black", Impact, sans-serif; font-weight: normal; letter-spacing: 0.03em; }
+
+/* the top: the picture, the line under it, the way down */
+header { padding: 28px 0 0; }
+header img { display: block; width: 100%; height: auto; }
+h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
+.quote { margin: 34px auto 6px; max-width: 900px; text-align: center; font-size: clamp(30px, 5.2vw, 62px); line-height: 1.05;
+          transform: rotate(-1.5deg); }
+.quote span { background: var(--pop); padding: 0 0.18em; box-shadow: 6px 6px 0 var(--ink); border: 4px solid var(--ink); display: inline-block; }
+.lead { max-width: 720px; margin: 34px auto 0; text-align: center; color: var(--grey); }
+.go { text-align: center; margin: 30px 0 0; }
+.btn { display: inline-block; font-size: 26px; color: var(--ink); text-decoration: none; background: var(--paper);
+        border: 4px solid var(--ink); padding: 6px 22px; margin: 6px 8px; box-shadow: 6px 6px 0 var(--ink); transition: transform .1s, box-shadow .1s; }
+.btn.pop { background: var(--pop); }
+.btn:hover, .btn:focus-visible { transform: translate(3px, 3px); box-shadow: 3px 3px 0 var(--ink); }
+
+/* a band of screen tone between the parts */
+.tone { height: 70px; margin: 70px 0 0;
+         background-image: radial-gradient(var(--ink) 30%, transparent 32%); background-size: 12px 12px;
+         -webkit-mask-image: linear-gradient(to bottom, transparent, #000); mask-image: linear-gradient(to bottom, transparent, #000); }
+.bar { background: var(--ink); color: var(--paper); text-align: center; padding: 18px 0; }
+.bar h2 { margin: 0; font-size: clamp(34px, 5vw, 56px); }
+
+/* the features: words on one side, a screenshot on the other, taking turns */
+.feature { display: grid; grid-template-columns: 5fr 6fr; gap: 56px; align-items: center; padding: 64px 0; border-bottom: 4px solid var(--ink); }
+.feature:last-of-type { border-bottom: 0; }
+.feature.flip .words { order: 2; }
+.tag { display: inline-block; margin: 0 0 10px; font-size: 20px; background: var(--ink); color: var(--paper); padding: 0 12px; transform: rotate(-2deg); }
+.feature h2 { margin: 0 0 14px; font-size: clamp(34px, 4.4vw, 52px); line-height: 1; }
+.feature p { margin: 0; }
+.shot { margin: 0; border: 5px solid var(--ink); box-shadow: 12px 12px 0 var(--pop); transform: rotate(1.2deg); background: #4a4a4a; }
+.feature.flip .shot { transform: rotate(-1.2deg); box-shadow: -12px 12px 0 var(--pop); }
+.shot img { display: block; width: 100%; height: auto; }
+
+/* install */
+#install { padding: 64px 0 30px; }
+.steps { counter-reset: step; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+.steps li { counter-increment: step; border: 4px solid var(--ink); padding: 54px 22px 22px; position: relative; box-shadow: 8px 8px 0 var(--ink); }
+.steps li::before { content: counter(step); position: absolute; top: -26px; left: 18px; width: 56px; height: 56px; border-radius: 50%;
+                     background: var(--pop); border: 4px solid var(--ink); font: 34px/48px "Bangers", "Arial Black", sans-serif; text-align: center; }
+.steps h3 { margin: 0 0 8px; font: 26px/1.1 "Bangers", "Arial Black", sans-serif; letter-spacing: 0.03em; }
+.steps p { margin: 0; font-size: 16px; }
+pre { background: var(--ink); color: var(--paper); padding: 16px 18px; margin: 14px 0 0; overflow-x: auto; font: 15px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.92em; }
+footer { margin-top: 60px; background: var(--ink); color: #bbb; text-align: center; padding: 26px 24px; font-size: 15px; }
+footer a { color: var(--pop); }
+
+@media (max-width: 820px) {
+  body { font-size: 17px; }
+  .feature { grid-template-columns: 1fr; gap: 30px; padding: 46px 0; }
+  .feature.flip .words { order: 0; }
+  .shot, .feature.flip .shot { transform: none; box-shadow: 8px 8px 0 var(--pop); }
+  .steps { grid-template-columns: 1fr; gap: 44px; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .btn { transition: none; } }
+</style>
+</head>
+<body>
+
+<header class="wrap">
+  <h1>BrickMangaka</h1>
+  <img src="header.png" alt="A pen tablet with a pen on it, connected by a cable to a Trimui Brick Pro handheld showing a manga page" width="1920" height="780">
+  <p class="quote"><span>A full manga comic production in your pocket.</span></p>
+  <p class="lead">Plug a small Wacom tablet into a Trimui Brick Pro and draw complete manga pages: ink, tones, panels, bubbles and all. Then send them off as PDFs without ever touching a computer.</p>
+  <p class="go"><a class="btn pop" href="#features">See what it does</a><a class="btn" href="#install">Install it</a></p>
+</header>
+
+<div class="tone"></div>
+<div class="bar" id="features"><h2>What it can do</h2></div>
+
+<main class="wrap">
+    <section class="feature">
+      <div class="words">
+        <p class="tag">Ink</p>
+        <h2>Draw like on paper</h2>
+        <p>A pressure pen that swells and thins with your hand, or a fineliner that never wavers. Nine widths from a hair-thin 0.1 mm to a 20 mm brush, 32 colours, and see-through ink that builds up where strokes cross.</p>
+      </div>
+      <figure class="shot"><img src="shots/ink.png" alt="Screenshot: ink" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature flip">
+      <div class="words">
+        <p class="tag">Screen tones</p>
+        <h2>Dots, fades and sparkle</h2>
+        <p>Sixteen tones sit right below the colours: classic dots in several densities, dots that fade out, crossed hatching, patchwork kakeami, rope, sparkles, bubbles and splatter. Pick one and the pen draws with it instead of solid ink.</p>
+      </div>
+      <figure class="shot"><img src="shots/tones.png" alt="Screenshot: screen tones" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature">
+      <div class="words">
+        <p class="tag">Two erasers</p>
+        <h2>Rub it out, or zap it</h2>
+        <p>The first eraser rubs ink away under the pen, pressure sensitive, like painting with paper. The second takes out every stroke it touches, whole and for good. One button switches between them, and undo brings anything back.</p>
+      </div>
+      <figure class="shot"><img src="shots/erase.png" alt="Screenshot: two erasers" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature flip">
+      <div class="words">
+        <p class="tag">Lasso</p>
+        <h2>Fill it, grab it, bend it</h2>
+        <p>Loop the pen around an area and it fills with your colour or tone; mix freehand curves and straight edges in one outline. Or loop around strokes to select them, then move, scale, rotate and distort them in a frame.</p>
+      </div>
+      <figure class="shot"><img src="shots/lasso.png" alt="Screenshot: lasso" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature">
+      <div class="words">
+        <p class="tag">Layers</p>
+        <h2>A stack you control</h2>
+        <p>Up to six ink layers to draw on, plus as many object layers as the page needs: panels, bubbles, texts, effects and helpers. Name them, hide them, shuffle them up and down. Every object has its own little settings menu.</p>
+      </div>
+      <figure class="shot"><img src="shots/layers.png" alt="Screenshot: layers" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature flip">
+      <div class="words">
+        <p class="tag">Panels</p>
+        <h2>Masking tape, not rulers</h2>
+        <p>Lay strips of tape across the page the way you would on real paper. The tape covers the drawing underneath, and whatever stays open becomes your panels, neatly bordered. Slanted cuts, wide gutters and full-bleed panels are one drag away.</p>
+      </div>
+      <figure class="shot"><img src="shots/panels.png" alt="Screenshot: panels" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature">
+      <div class="words">
+        <p class="tag">Speech bubbles</p>
+        <h2>Say it, shout it, think it</h2>
+        <p>Round, boxed, spiky or cloud-shaped, white or black, with a dashed line for a whisper and a trail of small bubbles for a thought. Drag the tail to the speaker, turn the text inside, and type on the built-in keyboard.</p>
+      </div>
+      <figure class="shot"><img src="shots/bubble.png" alt="Screenshot: speech bubbles" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature flip">
+      <div class="words">
+        <p class="tag">Sound words</p>
+        <h2>WHAM! in any flavour</h2>
+        <p>Lettering that stands on its own: two comic fonts, each regular, bold and italic, from 2 to 28 mm tall. Give the letters any colour or tone, wrap them in an outline of any colour or tone, and turn the whole thing to any angle.</p>
+      </div>
+      <figure class="shot"><img src="shots/sound.png" alt="Screenshot: sound words" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature">
+      <div class="words">
+        <p class="tag">Effects</p>
+        <h2>Speed and impact</h2>
+        <p>Focus lines that pull the eye to a point, speed lines that send a panel racing, and spiky bursts for the big moments. Set how many lines, how thick, how open the middle is, and drag the centre where the action is.</p>
+      </div>
+      <figure class="shot"><img src="shots/effect.png" alt="Screenshot: effects" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature flip">
+      <div class="words">
+        <p class="tag">Perspective helpers</p>
+        <h2>Draw rooms that hold together</h2>
+        <p>One, two and three point perspective with vanishing points you can drag anywhere, even off the page. A fisheye grid for dizzy angles, and a plain grid in millimetres. Hide the layer when you are done and they are gone from the export.</p>
+      </div>
+      <figure class="shot"><img src="shots/helper.png" alt="Screenshot: perspective helpers" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature">
+      <div class="words">
+        <p class="tag">Books and pages</p>
+        <h2>Your shelf, always saved</h2>
+        <p>Work lives in books, and books hold pages, each with a thumbnail so you find things at a glance. Add, reorder, title and delete with the buttons. There is no save button anywhere, because every stroke is saved as you draw it.</p>
+      </div>
+      <figure class="shot"><img src="shots/library.png" alt="Screenshot: books and pages" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature flip">
+      <div class="words">
+        <p class="tag">PDF to Google Drive</p>
+        <h2>Off the Brick in one press</h2>
+        <p>One button turns a page or a whole book into a PDF and sends it to your Google Drive. Connecting takes a QR code and a phone, once. The app only ever sees the files it uploaded itself, and nothing is left behind on the device.</p>
+      </div>
+      <figure class="shot"><img src="shots/export.png" alt="Screenshot: pdf to google drive" loading="lazy" width="1024" height="768"></figure>
+    </section>
+    <section class="feature">
+      <div class="words">
+        <p class="tag">All vector</p>
+        <h2>Sharp at any size</h2>
+        <p>Nothing here is pixels. Lines, tones, bubbles and letters are stored as shapes, so you can zoom in until a 0.1 mm line fills the screen and it stays crisp. The PDF is vector too: print it as a postcard or a poster.</p>
+      </div>
+      <figure class="shot"><img src="shots/vector.png" alt="Screenshot: all vector" loading="lazy" width="1024" height="768"></figure>
+    </section>
+</main>
+
+<div class="tone"></div>
+<div class="bar"><h2>Install</h2></div>
+
+<section class="wrap" id="install">
+  <ol class="steps">
+    <li>
+      <h3>Get the gear</h3>
+      <p>A <strong>Trimui Brick Pro</strong> on stock firmware with an SD card, and a <strong>Wacom One S</strong> pen tablet for its USB-C port.</p>
+    </li>
+    <li>
+      <h3>Build and copy</h3>
+      <p>On a computer with <a href="https://ziglang.org">Zig</a> and <code>sshpass</code>, with SSH switched on in the Brick's settings:</p>
+      <pre>./deploy.sh &lt;device-ip&gt;</pre>
+    </li>
+    <li>
+      <h3>Draw</h3>
+      <p>Plug in the tablet and start <strong>MangaDraw</strong> from the Brick's Apps menu. Press A three times and you are on your first page.</p>
+    </li>
+  </ol>
+</section>
+
+<footer>
+  BrickMangaka is open source under the MIT License. Lettering in Bubble Sans and Bangers (SIL Open Font License).<br>
+  <a href="https://github.com/brainlessboy/BrickMangaka">github.com/brainlessboy/BrickMangaka</a>
+</footer>
+
+</body>
+</html>
