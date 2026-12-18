@@ -48,6 +48,8 @@ typedef struct {
     float opacity;  /* ink line: 1 = solid, less lets what is underneath show through */
     int layer;      /* number of the layer of the page it is on */
     long file_off;  /* where its record starts in the page file (undo cuts the file there) */
+    float tone_pitch;   /* ink line: 0 = solid ink; otherwise a halftone, dots this many mm apart ... */
+    float tone_density; /* ... covering this share of the area (0..1) */
 } Stroke;
 
 static Stroke *strokes;
@@ -163,6 +165,8 @@ static int layer_exists(int id)
 #define REC_ERASER 0xFFFFFFFEu
 #define REC_STROKE 0xFFFFFFFCu /* the record written today: kind (0 ink, 1 eraser), size in mm (ink width or
                                   eraser radius), colour, opacity, layer, then a normal record */
+#define REC_STROKE2 0xFFFFFFF8u /* the record written today: as REC_STROKE, with the halftone's dot spacing in mm
+                                   (0 = solid ink) and its density added after the layer */
 #define REC_LAYERS 0xFFFFFFFAu /* the layers: how many, then number + shown for each from bottom to top, then
                                   the number of the one being drawn on. The last such record counts. */
 #define REC_LNAME  0xFFFFFFF9u /* a layer's name: its number, then 32 bytes of text. Written after REC_LAYERS. */
@@ -239,7 +243,7 @@ static void page_load(int book, int page)
                 good = ftell(f);
                 continue;
             }
-            if (n != REC_STROKE) page_legacy = 1;
+            if (n != REC_STROKE && n != REC_STROKE2) page_legacy = 1;
             if (n == REC_REMOVE) {
                 uint32_t idx;
                 if (fread(&idx, 4, 1, f) != 1) break;
@@ -247,13 +251,17 @@ static void page_load(int book, int page)
                 good = ftell(f);
                 continue;
             }
-            float erase_r = 0, width = 1.0f, opacity = 1.0f;
+            float erase_r = 0, width = 1.0f, opacity = 1.0f, tone[2] = { 0, 0 };
             uint32_t color = 0, layer_no = 0;
-            if (n == REC_STROKE) {
+            if (n == REC_STROKE || n == REC_STROKE2) {
                 uint32_t kind;
                 float size;
+                int with_tone = (n == REC_STROKE2);
                 if (fread(&kind, 4, 1, f) != 1 || fread(&size, 4, 1, f) != 1 || fread(&color, 4, 1, f) != 1 ||
-                    fread(&opacity, 4, 1, f) != 1 || fread(&layer_no, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1) break;
+                    fread(&opacity, 4, 1, f) != 1 || fread(&layer_no, 4, 1, f) != 1) break;
+                if (with_tone && fread(tone, 4, 2, f) != 2) break;
+                if (fread(&n, 4, 1, f) != 1) break;
+                if (!(tone[0] >= 0 && tone[0] < 100) || !(tone[1] >= 0 && tone[1] <= 1)) break;
                 if (!(size > 0 && size < 1000) || !(opacity >= 0 && opacity <= 1) || kind > 1) break;
                 if (kind == 1) erase_r = size; else width = size;
                 color &= 0xffffff;
@@ -277,6 +285,8 @@ static void page_load(int book, int page)
             s->opacity = opacity;
             s->layer = (int)layer_no;
             s->file_off = rec_start;
+            s->tone_pitch = tone[0];
+            s->tone_density = tone[1];
             for (uint32_t i = 0; i < n; i++) stroke_grow_bbox(s, pts[i]);
             good = ftell(f);
         }
@@ -307,7 +317,7 @@ static void page_open_append(int book, int page)
 static long stroke_write(FILE *f, const Stroke *s)
 {
     uint32_t n = (uint32_t)s->n;
-    uint32_t head[2] = { REC_STROKE, s->erase_r > 0 ? 1u : 0u };
+    uint32_t head[2] = { REC_STROKE2, s->erase_r > 0 ? 1u : 0u };
     float size = s->erase_r > 0 ? s->erase_r : s->width;
     uint32_t layer_no = (uint32_t)s->layer;
     fwrite(head, 4, 2, f);
@@ -315,9 +325,11 @@ static long stroke_write(FILE *f, const Stroke *s)
     fwrite(&s->color, 4, 1, f);
     fwrite(&s->opacity, 4, 1, f);
     fwrite(&layer_no, 4, 1, f);
+    fwrite(&s->tone_pitch, 4, 1, f);
+    fwrite(&s->tone_density, 4, 1, f);
     fwrite(&n, 4, 1, f);
     fwrite(s->pts, sizeof(Pt), n, f);
-    return 28 + (long)n * (long)sizeof(Pt);
+    return 36 + (long)n * (long)sizeof(Pt);
 }
 
 /* write the layer record; returns its length in bytes */
@@ -573,6 +585,7 @@ typedef struct {
     int sid;            /* number of the stroke it belongs to */
     uint32_t color;     /* 0xRRGGBB */
     int alpha;          /* opacity, 0..256 */
+    float tone_pitch, tone_density, tone_r; /* halftone: dot spacing (0 = solid), density, dot radius in mm */
 } Seg;
 
 static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
@@ -585,6 +598,9 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
     if (g->alpha < 0) g->alpha = 0;
     if (g->alpha > 256) g->alpha = 256;
     g->sid = 0;
+    g->tone_pitch = g->erase ? 0 : st->tone_pitch;
+    g->tone_density = st->tone_density;
+    g->tone_r = st->tone_pitch * sqrtf(st->tone_density / 3.14159265f);
     g->ra = stroke_radius_mm(st, a.p) * rv.zoom;
     g->rb = stroke_radius_mm(st, b.p) * rv.zoom;
     if (!g->erase) {
@@ -680,6 +696,32 @@ static inline uint32_t px_over(uint32_t l, uint32_t bg)
     return 0xff000000u | (R << 16) | (G << 8) | B;
 }
 
+/*
+ * Halftone: ink that is a pattern of round dots instead of solid. The dots
+ * sit on a grid turned by 45 degrees and are worked out from the position
+ * on the page, so they are sharp at any zoom and need no storage. Given how
+ * much of a pixel the stroke covers (c, 0..255) this returns how much of it
+ * is actually inked. When the dots get too small to show on screen, the
+ * tone fades into an even grey of the same density instead of flickering.
+ */
+static inline int tone_cov(int c, int x, int y, const Seg *g, View v)
+{
+    float mx = v.cx + (x + 0.5f - CW * 0.5f) / v.zoom, my = v.cy + (y + 0.5f - CH * 0.5f) / v.zoom;
+    float inv = 0.70710678f / g->tone_pitch;
+    float a = (mx + my) * inv, b = (mx - my) * inv;
+    float fa = a - floorf(a + 0.5f), fb = b - floorf(b + 0.5f);
+    float dist = sqrtf(fa * fa + fb * fb) * g->tone_pitch; /* mm to the nearest dot centre */
+    float t = (g->tone_r - dist) * v.zoom + 0.5f;
+    if (t < 0) t = 0; else if (t > 1) t = 1;
+    float px = g->tone_pitch * v.zoom; /* screen pixels from dot to dot */
+    if (px < 3.0f) {
+        float k = (px - 1.5f) / 1.5f;
+        if (k < 0) k = 0;
+        t = g->tone_density + (t - g->tone_density) * k;
+    }
+    return (int)((float)c * t + 0.5f);
+}
+
 #define PAPER 0xffffffffu
 
 /* what a pixel of the page looks like: all shown layers over the paper */
@@ -737,6 +779,7 @@ static void draw_segment(Pt a, Pt b, const Stroke *st)
         for (int x = x0; x < x1; x++) {
             int c = cur_cov[o + x];
             if (!c) continue;
+            if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
             /* always worked out from the base, so doing a pixel again changes nothing */
             uint32_t l = g.erase ? px_erase(layer_base[o + x], c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
             layer[o + x] = l;
@@ -836,6 +879,7 @@ static SDL_sem *sem_start, *sem_done;
 static int nworkers = -1;
 static uint32_t *job_buf;   /* the canvas the bands are rendered into */
 static uint32_t **job_layers; /* and its ink layers, by layer number */
+static View job_rv;           /* the view being rendered (rv itself may be changed meanwhile by the pen) */
 #define MAX_CW 2048
 
 static void render_band(int b)
@@ -873,6 +917,7 @@ static void render_band(int b)
                         int c = crow[x];
                         if (!c) continue;
                         crow[x] = 0; /* each pixel of the stroke is laid down once */
+                        if (g->tone_pitch > 0) c = tone_cov(c, x, y, g, job_rv);
                         lrow[x] = g->erase ? px_erase(lrow[x], c) : px_ink(lrow[x], g->color, g->alpha, c);
                     }
                 }
@@ -928,6 +973,7 @@ static void render_setup(uint32_t *buf, uint32_t **lay, View v, int count)
 {
     if (nworkers < 0) workers_init();
     rv = v;
+    job_rv = v;
     pg_x0 = (int)floorf(rv_sx(0)); pg_y0 = (int)floorf(rv_sy(0));
     pg_x1 = (int)ceilf(rv_sx(PAGE_W_MM)); pg_y1 = (int)ceilf(rv_sy(PAGE_H_MM));
     build_segs(count);
@@ -1139,7 +1185,7 @@ static void overview_cancel(void)
 static int tool_erase;   /* 0 = pen, 1 = eraser */
 
 /* pen sizes: the width of a line at full pressure, in mm on the A4 page */
-static const float pen_sizes[] = { 0.1f, 0.3f, 0.5f, 0.7f, 1.0f, 2.0f };
+static const float pen_sizes[] = { 0.1f, 0.3f, 0.5f, 0.7f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f };
 #define PEN_SIZES ((int)(sizeof(pen_sizes) / sizeof(pen_sizes[0])))
 static int pen_size_i = 4;
 /* opacity steps: 1 = solid; lower lets what is underneath show through, and separate lines build up */
@@ -1153,8 +1199,19 @@ static int pen_fine;     /* 1 = fineliner: the pen ignores pressure and always d
  * lit top buttons opens over the drawing: tap a colour with the pen, or move with the
  * arrows and press A.
  */
+/* halftones the pen can draw with: dot spacing in mm and density; the first is solid ink */
+#define TONES 8
+static const float tones[TONES][2] = {
+    { 0, 0 },
+    { 0.40f, 0.10f }, { 0.40f, 0.25f }, { 0.40f, 0.40f }, { 0.40f, 0.55f }, /* fine */
+    { 0.80f, 0.15f }, { 0.80f, 0.30f }, { 0.80f, 0.50f },                   /* coarse */
+};
+static int pen_tone;
+
 #define PAL_COLS 8
 #define PAL_ROWS 4
+#define PANEL_ROWS (PAL_ROWS + 1) /* the colours, and below them the row of tones */
+#define PAL_N (PAL_ROWS * PAL_COLS)
 static const uint32_t palette[PAL_ROWS * PAL_COLS] = {
     /* black to white */
     0x000000, 0x242424, 0x494949, 0x6d6d6d, 0x929292, 0xb6b6b6, 0xdbdbdb, 0xffffff,
@@ -1175,8 +1232,9 @@ static void lpanel_tap(float x, float y);
 
 static SDL_Rect swatch_rect(int i)
 {
-    int pw = PAL_COLS * SW_STEP - (SW_STEP - SW), ph = PAL_ROWS * SW_STEP - (SW_STEP - SW);
-    SDL_Rect q = { (W - pw) / 2 + (i % PAL_COLS) * SW_STEP, (H - ph) / 2 + (i / PAL_COLS) * SW_STEP, SW, SW };
+    int pw = PAL_COLS * SW_STEP - (SW_STEP - SW), ph = PANEL_ROWS * SW_STEP - (SW_STEP - SW) + 14;
+    int gap = i >= PAL_N ? 14 : 0; /* the tones stand a little apart */
+    SDL_Rect q = { (W - pw) / 2 + (i % PAL_COLS) * SW_STEP, (H - ph) / 2 + (i / PAL_COLS) * SW_STEP + gap, SW, SW };
     return q;
 }
 
@@ -1194,7 +1252,8 @@ static void panel_toggle(void)
 
 static void panel_pick(int i)
 {
-    pen_color = palette[i];
+    if (i >= PAL_N) pen_tone = i - PAL_N;
+    else pen_color = palette[i];
     panel_open = 0;
     pen_block = pen.touching; /* the tap that picked the colour must not draw */
 }
@@ -1202,7 +1261,7 @@ static void panel_pick(int i)
 /* the pen touched the screen while the panel is open */
 static void panel_tap(float x, float y)
 {
-    for (int i = 0; i < PAL_ROWS * PAL_COLS; i++) {
+    for (int i = 0; i < PAL_N + TONES; i++) {
         SDL_Rect q = swatch_rect(i);
         if (x >= q.x - 5 && x < q.x + q.w + 5 && y >= q.y - 5 && y < q.y + q.h + 5) { panel_pick(i); return; }
     }
@@ -1214,7 +1273,7 @@ static void panel_button(int b)
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  if (panel_sel % PAL_COLS > 0) panel_sel--; break;
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: if (panel_sel % PAL_COLS < PAL_COLS - 1) panel_sel++; break;
     case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (panel_sel >= PAL_COLS) panel_sel -= PAL_COLS; break;
-    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (panel_sel < (PAL_ROWS - 1) * PAL_COLS) panel_sel += PAL_COLS; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (panel_sel < (PANEL_ROWS - 1) * PAL_COLS) panel_sel += PAL_COLS; break;
     case SDL_CONTROLLER_BUTTON_A: panel_pick(panel_sel); break;
     case SDL_CONTROLLER_BUTTON_B: panel_toggle(); break;
     default: break;
@@ -1277,7 +1336,13 @@ static void pen_sample(void)
             cur = stroke_begin();
             cur->layer = lay_active;
             if (tool_erase) cur->erase_r = ERASER_R_PX / zoom;
-            else { cur->width = pen_sizes[pen_size_i]; cur->opacity = pen_opacities[pen_opacity_i]; cur->color = pen_color; }
+            else {
+                cur->width = pen_sizes[pen_size_i];
+                cur->opacity = pen_opacities[pen_opacity_i];
+                cur->color = pen_color;
+                cur->tone_pitch = tones[pen_tone][0];
+                cur->tone_density = tones[pen_tone][1];
+            }
             stroke_add(cur, pt);
             draw_segment(pt, pt, cur);
         } else {
@@ -2618,6 +2683,39 @@ static void lpanel_draw(void)
     text(font_small, "Left / right: move down / up    X delete    B close", W / 2, l.y + l.h + 52, 1, grey);
 }
 
+/*
+ * A sample of a halftone, n x n pixels at x, y, in the pen colour. The
+ * samples are small pictures made once: white with the dots as transparency,
+ * so they can be tinted with any colour.
+ */
+#define TONE_SW 56
+static void tone_swatch(int t, int x, int y, int n)
+{
+    static SDL_Texture *tx[TONES];
+    if (!tx[t]) {
+        static uint32_t px[TONE_SW * TONE_SW];
+        Seg g = { .tone_pitch = tones[t][0], .tone_density = tones[t][1] };
+        g.tone_r = g.tone_pitch * sqrtf(g.tone_density / 3.14159265f);
+        View v = { 14.0f, 0, 0 }; /* 14 pixels per mm: the dots are clearly visible */
+        int ocw = CW, och = CH;
+        CW = CH = TONE_SW;
+        for (int yy = 0; yy < TONE_SW; yy++)
+            for (int xx = 0; xx < TONE_SW; xx++) {
+                int a = t == 0 ? 255 : tone_cov(255, xx, yy, &g, v);
+                px[yy * TONE_SW + xx] = ((uint32_t)a << 24) | 0xffffff;
+            }
+        CW = ocw;
+        CH = och;
+        tx[t] = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, TONE_SW, TONE_SW);
+        if (!tx[t]) return;
+        SDL_UpdateTexture(tx[t], NULL, px, TONE_SW * 4);
+        SDL_SetTextureBlendMode(tx[t], SDL_BLENDMODE_BLEND);
+    }
+    SDL_Rect src = { 0, 0, n < TONE_SW ? n : TONE_SW, n < TONE_SW ? n : TONE_SW }, dst = { x, y, n, n };
+    SDL_SetTextureColorMod(tx[t], (Uint8)(pen_color >> 16), (Uint8)(pen_color >> 8), (Uint8)pen_color);
+    SDL_RenderCopy(ren, tx[t], &src, &dst);
+}
+
 /* a blank icon with a number on it; the rendered number is kept until it changes */
 static void num_icon(int slot, int x, const char *label, int w)
 {
@@ -2695,8 +2793,15 @@ static void draw_frame(float dt)
     static int panel_was;
     if (panel_open != panel_was) { panel_was = panel_open; need_present = 1; }
     if (panel_open) {
-        SDL_Rect f = swatch_rect(0), l = swatch_rect(PAL_ROWS * PAL_COLS - 1);
+        SDL_Rect f = swatch_rect(0), l = swatch_rect(PAL_N + TONES - 1);
         rbox(f.x - PANEL_PAD, f.y - PANEL_PAD, l.x + l.w - f.x + 2 * PANEL_PAD, l.y + l.h - f.y + 2 * PANEL_PAD, 18, 0, 0, 0);
+        for (int t = 0; t < TONES; t++) { /* the tones, shown in the pen colour on paper */
+            SDL_Rect q = swatch_rect(PAL_N + t);
+            if (PAL_N + t == panel_sel) rbox(q.x - 6, q.y - 6, q.w + 12, q.h + 12, 14, 255, 170, 0);
+            else if (t == pen_tone) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 150, 150, 150);
+            rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
+            tone_swatch(t, q.x + 4, q.y + 4, q.w - 8);
+        }
         for (int i = 0; i < PAL_ROWS * PAL_COLS; i++) {
             SDL_Rect q = swatch_rect(i);
             uint32_t c = palette[i];
@@ -2754,7 +2859,12 @@ static void draw_frame(float dt)
         SDL_Rect q = { ix0 + 3 * (ICON_N + 8), 10, ICON_N, ICON_N };
         SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
         rbox(q.x + 8, q.y + 8, ICON_N - 16, ICON_N - 16, 6, 0, 0, 0);
-        rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, (int)(pen_color >> 16), (int)((pen_color >> 8) & 0xff), (int)(pen_color & 0xff));
+        if (pen_tone == 0) {
+            rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, (int)(pen_color >> 16), (int)((pen_color >> 8) & 0xff), (int)(pen_color & 0xff));
+        } else { /* a halftone: its dots in the pen colour */
+            rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, 255, 255, 255);
+            tone_swatch(pen_tone, q.x + 10, q.y + 10, ICON_N - 20);
+        }
         /* the layer being drawn on; struck through in red while it is hidden */
         num_icon(2, ix0 + 4 * (ICON_N + 8), lname, lw);
         if (!lay_vis[lay_active]) {
@@ -2876,6 +2986,7 @@ static void script_step(void)
     case 'F': fineliner_toggle(); break;
     case 'C': top_button(0); break;
     case 'G': top_button(1); break;
+    case 'z': if (mode == MODE_DRAW) { zoom *= 3; view_cx = 110; view_cy = 150; view_clamp(); } break;
     case 'u': button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER); break;
     case 'r': redo_button(); break;
     case 'P': /* a line that crosses itself and the other test lines */
@@ -2886,6 +2997,8 @@ static void script_step(void)
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = pen_opacities[pen_opacity_i];
             cur->color = pen_color;
+            cur->tone_pitch = tones[pen_tone][0];
+            cur->tone_density = tones[pen_tone][1];
             for (int i = 0; i <= 200; i++) {
                 float t = i / 200.0f * 6.2831853f * 1.5f;
                 Pt pt = { 105 + 14 * pk + 45 * cosf(t), 110 + 30 * pk + 60 * sinf(t * 2), 1 };
@@ -2919,6 +3032,8 @@ static void script_step(void)
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = pen_opacities[pen_opacity_i];
             cur->color = pen_color;
+            cur->tone_pitch = tones[pen_tone][0];
+            cur->tone_density = tones[pen_tone][1];
             for (int i = 0; i <= 150; i++) {
                 float t = i / 150.0f;
                 Pt pt = { 30 + 150 * t, 50 + 40 * (k % 6) + 20 * sinf(t * 7 + k), 0.05f + 0.95f * sinf(t * 3.14159f) };
