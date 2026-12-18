@@ -10,6 +10,7 @@
 #include <SDL.h>
 #include <SDL_ttf.h>
 #include <ctype.h>
+#include <stddef.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -122,7 +123,35 @@ static void strokes_clear(void)
  * stroke belongs to one of them (by number); the eraser only takes ink off
  * its own layer. The numbers stay the same when the order changes.
  */
-#define MAX_LAYERS 6
+#define MAX_INK 6                   /* layers to draw on: each keeps a picture of its own in memory */
+#define MAX_LAYERS 48               /* layers of all kinds */
+#define MAX_RUNS 8                  /* pictures shared by object layers that follow each other in the stack */
+#define MAX_BUFS (MAX_LAYERS + MAX_RUNS)
+/* what a layer is: ink to draw on, or one object that is edited by its handles */
+enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT };
+#define OBJ_TEXT_MAX 160
+#define MAX_FRAMES 24
+typedef struct {
+    float x0, y0, x1, y1;   /* its box on the page, mm (bubble, text, effect) */
+    float tx, ty;           /* the tip of a bubble's tail; the centre or direction of an effect */
+    int style;              /* which shape of bubble, which kind of effect */
+    float line;             /* width of the outline, the panel borders or the effect lines, mm */
+    float size;             /* height of the text, mm; for panels the gutter a cut leaves */
+    float gap;              /* effects: how much of the middle stays open, 0..1 */
+    int count;              /* effects: how many lines */
+    uint32_t color;         /* of the text or the effect, 0xRRGGBB */
+    uint32_t seed;          /* what the "random" parts of its shape are made from */
+    char text[OBJ_TEXT_MAX];
+    int nfr;                /* panels: the frames, each an outline of up to 8 corners (x y pairs, mm) */
+    struct { int n; float xy[16]; } fr[MAX_FRAMES];
+    /* added later, at the end so that older pages still read right; all 0 = as before */
+    float tail;             /* bubble: half the width of the tail where it leaves the bubble, as an angle; 0 = usual */
+    float tdx, tdy;         /* bubble: where the text sits, from the middle of the bubble, mm */
+    float rot;              /* bubble, text: how far the text is turned, radians */
+    int font;               /* bubble, text: 0 regular, 1 bold, 2 italic */
+} Obj;
+static int lay_type[MAX_LAYERS];    /* by number */
+static Obj lay_obj[MAX_LAYERS];     /* by number: the object of an object layer */
 static int lay_n = 1;               /* how many layers the page has */
 static int lay_order[MAX_LAYERS];   /* their numbers, from the bottom one to the top one */
 static int lay_vis[MAX_LAYERS];     /* by number: shown or hidden */
@@ -134,8 +163,15 @@ static void layers_default(void)
 {
     lay_n = 1;
     lay_order[0] = 0;
-    for (int i = 0; i < MAX_LAYERS; i++) { lay_vis[i] = 1; lay_name[i][0] = 0; }
+    for (int i = 0; i < MAX_LAYERS; i++) { lay_vis[i] = 1; lay_name[i][0] = 0; lay_type[i] = OT_INK; }
     lay_active = 0;
+}
+
+static int ink_count(void)
+{
+    int n = 0;
+    for (int z = 0; z < lay_n; z++) n += lay_type[lay_order[z]] == OT_INK;
+    return n;
 }
 
 static int layer_exists(int id)
@@ -171,6 +207,8 @@ static int layer_exists(int id)
 #define REC_LAYERS 0xFFFFFFFAu /* the layers: how many, then number + shown for each from bottom to top, then
                                   the number of the one being drawn on. The last such record counts. */
 #define REC_LNAME  0xFFFFFFF9u /* a layer's name: its number, then 32 bytes of text. Written after REC_LAYERS. */
+#define REC_OBJ    0xFFFFFFF7u /* an object layer: its number, its kind, a length, then that many bytes of its
+                                  settings. Written after REC_LAYERS, and again whenever the object changes. */
 #define REC_WIDTH  0xFFFFFFFDu /* + the ink line's width in mm, then a normal record; without it the width is 1 mm */
 static char data_dir[512] = "/mnt/SDCARD/MangaDraw";
 static FILE *page_fp; /* the open page, for appending */
@@ -206,7 +244,7 @@ static void page_load(int book, int page)
     FILE *f = fopen(path, "rb");
     if (!f) return;
     char magic[4];
-    long good = 0;
+    long good = 0, meta = 0; /* meta: bytes spent on layer and object records */
     if (fread(magic, 1, 4, f) == 4 && memcmp(magic, "MDP1", 4) == 0) {
         good = 4;
         for (;;) {
@@ -227,6 +265,39 @@ static void page_load(int book, int page)
                 if (lay_n == 0) layers_default();
                 lay_active = (act < MAX_LAYERS && layer_exists((int)act)) ? (int)act : lay_order[lay_n - 1];
                 good = ftell(f);
+                meta += good - rec_start;
+                continue;
+            }
+            if (n == REC_OBJ) {
+                uint32_t h[3];
+                Obj o;
+                memset(&o, 0, sizeof(o));
+                if (fread(h, 4, 3, f) != 3 || h[2] > (1u << 20)) break;
+                size_t take = h[2] < sizeof(Obj) ? h[2] : sizeof(Obj), rest = h[2] - take;
+                if (fread(&o, 1, take, f) != take) break;
+                while (rest > 0 && fgetc(f) != EOF) rest--;
+                if (rest > 0) break;
+                if (h[0] < MAX_LAYERS && h[1] >= OT_PANELS && h[1] <= OT_EFFECT) {
+                    float *fl[] = { &o.x0, &o.y0, &o.x1, &o.y1, &o.tx, &o.ty, &o.line, &o.size, &o.gap,
+                                    &o.tail, &o.tdx, &o.tdy, &o.rot };
+                    for (int i = 0; i < 13; i++)
+                        if (!isfinite(*fl[i])) *fl[i] = 0;
+                    o.line = o.line < 0.05f ? 0.05f : o.line > 10 ? 10 : o.line;
+                    o.size = o.size < 0.5f ? 0.5f : o.size > 40 ? 40 : o.size;
+                    o.gap = o.gap < 0 ? 0 : o.gap > 0.95f ? 0.95f : o.gap;
+                    o.text[OBJ_TEXT_MAX - 1] = 0;
+                    if (o.font < 0 || o.font > 2) o.font = 0;
+                    if (o.nfr < 0 || o.nfr > MAX_FRAMES) o.nfr = 0;
+                    for (int i = 0; i < o.nfr; i++) {
+                        if (o.fr[i].n < 0 || o.fr[i].n > 8) o.fr[i].n = 0;
+                        for (int k = 0; k < 16; k++)
+                            if (!isfinite(o.fr[i].xy[k])) o.fr[i].n = 0;
+                    }
+                    lay_type[h[0]] = (int)h[1];
+                    lay_obj[h[0]] = o;
+                }
+                good = ftell(f);
+                meta += good - rec_start;
                 continue;
             }
             if (n == REC_LNAME) {
@@ -301,6 +372,7 @@ static void page_load(int book, int page)
     /* remove a damaged tail so that new strokes are appended after good data */
     if (good >= 4 && size > good && truncate(path, good) != 0) printf("truncate %s: %s\n", path, strerror(errno));
     page_len = good;
+    if (meta > 100000) page_legacy = 1; /* many changes to layers and objects have piled up: write the page afresh */
     /* every stroke must be on a layer the page has */
     for (int i = 0; i < nstrokes; i++) {
         Stroke *st = &strokes[i];
@@ -336,6 +408,16 @@ static long stroke_write(FILE *f, const Stroke *s)
     return 36 + (long)n * (long)sizeof(Pt);
 }
 
+/* write one object's record; returns its length in bytes */
+static long obj_write(FILE *f, int id)
+{
+    uint32_t len = (uint32_t)sizeof(Obj);
+    uint32_t h[4] = { REC_OBJ, (uint32_t)id, (uint32_t)lay_type[id], len };
+    fwrite(h, 4, 4, f);
+    fwrite(&lay_obj[id], 1, len, f);
+    return 16 + (long)len;
+}
+
 /* write the layer record; returns its length in bytes */
 static long layers_write(FILE *f)
 {
@@ -357,12 +439,14 @@ static long layers_write(FILE *f)
         fwrite(nm, 1, sizeof(nm), f);
         len += 8 + (long)sizeof(nm);
     }
+    for (int z = 0; z < lay_n; z++) /* and the objects */
+        if (lay_type[lay_order[z]]) len += obj_write(f, lay_order[z]);
     return len;
 }
 
 static int layers_are_default(void)
 {
-    return lay_n == 1 && lay_order[0] == 0 && lay_vis[0] && lay_active == 0 && !lay_name[0][0];
+    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_active == 0 && !lay_name[0][0];
 }
 
 /* the layers changed: remember that in the page file */
@@ -576,7 +660,8 @@ static void page_clip(int *x0, int *y0, int *x1, int *y1)
  * An eraser stroke makes the layer clear again instead. Because of all this,
  * strokes must be drawn in the order they were made.
  */
-static uint32_t *layers[MAX_LAYERS]; /* by layer number: CW*CH, the ink of that layer in the shown view */
+static int shown_nz, shown_z_id[MAX_BUFS]; /* the pictures the canvas was put together from, bottom to top */
+static uint32_t *layers[MAX_BUFS]; /* by layer number (object layers: by shared picture, from MAX_LAYERS on): CW*CH, the ink of that layer in the shown view */
 static uint32_t *layer_base; /* one layer without the stroke that is being drawn right now */
 static int base_valid, base_layer; /* whether layer_base is up to date, and which layer it is of */
 static uint8_t *cur_cov;     /* CW*CH, how much of each pixel the stroke being drawn covers */
@@ -593,6 +678,8 @@ typedef struct {
     const float *poly;  /* a filled shape instead of a line: its outline as x, y pairs in pixels ... */
     int poly_n;         /* ... and how many points (0 = a line segment) */
     size_t poly_off;
+    const uint8_t *img; /* a small picture (text) instead: how much of each pixel of its box it covers ... */
+    int img_w;          /* ... and how wide that picture is */
 } Seg;
 
 static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
@@ -607,6 +694,8 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
     g->sid = 0;
     g->poly = NULL;
     g->poly_n = 0;
+    g->img = NULL;
+    g->img_w = 0;
     g->tone_pitch = g->erase ? 0 : st->tone_pitch;
     g->tone_density = st->tone_density;
     g->tone_r = st->tone_pitch * sqrtf(st->tone_density / 3.14159265f);
@@ -843,9 +932,9 @@ static inline int tone_cov(int c, int x, int y, const Seg *g, View v)
 static inline uint32_t compose_px(size_t o)
 {
     uint32_t c = PAPER;
-    for (int z = 0; z < lay_n; z++) {
-        int id = lay_order[z];
-        if (lay_vis[id] && layers[id]) c = px_over(layers[id][o], c);
+    for (int z = 0; z < shown_nz; z++) {
+        const uint32_t *l = layers[shown_z_id[z]];
+        if (l) c = px_over(l[o], c);
     }
     return c;
 }
@@ -951,15 +1040,417 @@ static void seg_push(Pt a, Pt b, const Stroke *st, int sid)
     nsegs++;
 }
 
+/* ---------- objects: panels, bubbles, text, effects ---------- */
+
+/*
+ * An object layer holds one object, stored as its settings. For a render it
+ * is turned into the same pieces the ink is made of (lines, filled outlines,
+ * and small pictures of text), so the renderer treats it like ink. Object
+ * layers that follow each other in the stack share one picture.
+ */
+static char font_path[256];
+static char letter_font[3][256]; /* the lettering font of bubbles and texts: regular, bold, italic */
+static uint8_t **job_img;  /* the text pictures of the render in progress */
+static int njob_img, capjob_img;
+static int osid;           /* numbers the pieces that are laid down as one */
+
+static Seg *oseg_new(uint32_t color)
+{
+    if (nsegs == capsegs) {
+        capsegs = capsegs ? capsegs * 2 : 4096;
+        segs = realloc(segs, (size_t)capsegs * sizeof(Seg));
+        if (!segs) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    Seg *g = &segs[nsegs];
+    memset(g, 0, sizeof(*g));
+    g->color = color & 0xffffff;
+    g->alpha = 256;
+    return g;
+}
+
+static int oseg_keep(const Seg *g)
+{
+    if (g->x1 <= 0 || g->y1 <= 0 || g->x0 >= CW || g->y0 >= CH) return 0; /* off screen */
+    nsegs++;
+    return 1;
+}
+
+/* a line from a to b (page mm) whose half width goes from ra to rb (mm) */
+static void oseg_line(float ax, float ay, float ra, float bx, float by, float rb, uint32_t color, int sid)
+{
+    Seg *g = oseg_new(color);
+    float mn = min_radius_px > 0.3f ? min_radius_px : 0.3f;
+    g->sid = sid;
+    g->ax = rv_sx(ax); g->ay = rv_sy(ay);
+    g->bx = rv_sx(bx); g->by = rv_sy(by);
+    g->ra = ra * rv.zoom; g->rb = rb * rv.zoom;
+    if (g->ra < mn) g->ra = mn;
+    if (g->rb < mn) g->rb = mn;
+    float rmax = (g->ra > g->rb ? g->ra : g->rb) + 1.0f;
+    g->x0 = (int)floorf((g->ax < g->bx ? g->ax : g->bx) - rmax);
+    g->y0 = (int)floorf((g->ay < g->by ? g->ay : g->by) - rmax);
+    g->x1 = (int)ceilf((g->ax > g->bx ? g->ax : g->bx) + rmax) + 1;
+    g->y1 = (int)ceilf((g->ay > g->by ? g->ay : g->by) + rmax) + 1;
+    oseg_keep(g);
+}
+
+/* a filled outline of n points (page mm, x y pairs) */
+static void oseg_poly(const float *p, int n, uint32_t color, int sid)
+{
+    if (n < 3) return;
+    if (npoly + (size_t)n * 2 > cappoly) {
+        cappoly = (npoly + (size_t)n * 2) * 2;
+        polybuf = realloc(polybuf, cappoly * sizeof(float));
+        if (!polybuf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    Seg *g = oseg_new(color);
+    float *xy = polybuf + npoly, minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+    for (int i = 0; i < n; i++) {
+        float x = rv_sx(p[2 * i]), y = rv_sy(p[2 * i + 1]);
+        xy[2 * i] = x; xy[2 * i + 1] = y;
+        if (x < minx) minx = x;
+        if (y < miny) miny = y;
+        if (x > maxx) maxx = x;
+        if (y > maxy) maxy = y;
+    }
+    g->sid = sid;
+    g->x0 = (int)floorf(minx) - 1; g->y0 = (int)floorf(miny) - 1;
+    g->x1 = (int)ceilf(maxx) + 2;  g->y1 = (int)ceilf(maxy) + 2;
+    g->poly_n = n;
+    g->poly_off = npoly;
+    if (oseg_keep(g)) npoly += (size_t)n * 2;
+}
+
+/* the closed outline of n points as a line w mm wide */
+static void oseg_outline(const float *p, int n, float w, uint32_t color, int sid)
+{
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        oseg_line(p[2 * i], p[2 * i + 1], w * 0.5f, p[2 * j], p[2 * j + 1], w * 0.5f, color, sid);
+    }
+}
+
+/* the font at a height in pixels; a few sizes are kept open */
+static TTF_Font *font_at(int style, int px)
+{
+    static struct { int px; TTF_Font *f; unsigned used; } c[8];
+    static unsigned tick;
+    int k = 0;
+    if (style < 0 || style > 2 || !letter_font[style][0]) style = 0;
+    const char *path = letter_font[style][0] ? letter_font[style] : font_path;
+    if (!path[0]) return NULL;
+    px = px * 4 + style; /* what is kept open is told apart by size and style together */
+    for (int i = 0; i < 8; i++) {
+        if (c[i].f && c[i].px == px) { c[i].used = ++tick; return c[i].f; }
+        if (!c[i].f) k = i;
+        else if (c[k].f && c[i].used < c[k].used) k = i;
+    }
+    if (c[k].f) TTF_CloseFont(c[k].f);
+    c[k].f = TTF_OpenFont(path, px / 4);
+    c[k].px = px;
+    c[k].used = ++tick;
+    return c[k].f;
+}
+
+#define TEXT_REF 48   /* lines are broken at this font height, whatever the zoom */
+#define TEXT_LINES 12
+
+/* break a text into lines no wider than maxw mm at a height of size mm; returns how many, and each one's width in mm */
+static int text_layout(const char *t, float size, float maxw, char lines[TEXT_LINES][OBJ_TEXT_MAX], float *lw, int style)
+{
+    TTF_Font *f = font_at(style, TEXT_REF);
+    if (!f) return 0;
+    float k = size / TEXT_REF;
+    int nl = 0, w, h;
+    char cur[OBJ_TEXT_MAX] = "";
+    const char *p = t;
+    while (*p) {
+        char word[OBJ_TEXT_MAX], cand[OBJ_TEXT_MAX * 2 + 2];
+        int wn = 0;
+        while (*p == ' ') p++;
+        if (*p == '\n') { /* a line break that was typed; an empty line stays empty */
+            if (nl < TEXT_LINES) snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur[0] ? cur : " ");
+            cur[0] = 0;
+            p++;
+            continue;
+        }
+        if (!*p) break;
+        while (*p && *p != ' ' && *p != '\n' && wn < OBJ_TEXT_MAX - 1) word[wn++] = *p++;
+        word[wn] = 0;
+        snprintf(cand, sizeof(cand), cur[0] ? "%s %s" : "%s%s", cur, word);
+        if (TTF_SizeUTF8(f, cand, &w, &h) != 0) w = 0;
+        if (cur[0] && w * k > maxw) {
+            if (nl < TEXT_LINES) snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur);
+            snprintf(cur, sizeof(cur), "%s", word);
+        } else {
+            snprintf(cur, sizeof(cur), "%.*s", OBJ_TEXT_MAX - 1, cand);
+        }
+    }
+    if (cur[0] && nl < TEXT_LINES) snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur);
+    for (int i = 0; i < nl; i++) {
+        if (TTF_SizeUTF8(f, lines[i], &w, &h) != 0) w = 0;
+        lw[i] = w * k;
+    }
+    return nl;
+}
+
+/* a text, its lines centred on cx, cy (page mm) and turned by rot */
+static void oseg_text(const char *t, float cx, float cy, float maxw, float size, uint32_t color, float rot, int style)
+{
+    char lines[TEXT_LINES][OBJ_TEXT_MAX];
+    float lw[TEXT_LINES];
+    if (!t[0]) return;
+    int nl = text_layout(t, size, maxw, lines, lw, style);
+    int px = (int)lroundf(size * rv.zoom);
+    if (!nl || px < 4) return; /* too small to read: left out */
+    if (px > 700) px = 700;
+    TTF_Font *ref = font_at(style, TEXT_REF);
+    float skip = TTF_FontLineSkip(ref) * size / TEXT_REF;
+    TTF_Font *f = font_at(style, px);
+    if (!f) return;
+    int sid = ++osid, turned = fabsf(rot) > 0.001f;
+    float co = turned ? cosf(rot) : 1.0f, si = turned ? sinf(rot) : 0.0f;
+    const SDL_Color wh = { 255, 255, 255, 255 }, bl = { 0, 0, 0, 255 };
+    for (int i = 0; i < nl; i++) {
+        float off = (i + 0.5f) * skip - nl * skip * 0.5f; /* this line's middle, down from the middle of the text */
+        float mx = rv_sx(cx - off * si), my = rv_sy(cy + off * co), reach = (lw[i] * 0.6f + skip) * rv.zoom;
+        if (my + reach < 0 || my - reach > CH || mx + reach < 0 || mx - reach > CW) continue; /* not in the picture */
+        SDL_Surface *s = TTF_RenderUTF8_Shaded(f, lines[i], wh, bl); /* 8 bits per pixel: how much of it is letter */
+        if (!s) continue;
+        int w = s->w, h = s->h, w2 = w, h2 = h;
+        if (turned) {
+            w2 = (int)ceilf(fabsf(w * co) + fabsf(h * si)) + 2;
+            h2 = (int)ceilf(fabsf(w * si) + fabsf(h * co)) + 2;
+        }
+        uint8_t *img = (w > 0 && h > 0 && (size_t)w2 * h2 < 24000000) ? malloc((size_t)w2 * h2) : NULL;
+        if (img && njob_img == capjob_img) {
+            capjob_img = capjob_img ? capjob_img * 2 : 32;
+            job_img = realloc(job_img, (size_t)capjob_img * sizeof(*job_img));
+            if (!job_img) { fprintf(stderr, "out of memory\n"); exit(1); }
+        }
+        if (img) {
+            const uint8_t *sp = s->pixels;
+            if (!turned) {
+                for (int y = 0; y < h; y++) memcpy(img + (size_t)y * w, sp + (size_t)y * s->pitch, (size_t)w);
+            } else { /* the line's picture, turned about its middle */
+                for (int y = 0; y < h2; y++)
+                    for (int x = 0; x < w2; x++) {
+                        float dx = x - w2 * 0.5f + 0.5f, dy = y - h2 * 0.5f + 0.5f;
+                        float u = dx * co + dy * si + w * 0.5f - 0.5f, v = -dx * si + dy * co + h * 0.5f - 0.5f;
+                        int u0 = (int)floorf(u), v0 = (int)floorf(v);
+                        float fu = u - u0, fv = v - v0, acc = 0;
+                        for (int k = 0; k < 4; k++) {
+                            int uu = u0 + (k & 1), vv = v0 + (k >> 1);
+                            if (uu < 0 || vv < 0 || uu >= w || vv >= h) continue;
+                            acc += sp[(size_t)vv * s->pitch + uu] * ((k & 1) ? fu : 1 - fu) * ((k >> 1) ? fv : 1 - fv);
+                        }
+                        img[(size_t)y * w2 + x] = (uint8_t)(acc + 0.5f);
+                    }
+            }
+            job_img[njob_img++] = img;
+            Seg *g = oseg_new(color);
+            g->sid = sid;
+            g->img = img;
+            g->img_w = w2;
+            g->x0 = (int)lroundf(mx - w2 * 0.5f);
+            g->y0 = (int)lroundf(my - h2 * 0.5f);
+            g->x1 = g->x0 + w2;
+            g->y1 = g->y0 + h2;
+            oseg_keep(g);
+        }
+        SDL_FreeSurface(s);
+    }
+}
+
+static uint32_t orng;
+static float ornd(void)
+{
+    orng = orng * 1664525u + 1013904223u;
+    return (float)(orng >> 8) * (1.0f / 16777216.0f);
+}
+
+static void obj_box(const Obj *o, float *cx, float *cy, float *a, float *b)
+{
+    *cx = (o->x0 + o->x1) * 0.5f;
+    *cy = (o->y0 + o->y1) * 0.5f;
+    *a = fabsf(o->x1 - o->x0) * 0.5f;
+    *b = fabsf(o->y1 - o->y0) * 0.5f;
+    if (*a < 0.5f) *a = 0.5f;
+    if (*b < 0.5f) *b = 0.5f;
+}
+
+#define BUBBLE_PTS 200
+/* the outline of a speech bubble with its tail, as x y pairs in page mm; returns how many points */
+static int bubble_outline(const Obj *o, float *p)
+{
+    float cx, cy, a, b;
+    obj_box(o, &cx, &cy, &a, &b);
+    float tx = (o->tx - cx) / a, ty = (o->ty - cy) / b;
+    int tail = tx * tx + ty * ty > 1.2f * 1.2f; /* a tail that ends inside the bubble is no tail */
+    float ta = atan2f(ty, tx), half = o->tail > 0 ? o->tail : 0.17f;
+    int N = o->style == 2 ? 40 : o->style == 3 ? 180 : 96, n = 0;
+    float from = tail ? ta + half : 0, span = 6.2831853f - (tail ? 2 * half : 0);
+    int last = tail ? N : N - 1;
+    orng = o->seed | 1;
+    for (int i = 0; i <= last; i++) {
+        float th = from + span * i / N, c = cosf(th), s = sinf(th), f = 1.0f;
+        if (o->style == 1) { /* a box with round corners */
+            c = (c < 0 ? -1 : 1) * powf(fabsf(c), 0.4f);
+            s = (s < 0 ? -1 : 1) * powf(fabsf(s), 0.4f);
+        } else if (o->style == 2) { /* a shout: spikes */
+            f = (i & 1) ? 0.70f : 1.0f - 0.12f * ornd();
+            if (tail && (i == 0 || i == last)) f = 0.72f;
+        } else if (o->style == 3) { /* a thought: a cloud */
+            f = 0.86f + 0.14f * fabsf(sinf(th * 5.0f));
+        }
+        p[2 * n] = cx + a * c * f;
+        p[2 * n + 1] = cy + b * s * f;
+        n++;
+    }
+    if (tail) { p[2 * n] = o->tx; p[2 * n + 1] = o->ty; n++; }
+    return n;
+}
+
+static float poly_area(const float *p, int n)
+{
+    float s = 0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        s += p[2 * i] * p[2 * j + 1] - p[2 * j] * p[2 * i + 1];
+    }
+    return s * 0.5f;
+}
+
+/* panels: paper white over everything outside the frames, and the frames' borders */
+static void panels_segs(const Obj *o)
+{
+    float m[(5 + MAX_FRAMES * 10) * 2];
+    int n = 0;
+    const float page[10] = { 0, 0, PAGE_W_MM, 0, PAGE_W_MM, PAGE_H_MM, 0, PAGE_H_MM, 0, 0 };
+    memcpy(m, page, sizeof(page));
+    n = 5;
+    /* one outline: around the page, with a detour around every frame the other way, which leaves the frame open */
+    for (int f = 0; f < o->nfr; f++) {
+        int k = o->fr[f].n;
+        const float *q = o->fr[f].xy;
+        if (k < 3) continue;
+        int rev = poly_area(q, k) > 0; /* the page outline above runs the positive way */
+        for (int i = 0; i <= k; i++) {
+            int v = (rev ? k - i : i) % k;
+            m[2 * n] = q[2 * v]; m[2 * n + 1] = q[2 * v + 1];
+            n++;
+        }
+        m[2 * n] = 0; m[2 * n + 1] = 0;
+        n++;
+    }
+    oseg_poly(m, n, 0xffffff, ++osid);
+    for (int f = 0; f < o->nfr; f++)
+        if (o->fr[f].n >= 3) oseg_outline(o->fr[f].xy, o->fr[f].n, o->line, 0x000000, ++osid);
+}
+
+/* the part of the line p + t d that lies in the box: narrows t0..t1, returns 0 if nothing is left */
+static int box_clip(float px, float py, float dx, float dy, const Obj *o, float *t0, float *t1)
+{
+    float lo[2] = { o->x0 < o->x1 ? o->x0 : o->x1, o->y0 < o->y1 ? o->y0 : o->y1 };
+    float hi[2] = { o->x0 < o->x1 ? o->x1 : o->x0, o->y0 < o->y1 ? o->y1 : o->y0 };
+    float p[2] = { px, py }, d[2] = { dx, dy };
+    for (int k = 0; k < 2; k++) {
+        if (fabsf(d[k]) < 1e-6f) {
+            if (p[k] < lo[k] || p[k] > hi[k]) return 0;
+            continue;
+        }
+        float a = (lo[k] - p[k]) / d[k], b = (hi[k] - p[k]) / d[k];
+        if (a > b) { float t = a; a = b; b = t; }
+        if (a > *t0) *t0 = a;
+        if (b < *t1) *t1 = b;
+    }
+    return *t0 < *t1;
+}
+
+static void effect_segs(const Obj *o)
+{
+    float cx, cy, a, b;
+    obj_box(o, &cx, &cy, &a, &b);
+    int N = o->count < 4 ? 4 : o->count > 400 ? 400 : o->count;
+    float rmin = (a < b ? a : b), hw = o->line * 0.5f;
+    orng = o->seed | 1;
+    if (o->style == 1) { /* speed lines: parallel, towards the knob */
+        float dx = o->tx - cx, dy = o->ty - cy, len = sqrtf(dx * dx + dy * dy);
+        if (len < 0.5f) { dx = 1; dy = 0; } else { dx /= len; dy /= len; }
+        float R = sqrtf(a * a + b * b);
+        int sid = ++osid;
+        for (int i = 0; i < N; i++) {
+            float s = (ornd() * 2 - 1) * R, t0 = -R, t1 = R, w = hw * (0.4f + 0.6f * ornd()), cut = ornd();
+            float px = cx - dy * s, py = cy + dx * s;
+            if (!box_clip(px, py, dx, dy, o, &t0, &t1)) continue;
+            float te = t0 + (t1 - t0) * (1.0f - o->gap * cut);
+            oseg_line(px + dx * t0, py + dy * t0, w, px + dx * te, py + dy * te, 0.02f, o->color, sid);
+        }
+        return;
+    }
+    if (o->style == 2) { /* a burst: a spiky shape around the knob */
+        float p[2 * 122];
+        int K = N / 4 < 8 ? 8 : N / 4 > 60 ? 60 : N / 4, n = 0;
+        for (int i = 0; i < 2 * K; i++) {
+            float th = (i + 0.3f * (ornd() - 0.5f)) * 6.2831853f / (2 * K), dx = cosf(th), dy = sinf(th);
+            float t0 = 0, t1 = 1e6f, r = ornd();
+            if (!box_clip(o->tx, o->ty, dx, dy, o, &t0, &t1)) continue;
+            float t = (i & 1) ? o->gap * rmin * (0.9f + 0.5f * r) : t1 * (0.75f + 0.25f * r);
+            if (t > t1) t = t1;
+            p[2 * n] = o->tx + dx * t; p[2 * n + 1] = o->ty + dy * t;
+            n++;
+        }
+        oseg_poly(p, n, o->color, ++osid);
+        if (o->color != 0 && n >= 3) oseg_outline(p, n, o->line, 0x000000, ++osid);
+        return;
+    }
+    /* focus lines: from the edge of the box towards the knob, leaving the middle open */
+    int sid = ++osid;
+    for (int i = 0; i < N; i++) {
+        float th = (i + ornd()) * 6.2831853f / N, dx = cosf(th), dy = sinf(th);
+        float t0 = 0, t1 = 1e6f, w = hw * (0.4f + 0.6f * ornd()), rin = o->gap * rmin * (0.85f + 0.5f * ornd());
+        if (!box_clip(o->tx, o->ty, dx, dy, o, &t0, &t1)) continue;
+        if (rin > t0) t0 = rin;
+        if (t0 >= t1) continue;
+        oseg_line(o->tx + dx * t1, o->ty + dy * t1, w, o->tx + dx * t0, o->ty + dy * t0, 0.02f, o->color, sid);
+    }
+}
+
+/* the pieces of one object layer */
+static void obj_segs(int id)
+{
+    const Obj *o = &lay_obj[id];
+    float cx, cy, a, b;
+    obj_box(o, &cx, &cy, &a, &b);
+    switch (lay_type[id]) {
+    case OT_PANELS: panels_segs(o); break;
+    case OT_BUBBLE: {
+        float p[BUBBLE_PTS * 2];
+        int n = bubble_outline(o, p);
+        oseg_poly(p, n, 0xffffff, ++osid);
+        oseg_outline(p, n, o->line, 0x000000, ++osid);
+        oseg_text(o->text, cx + o->tdx, cy + o->tdy, 2 * a * (o->style == 1 ? 0.86f : 0.70f), o->size, 0x000000, o->rot, o->font);
+        break;
+    }
+    case OT_TEXT: oseg_text(o->text, cx, cy, 2 * a, o->size, o->color, o->rot, o->font); break;
+    case OT_EFFECT: effect_segs(o); break;
+    default: break;
+    }
+}
+
 /* what a render works on: the shown layers from the bottom up, and each one's run of segments */
-static int job_nz, job_z_id[MAX_LAYERS], job_z0[MAX_LAYERS], job_z1[MAX_LAYERS];
+static int job_nz, job_z_id[MAX_BUFS], job_z0[MAX_BUFS], job_z1[MAX_BUFS];
 
 /* the segments of the first `count` strokes: layer by layer, in drawing order within a layer */
 static void build_segs(int count)
 {
+    int run_open = 0, nrun = 0;
     nsegs = 0;
     npoly = 0;
     job_nz = 0;
+    for (int i = 0; i < njob_img; i++) free(job_img[i]); /* the text pictures of the render before */
+    njob_img = 0;
+    osid = 1 << 24; /* above every stroke's number */
     float vx0 = rv.cx - CW * 0.5f / rv.zoom, vy0 = rv.cy - CH * 0.5f / rv.zoom;
     float vx1 = rv.cx + CW * 0.5f / rv.zoom, vy1 = rv.cy + CH * 0.5f / rv.zoom;
     float tol = 0.75f / rv.zoom; /* mm */
@@ -967,6 +1458,18 @@ static void build_segs(int count)
     for (int z = 0; z < lay_n; z++) {
       int id = lay_order[z];
       if (!lay_vis[id]) continue;
+      if (lay_type[id]) { /* an object: its pieces join those of the object layers right below it */
+          if (!run_open) {
+              if (nrun >= MAX_RUNS) continue;
+              job_z_id[job_nz] = MAX_LAYERS + nrun++;
+              job_z0[job_nz] = nsegs;
+              run_open = 1;
+          }
+          obj_segs(id);
+          job_z1[job_nz] = nsegs;
+          continue;
+      }
+      if (run_open) { job_nz++; run_open = 0; }
       job_z_id[job_nz] = id;
       job_z0[job_nz] = nsegs;
       for (int i = 0; i < count; i++) {
@@ -1007,6 +1510,7 @@ static void build_segs(int count)
       }
       job_z1[job_nz++] = nsegs;
     }
+    if (run_open) job_nz++;
     for (int i = 0; i < nsegs; i++)
         if (segs[i].poly_n) segs[i].poly = polybuf + segs[i].poly_off;
 }
@@ -1040,6 +1544,7 @@ static void render_band(int b)
 
     for (int z = 0; z < job_nz; z++) { /* layer by layer, from the bottom */
         uint32_t *lay = job_layers[job_z_id[z]];
+        if (!lay) continue;
         memset(lay + (size_t)y0 * CW, 0, (size_t)(y1 - y0) * CW * 4);
         if (cx0 >= cx1 || cy0 >= cy1) continue;
 
@@ -1049,7 +1554,16 @@ static void render_band(int b)
             for (; j < job_z1[z] && segs[j].sid == sid; j++)
                 if (segs[j].y1 > cy0 && segs[j].y0 < cy1) {
                     const Seg *g = &segs[j];
-                    if (g->poly_n) /* a filled shape */
+                    if (g->img) { /* a picture of text */
+                        int ix0 = g->x0 > cx0 ? g->x0 : cx0, ix1 = g->x1 < cx1 ? g->x1 : cx1;
+                        int iy0 = g->y0 > cy0 ? g->y0 : cy0, iy1 = g->y1 < cy1 ? g->y1 : cy1;
+                        for (int y = iy0; y < iy1; y++) {
+                            const uint8_t *src = g->img + (size_t)(y - g->y0) * g->img_w;
+                            uint8_t *crow = cov + (size_t)(y - y0) * CW;
+                            for (int x = ix0; x < ix1; x++)
+                                if (src[x - g->x0] > crow[x]) crow[x] = src[x - g->x0];
+                        }
+                    } else if (g->poly_n) /* a filled shape */
                         poly_cov(cov, y0, g->poly, g->poly_n, g->x0 > cx0 ? g->x0 : cx0, g->y0 > cy0 ? g->y0 : cy0,
                                  g->x1 < cx1 ? g->x1 : cx1, g->y1 < cy1 ? g->y1 : cy1);
                     else seg_cov(cov, y0, g, cx0, cy0, cx1, cy1);
@@ -1118,6 +1632,9 @@ static void workers_init(void)
 }
 
 /* prepare a full render of the first `count` strokes in view v into canvas buf and ink layer lay */
+static int layer_buffers(int id);
+static uint32_t *back, *back_layers[MAX_BUFS];
+
 static void render_setup(uint32_t *buf, uint32_t **lay, View v, int count)
 {
     if (nworkers < 0) workers_init();
@@ -1126,6 +1643,9 @@ static void render_setup(uint32_t *buf, uint32_t **lay, View v, int count)
     pg_x0 = (int)floorf(rv_sx(0)); pg_y0 = (int)floorf(rv_sy(0));
     pg_x1 = (int)ceilf(rv_sx(PAGE_W_MM)); pg_y1 = (int)ceilf(rv_sy(PAGE_H_MM));
     build_segs(count);
+    if (lay == layers || lay == back_layers) /* the pictures shared by object layers are made when first needed */
+        for (int z = 0; z < job_nz; z++)
+            if (job_z_id[z] >= MAX_LAYERS && !layer_buffers(job_z_id[z])) printf("no memory for the objects\n");
     job_buf = buf;
     job_layers = lay;
     band_count = (CH + BAND_H - 1) / BAND_H;
@@ -1210,6 +1730,8 @@ static void redraw_all(void)
     int count = nstrokes - (cur ? 1 : 0); /* the stroke being drawn is added by live_replay */
     render_sync(canvas, layers, (View){ zoom, view_cx, view_cy }, count);
     shown = rv;
+    shown_nz = job_nz;
+    memcpy(shown_z_id, job_z_id, sizeof(shown_z_id));
     live_replay(count);
     dirty_all();
 }
@@ -1219,7 +1741,6 @@ static void redraw_all(void)
  * second buffer while the main thread keeps the screen moving. When they
  * finish, the two buffers swap places.
  */
-static uint32_t *back, *back_layers[MAX_LAYERS];
 static int rerender_pending; /* the picture must be made afresh although the view has not moved */
 static int job_active, job_use, job_done;
 static View job_view;
@@ -1249,6 +1770,8 @@ static int job_poll(void)
         t = layers[id]; layers[id] = back_layers[id]; back_layers[id] = t;
     }
     shown = job_view;
+    shown_nz = job_nz;
+    memcpy(shown_z_id, job_z_id, sizeof(shown_z_id));
     job_active = 0;
     live_replay(job_strokes); /* whatever the pen drew while the job was running */
     dirty_all();
@@ -1322,11 +1845,16 @@ static void stroke_finish(void)
 }
 
 static int xf_undo_do(void);
+static int obj_undo(void);
+static void obj_pen(void);
+static void obj_reset(void);
+static void obj_text_done(int id, const char *t, float size, int font);
 
 static void undo(void)
 {
     stroke_finish();
     if (pen.touching) pen_block = 1;
+    if (lay_type[lay_active]) { obj_undo(); return; } /* on an object layer, undo takes back the last change to an object */
     if (xf_undo_do()) return; /* the last thing done was a transform */
     if (nstrokes == 0 || strokes[nstrokes - 1].file_off < 4) return;
     if (nredo == capredo) {
@@ -1342,6 +1870,7 @@ static void undo(void)
 static void redo(void)
 {
     stroke_finish();
+    if (lay_type[lay_active]) return;
     xf_undo_clear();
     if (pen.touching) pen_block = 1;
     if (nredo == 0) return;
@@ -1937,6 +2466,7 @@ static void pen_sample(void)
         return;
     }
     if (!lay_vis[lay_active]) { stroke_finish(); lasso_cancel(); return; } /* nothing can be drawn on a hidden layer */
+    if (lay_type[lay_active]) { obj_pen(); return; } /* an object layer: the pen moves handles */
     if (sel_active) { sel_pen(); return; }
     if (tool_lasso || tool_select) {
         if (!pen.touching) { lasso_down = 0; return; } /* lifting the pen leaves the outline open */
@@ -2242,6 +2772,18 @@ static int layer_buffers(int id)
     return layers[id] && back_layers[id];
 }
 
+/* give back the pictures of layers that are no ink layers of this page */
+static void buffers_trim(void)
+{
+    for (int id = 0; id < MAX_LAYERS; id++) {
+        if (layer_exists(id) && lay_type[id] == OT_INK) continue;
+        free(layers[id]);
+        free(back_layers[id]);
+        layers[id] = back_layers[id] = NULL;
+        if (base_layer == id) base_valid = 0;
+    }
+}
+
 /* the pictures the renderer works in, for a canvas of CW x CH */
 static int buffers_alloc(void)
 {
@@ -2413,8 +2955,8 @@ static SDL_Texture *thumb_render(int book, int page, int w, int h)
     CW = w;
     CH = h;
     min_radius_px = 0.45f;
-    uint32_t *all[MAX_LAYERS]; /* a small picture needs no layers kept: they take turns in one buffer */
-    for (int i = 0; i < MAX_LAYERS; i++) all[i] = lay;
+    uint32_t *all[MAX_BUFS]; /* a small picture needs no layers kept: they take turns in one buffer */
+    for (int i = 0; i < MAX_BUFS; i++) all[i] = lay;
     render_sync(buf, all, (View){ w / PAGE_W_MM, PAGE_W_MM * 0.5f, PAGE_H_MM * 0.5f }, nstrokes);
     min_radius_px = 0;
     CW = ocw;
@@ -2478,7 +3020,9 @@ static void page_open(int page)
     page_load(cur_book, cur_page);
     if (page_legacy) page_rewrite(cur_book, cur_page);
     for (int z = 0; z < lay_n; z++)
-        if (!layer_buffers(lay_order[z])) printf("no memory for layer %d\n", lay_order[z] + 1);
+        if (lay_type[lay_order[z]] == OT_INK && !layer_buffers(lay_order[z])) printf("no memory for layer %d\n", lay_order[z] + 1);
+    buffers_trim();
+    obj_reset();
     lpanel_open = 0;
     redo_clear();
     rerender_pending = 0;
@@ -2615,9 +3159,37 @@ static int title_wrap(const char *t, char l1[TITLE_MAX], char l2[TITLE_MAX])
 /* the on-screen keyboard: four rows of ten keys and a row of four wide ones */
 static const char *kb_rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm,.!" };
 static const char *kb_wide[4] = { "Shift", "Space", "Delete", "Done" };
+static const char *kb_wide_obj[5] = { "Shift", "Space", "New line", "Delete", "Done" };
 static int kb_r = 1, kb_c, kb_shift;
-static char title_buf[TITLE_MAX];
+static char title_buf[OBJ_TEXT_MAX];
 static int title_layer = -1; /* -1: editing the title of a book; otherwise the name of this layer */
+static int title_obj;        /* ... or, with this set, the text of that layer's bubble or text object */
+/* for the text of an object the keyboard has two more columns, with the marks dialogue needs */
+static const char *kb_rows_obj[4] = { "1234567890?!", "qwertyuiop'\"", "asdfghjkl-:;", "zxcvbnm,.()/" };
+static int kb_cols(void) { return title_obj ? 12 : 10; }
+static int kb_nwide(void) { return title_obj ? 5 : 4; } /* keys in the bottom row */
+/* the text of an object also has its size and its style chosen here, in a row of buttons above the keys */
+static float ed_size;
+static int ed_font;
+static const float ed_sizes[] = { 2, 2.5f, 3, 3.5f, 4, 5, 6, 8, 10, 12, 16, 20, 28 };
+#define ED_SIZES ((int)(sizeof(ed_sizes) / sizeof(ed_sizes[0])))
+static const char *ed_font_name[3] = { "REGULAR", "BOLD", "ITALIC" };
+
+static SDL_Rect ed_rect(int i) /* 0 smaller, 1 the size, 2 larger, 3..5 the styles */
+{
+    SDL_Rect q = { 52 + i * 153 + (i >= 3 ? 8 : 0), 242, i >= 3 ? 146 : 147, 46 };
+    return q;
+}
+
+static void ed_size_step(int dir)
+{
+    int b = 0;
+    for (int i = 1; i < ED_SIZES; i++)
+        if (fabsf(ed_sizes[i] - ed_size) < fabsf(ed_sizes[b] - ed_size)) b = i;
+    b += dir;
+    ed_size = ed_sizes[b < 0 ? 0 : b > ED_SIZES - 1 ? ED_SIZES - 1 : b];
+}
+static char kb_char(int r, int c) { return (title_obj ? kb_rows_obj : kb_rows)[r][c]; }
 #define LAYER_NAME_W 230     /* room for a name in a row of the layers panel */
 static int need_present, startup_frames;
 #define KB_X 52
@@ -2627,8 +3199,9 @@ static int need_present, startup_frames;
 
 static SDL_Rect kb_rect(int r, int c)
 {
-    SDL_Rect q = { KB_X + c * KB_STEP_X, KB_Y + r * KB_STEP_Y, KB_STEP_X - 6, KB_STEP_Y - 6 };
-    if (r == 4) { q.x = KB_X + c * 230; q.w = 224; }
+    int step = KB_STEP_X * 10 / kb_cols();
+    SDL_Rect q = { KB_X + c * step, KB_Y + r * KB_STEP_Y, step - 6, KB_STEP_Y - 6 };
+    if (r == 4) { q.x = KB_X + c * (920 / kb_nwide()); q.w = 920 / kb_nwide() - 6; }
     return q;
 }
 
@@ -2639,6 +3212,7 @@ static void title_open(void)
     kb_c = 0;
     kb_shift = !title_buf[0]; /* a new title starts with a capital */
     title_layer = -1;
+    title_obj = 0;
     mode = MODE_TITLE;
 }
 
@@ -2650,16 +3224,35 @@ static void title_open_layer(int id)
     kb_c = 0;
     kb_shift = 0;
     title_layer = id;
+    title_obj = 0;
+    mode = MODE_TITLE;
+}
+
+/* the same keyboard, for the text of a bubble or a text object; here Shift stays on until it is pressed again */
+static void title_open_obj(int id)
+{
+    snprintf(title_buf, sizeof(title_buf), "%s", lay_obj[id].text);
+    kb_r = 1;
+    kb_c = 0;
+    kb_shift = 1; /* lettering is mostly capitals */
+    ed_size = lay_obj[id].size;
+    ed_font = lay_obj[id].font;
+    title_layer = id;
+    title_obj = 1;
     mode = MODE_TITLE;
 }
 
 static void title_done(void)
 {
     int n = (int)strlen(title_buf);
-    while (n > 0 && title_buf[n - 1] == ' ') title_buf[--n] = 0;
+    while (n > 0 && (title_buf[n - 1] == ' ' || title_buf[n - 1] == '\n')) title_buf[--n] = 0;
     if (title_layer >= 0) { /* back to the drawing, with the layers panel still open */
-        snprintf(lay_name[title_layer], LAYER_NAME_MAX, "%s", title_buf);
-        layers_save();
+        if (title_obj) obj_text_done(title_layer, title_buf, ed_size, ed_font);
+        else {
+            snprintf(lay_name[title_layer], LAYER_NAME_MAX, "%s", title_buf);
+            layers_save();
+        }
+        title_obj = 0;
         mode = MODE_DRAW;
         dirty_all();
         startup_frames = 3;
@@ -2677,10 +3270,12 @@ static void title_type(char ch)
 {
     char l1[TITLE_MAX], l2[TITLE_MAX];
     int n = (int)strlen(title_buf);
-    if (n >= TITLE_MAX - 1) return;
-    if (ch == ' ' && (n == 0 || title_buf[n - 1] == ' ')) return;
+    if (n >= (title_obj ? OBJ_TEXT_MAX : TITLE_MAX) - 1) return;
+    if (ch == ' ' && (n == 0 || title_buf[n - 1] == ' ' || title_buf[n - 1] == '\n')) return;
+    if (ch == '\n' && n == 0) return;
     title_buf[n] = ch;
     title_buf[n + 1] = 0;
+    if (title_obj) return; /* an object's text is broken into lines by the object */
     if (title_layer >= 0) { /* a layer name is one line */
         if (n + 1 >= LAYER_NAME_MAX || text_w(font_small, title_buf) > LAYER_NAME_W) title_buf[n] = 0;
         return;
@@ -2692,21 +3287,36 @@ static void kb_press(int r, int c)
 {
     int n = (int)strlen(title_buf);
     if (r < 4) {
-        char ch = kb_rows[r][c];
-        if (kb_shift || title_layer >= 0) ch = (char)toupper((unsigned char)ch); /* layer names are capitals only */
+        char ch = kb_char(r, c);
+        if (kb_shift || (title_layer >= 0 && !title_obj)) ch = (char)toupper((unsigned char)ch); /* layer names are capitals only */
         title_type(ch);
-        kb_shift = 0; /* Shift is for one letter */
-    } else if (c == 0) { if (title_layer < 0) kb_shift = !kb_shift; }
-    else if (c == 1) title_type(' ');
-    else if (c == 2) { if (n > 0) title_buf[n - 1] = 0; }
-    else title_done();
+        if (!title_obj) kb_shift = 0; /* Shift is for one letter */
+    } else {
+        if (title_obj) { /* one more key in this row: the line break */
+            if (c == 2) { title_type('\n'); return; }
+            if (c > 2) c--;
+        }
+        if (c == 0) { if (title_layer < 0 || title_obj) kb_shift = !kb_shift; }
+        else if (c == 1) title_type(' ');
+        else if (c == 2) { if (n > 0) title_buf[n - 1] = 0; }
+        else title_done();
+    }
 }
 
 /* the pen touched the screen at x, y */
 static void kb_tap(float x, float y)
 {
+    for (int i = 0; title_obj && i < 6; i++) {
+        SDL_Rect q = ed_rect(i);
+        if (x < q.x || x >= q.x + q.w || y < q.y || y >= q.y + q.h) continue;
+        if (i == 0) ed_size_step(-1);
+        else if (i == 2) ed_size_step(1);
+        else if (i >= 3) ed_font = i - 3;
+        ui_dirty = 1;
+        return;
+    }
     for (int r = 0; r < 5; r++)
-        for (int c = 0; c < (r < 4 ? 10 : 4); c++) {
+        for (int c = 0; c < (r < 4 ? kb_cols() : kb_nwide()); c++) {
             SDL_Rect q = kb_rect(r, c);
             if (x >= q.x && x < q.x + q.w && y >= q.y && y < q.y + q.h) {
                 kb_r = r;
@@ -2721,20 +3331,23 @@ static void kb_tap(float x, float y)
 static void title_button(int b)
 {
     int n = (int)strlen(title_buf);
-    int cols = kb_r < 4 ? 10 : 4;
+    int cols = kb_r < 4 ? kb_cols() : kb_nwide();
     switch (b) {
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  if (kb_c > 0) kb_c--; break;
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: if (kb_c < cols - 1) kb_c++; break;
     case SDL_CONTROLLER_BUTTON_DPAD_UP:
-        if (kb_r == 4) { kb_r = 3; kb_c = kb_c * 10 / 4 + 1; }
+        if (kb_r == 4) { kb_r = 3; kb_c = kb_c * kb_cols() / kb_nwide() + 1; }
         else if (kb_r > 0) kb_r--;
         break;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
-        if (kb_r == 3) { kb_r = 4; kb_c = kb_c * 4 / 10; }
+        if (kb_r == 3) { kb_r = 4; kb_c = kb_c * kb_nwide() / kb_cols(); }
         else if (kb_r < 3) kb_r++;
         break;
     case SDL_CONTROLLER_BUTTON_A: kb_press(kb_r, kb_c); break;
     case SDL_CONTROLLER_BUTTON_B: if (n > 0) title_buf[n - 1] = 0; break;
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: if (title_obj) ed_size_step(-1); break;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: if (title_obj) ed_size_step(1); break;
+    case SDL_CONTROLLER_BUTTON_X: if (title_obj) ed_font = (ed_font + 1) % 3; break;
     case SDL_CONTROLLER_BUTTON_Y:
     case SDL_CONTROLLER_BUTTON_START: title_done(); break;
     default: break;
@@ -2926,25 +3539,60 @@ static void title_draw(void)
 
     SDL_SetRenderDrawColor(ren, 0x2b, 0x2b, 0x2b, 255);
     SDL_RenderClear(ren);
-    text(font_big, title_layer >= 0 ? "Layer name" : "Book title", KB_X, 34, 0, white);
+    text(font_big, title_obj ? "Text" : title_layer >= 0 ? "Layer name" : "Book title", KB_X, 34, 0, white);
 
     /* the title so far, with a cursor bar after it */
     rbox(KB_X, 120, 914, 110, 14, 0, 0, 0);
-    text(font_big, title_buf, KB_X + 28, 154, 0, white);
-    box(KB_X + 28 + text_w(font_big, title_buf) + 3, 152, 3, 44, 255, 170, 0);
+    if (title_obj) { /* a text of several lines: the last three, smaller */
+        const char *st[64];
+        char one[OBJ_TEXT_MAX];
+        int ns = 0;
+        st[ns++] = title_buf;
+        for (const char *c = title_buf; *c; c++)
+            if (*c == '\n' && ns < 64) st[ns++] = c + 1;
+        int first = ns > 3 ? ns - 3 : 0;
+        for (int k = first; k < ns; k++) {
+            snprintf(one, sizeof(one), "%s", st[k]);
+            one[strcspn(one, "\n")] = 0;
+            TTF_Font *pf = font_at(ed_font, 26); /* shown in the lettering font and the chosen style */
+            if (!pf) pf = font_small;
+            char *tl = one; /* of a long line, the end that fits */
+            while (*tl && text_w(pf, tl) > 850) tl++;
+            int y = 130 + (k - first) * 31;
+            if (tl[0]) text(pf, tl, KB_X + 28, y, 0, white);
+            if (k == ns - 1) box(KB_X + 28 + (tl[0] ? text_w(pf, tl) : 0) + 3, y, 3, 28, 255, 170, 0);
+        }
+        for (int i = 0; i < 6; i++) {
+            SDL_Rect q = ed_rect(i);
+            int on = (i >= 3 && ed_font == i - 3);
+            char lb[24];
+            if (i == 0) snprintf(lb, sizeof(lb), "SMALLER");
+            else if (i == 1) snprintf(lb, sizeof(lb), "%g mm", ed_size);
+            else if (i == 2) snprintf(lb, sizeof(lb), "LARGER");
+            else snprintf(lb, sizeof(lb), "%s", ed_font_name[i - 3]);
+            if (i == 1) rbox(q.x, q.y, q.w, q.h, 9, 0x2b, 0x2b, 0x2b);
+            else rbox(q.x, q.y, q.w, q.h, 9, on ? 235 : 0, on ? 235 : 0, on ? 235 : 0);
+            text(font_small, lb, q.x + q.w / 2, q.y + q.h / 2 - 14, 1, on ? (SDL_Color){ 0, 0, 0, 255 } : white);
+        }
+    } else {
+    const char *tail = title_buf; /* of a long text, the end that fits */
+    while (*tail && text_w(font_big, tail) > 850) tail++;
+    text(font_big, tail, KB_X + 28, 154, 0, white);
+    box(KB_X + 28 + text_w(font_big, tail) + 3, 152, 3, 44, 255, 170, 0);
+    }
 
     for (int r = 0; r < 5; r++)
-        for (int c = 0; c < (r < 4 ? 10 : 4); c++) {
+        for (int c = 0; c < (r < 4 ? kb_cols() : kb_nwide()); c++) {
             SDL_Rect q = kb_rect(r, c);
             int on = (r == 4 && c == 0 && kb_shift);
             if (r == kb_r && c == kb_c) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 255, 170, 0);
             if (on) rbox(q.x, q.y, q.w, q.h, 9, 235, 235, 235);
             else rbox(q.x, q.y, q.w, q.h, 9, 0, 0, 0);
             if (r < 4) {
-                label[0] = (kb_shift || title_layer >= 0) ? (char)toupper((unsigned char)kb_rows[r][c]) : kb_rows[r][c];
+                label[0] = (kb_shift || (title_layer >= 0 && !title_obj)) ? (char)toupper((unsigned char)kb_char(r, c)) : kb_char(r, c);
                 label[1] = 0;
             } else {
-                snprintf(label, sizeof(label), "%s", kb_wide[c]);
+                snprintf(label, sizeof(label), "%s", title_obj ? kb_wide_obj[c] : kb_wide[c]);
             }
             text(font_small, label, q.x + q.w / 2, q.y + q.h / 2 - 14, 1, on ? (SDL_Color){ 0, 0, 0, 255 } : white);
         }
@@ -2955,7 +3603,8 @@ static void title_draw(void)
         SDL_RenderDrawLine(ren, ix - 14, iy, ix + 14, iy);
         SDL_RenderDrawLine(ren, ix, iy - 14, ix, iy + 14);
     }
-    text(font_small, "Arrows + A type, or tap keys with the pen      B delete      Y done", W / 2, H - 46, 1, grey);
+    text(font_small, title_obj ? "Arrows + A or pen: type     B delete     L1 / R1 size     X style     Y done"
+                               : "Arrows + A type, or tap keys with the pen      B delete      Y done", W / 2, H - 46, 1, grey);
 }
 
 static void ui_draw(void)
@@ -3157,28 +3806,62 @@ static void icons_make(void)
 static int need_present = 1;
 static int lpanel_sel; /* row under the cursor: "new layer" first (while there is room), then the layers from the top one down */
 static int lpanel_del; /* X was pressed once on this row */
-#define LP_W 520
+#define LP_X 52
+#define LP_Y 66
+#define LP_W 920
+#define LP_H 640
+#define LP_LIST_W 470
 #define LP_ROW 62
 #define LP_STEP 70
+#define LP_VIS 7          /* rows of the list on screen */
+#define LP_RX (LP_X + 22 + LP_LIST_W + 26) /* the column of buttons at the right */
+#define LP_RW 372
+#define LP_ADD 5          /* "add" buttons: one per kind of layer */
+static int lp_focus;      /* 0: the list of layers, 1: the buttons at the right */
+static int lp_item;       /* which button: first the "add" ones, then the settings of the layer under the cursor */
+static int lp_scroll;
+static const char *obj_type_name[] = { "INK", "PANELS", "BUBBLE", "TEXT", "EFFECT" };
 
-static int lp_has_new(void) { return lay_n < MAX_LAYERS; }
-static int lp_rows(void) { return lay_n + lp_has_new(); }
-/* which layer a row shows, as a position in lay_order; -1 for the "new layer" row */
-static int lp_row_z(int row) { return lay_n - 1 - (row - lp_has_new()) >= lay_n ? -1 : lay_n - 1 - (row - lp_has_new()); }
-static int lp_z_row(int z) { return lay_n - 1 - z + lp_has_new(); }
+static int lp_row_z(int row) { return lay_n - 1 - row; }
+static int lp_z_row(int z) { return lay_n - 1 - z; }
+
+static void lp_see(void)
+{
+    if (lpanel_sel < 0) lpanel_sel = 0;
+    if (lpanel_sel > lay_n - 1) lpanel_sel = lay_n - 1;
+    if (lpanel_sel < lp_scroll) lp_scroll = lpanel_sel;
+    if (lpanel_sel >= lp_scroll + LP_VIS) lp_scroll = lpanel_sel - LP_VIS + 1;
+    if (lp_scroll > lay_n - LP_VIS) lp_scroll = lay_n - LP_VIS;
+    if (lp_scroll < 0) lp_scroll = 0;
+}
 
 static SDL_Rect lp_rect(int row)
 {
-    int h = lp_rows() * LP_STEP - (LP_STEP - LP_ROW);
-    SDL_Rect q = { (W - LP_W) / 2, (H - h) / 2 - 20 + row * LP_STEP, LP_W, LP_ROW };
+    SDL_Rect q = { LP_X + 22, LP_Y + 24 + (row - lp_scroll) * LP_STEP, LP_LIST_W, LP_ROW };
     return q;
 }
 
-/* what a layer is called on screen: its name, or "LAYER n" */
+/* button k of the right column */
+static SDL_Rect lp_brect(int k)
+{
+    if (k < LP_ADD) {
+        SDL_Rect q = { LP_RX + (k % 2) * 190, LP_Y + 56 + (k / 2) * 58, 182, 50 };
+        return q;
+    }
+    SDL_Rect q = { LP_RX, LP_Y + 286 + (k - LP_ADD) * 58, LP_RW, 50 };
+    return q;
+}
+
+/* what a layer is called on screen: its name; without one, what it is */
 static const char *layer_label(int id, char *buf, size_t n)
 {
+    const Obj *o = &lay_obj[id];
     if (lay_name[id][0]) snprintf(buf, n, "%s", lay_name[id]);
-    else snprintf(buf, n, "LAYER %d", id + 1);
+    else if (lay_type[id] == OT_INK) snprintf(buf, n, "LAYER %d", id + 1);
+    else if ((lay_type[id] == OT_BUBBLE || lay_type[id] == OT_TEXT) && o->text[0]) {
+        snprintf(buf, n, "%.14s%s", o->text, strlen(o->text) > 14 ? ".." : ""); /* its own words say best which one it is */
+        for (char *c = buf; *c; c++) *c = *c == '\n' ? ' ' : (char)toupper((unsigned char)*c);
+    } else snprintf(buf, n, "%s %d", obj_type_name[lay_type[id]], id + 1);
     return buf;
 }
 
@@ -3189,24 +3872,128 @@ static void layer_changed(void)
     need_present = 1;
 }
 
+/* an object changed: remember it in the page file and have the picture made afresh */
+static void obj_save(int id)
+{
+    if (page_fp) {
+        page_len += obj_write(page_fp, id);
+        fflush(page_fp);
+        fsync(fileno(page_fp));
+    }
+    rerender_pending = 1;
+    need_present = 1;
+}
+
+/* objects as they were before the last changes, for undo */
+typedef struct { int id; Obj o; } OSnap;
+#define OHIST 16
+static OSnap ohist[OHIST];
+static int nohist;
+
+static void ohist_push(int id)
+{
+    if (nohist == OHIST) { memmove(ohist, ohist + 1, (OHIST - 1) * sizeof(OSnap)); nohist--; }
+    ohist[nohist].id = id;
+    ohist[nohist++].o = lay_obj[id];
+}
+
+static int obj_undo(void)
+{
+    while (nohist > 0) {
+        OSnap *s = &ohist[--nohist];
+        if (!layer_exists(s->id) || !lay_type[s->id]) continue;
+        lay_obj[s->id] = s->o;
+        obj_save(s->id);
+        return 1;
+    }
+    return 0;
+}
+
+static int og = -1; /* what the pen holds of the object: -1 nothing, -2 it missed, 0..3 a corner, 8 the knob, 9 all of
+                       it, 100 + frame * 8 + corner in a panels layer, 200 a cut being drawn */
+static int og_moved;
+static Obj og_o0;
+static float og_pen0[2];
+
 static void layer_select(int id)
 {
     stroke_finish();
+    if (lay_type[id]) tool_set(0); /* an object is moved by its handles: no drawing tool stays half used */
+    og = -1;
     lay_active = id;
     layers_save();
 }
 
-static void layer_new(void)
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* a new object, in the middle of what the screen shows */
+static void obj_default(int id, int type)
 {
-    if (lay_n >= MAX_LAYERS) return;
+    Obj *o = &lay_obj[id];
+    float vw = W / zoom, vh = H / zoom;
+    float cx = clampf(view_cx, 25, PAGE_W_MM - 25), cy = clampf(view_cy, 25, PAGE_H_MM - 25), w, h;
+    memset(o, 0, sizeof(*o));
+    o->seed = (uint32_t)(id * 7919 + (int)SDL_GetTicks());
+    o->line = 0.5f;
+    o->size = 3.5f;
+    o->count = 80;
+    o->gap = 0.30f;
+    switch (type) {
+    case OT_PANELS:
+        o->line = 0.8f;
+        o->size = 3.0f; /* the gutter */
+        o->nfr = 1;
+        o->fr[0].n = 4;
+        memcpy(o->fr[0].xy, (float[8]){ 12, 12, PAGE_W_MM - 12, 12, PAGE_W_MM - 12, PAGE_H_MM - 12, 12, PAGE_H_MM - 12 }, 8 * sizeof(float));
+        return;
+    case OT_BUBBLE:
+        w = clampf(vw * 0.28f, 16, 70); h = w * 0.7f;
+        o->tx = cx - w * 0.30f; o->ty = cy + h * 0.95f;
+        break;
+    case OT_TEXT:
+        w = clampf(vw * 0.30f, 16, 90); h = 12;
+        o->size = 4.0f;
+        snprintf(o->text, sizeof(o->text), "TEXT");
+        break;
+    default:
+        w = clampf(vw * 0.5f, 30, 180); h = clampf(vh * 0.5f, 30, 250);
+        o->tx = cx; o->ty = cy;
+        o->line = 0.6f;
+        break;
+    }
+    o->x0 = cx - w * 0.5f; o->x1 = cx + w * 0.5f;
+    o->y0 = cy - h * 0.5f; o->y1 = cy + h * 0.5f;
+}
+
+/* a new layer of a kind, on top and selected; returns 1 if it was made */
+static int layer_new(int type)
+{
+    if (lay_n >= MAX_LAYERS) return 0;
+    if (type == OT_INK && ink_count() >= MAX_INK) return 0;
     int id = 0;
     while (layer_exists(id)) id++;
-    if (!layer_buffers(id)) { printf("no memory for another layer\n"); return; }
-    stroke_finish();
-    lay_order[lay_n++] = id; /* on top */
+    if (type == OT_INK && !layer_buffers(id)) { printf("no memory for another layer\n"); return 0; }
+    tool_set(tool_erase ? 1 : tool_lasso ? 2 : tool_select ? 3 : 0); /* finishes whatever the pen was doing */
+    if (type != OT_INK) tool_set(0);
+    /* bubbles, texts and panels go on top. Ink and effects go under the bubbles and texts lying on top, and under
+       the top panels layer, if there is one, so that the panels cut them off at their borders. */
+    int at = lay_n;
+    if (type == OT_INK || type == OT_EFFECT) {
+        while (at > 0 && (lay_type[lay_order[at - 1]] == OT_BUBBLE || lay_type[lay_order[at - 1]] == OT_TEXT)) at--;
+        for (int z = at - 1; z >= 0; z--)
+            if (lay_type[lay_order[z]] == OT_PANELS) { at = z; break; }
+    }
+    for (int z = lay_n; z > at; z--) lay_order[z] = lay_order[z - 1];
+    lay_order[at] = id;
+    lay_n++;
     lay_vis[id] = 1;
+    lay_name[id][0] = 0;
+    lay_type[id] = type;
+    if (type != OT_INK) obj_default(id, type);
+    og = -1;
     lay_active = id;
     layer_changed();
+    return 1;
 }
 
 static void layer_toggle(int id)
@@ -3224,14 +4011,17 @@ static void layer_move(int z, int dir)
     layer_changed();
 }
 
-/* delete a layer and everything drawn on it; this cannot be undone */
+/* delete a layer and everything on it; this cannot be undone */
 static void layer_delete(int z)
 {
     if (lay_n <= 1) return;
     int id = lay_order[z], k = 0;
     stroke_finish();
+    sel_commit();
     redo_clear();
     job_drain();
+    nohist = 0;
+    og = -1;
     for (int i = 0; i < nstrokes; i++) {
         if (strokes[i].layer == id) free(strokes[i].pts);
         else strokes[k++] = strokes[i];
@@ -3241,7 +4031,9 @@ static void layer_delete(int z)
     lay_n--;
     lay_vis[id] = 1;
     lay_name[id][0] = 0;
+    lay_type[id] = OT_INK;
     if (lay_active == id) lay_active = lay_order[z < lay_n ? z : lay_n - 1];
+    buffers_trim();
     page_close();
     page_rewrite(cur_book, cur_page);
     page_open_append(cur_book, cur_page);
@@ -3249,42 +4041,452 @@ static void layer_delete(int z)
     need_present = 1;
 }
 
+/* ----- an object's handles ----- */
+
+#define OBJ_HIT_PX 22.0f
+
+static int obj_has_knob(int type) { return type == OT_BUBBLE || type == OT_EFFECT; }
+
+static int near_px(float mx, float my, float sx, float sy)
+{
+    float dx = page_to_sx(mx) - sx, dy = page_to_sy(my) - sy;
+    return dx * dx + dy * dy < OBJ_HIT_PX * OBJ_HIT_PX;
+}
+
+static void obj_corner(const Obj *o, int i, float *x, float *y)
+{
+    *x = (i == 0 || i == 3) ? o->x0 : o->x1;
+    *y = (i < 2) ? o->y0 : o->y1;
+}
+
+/* the extra handles: where the text sits, the knob that turns it, and the one for the width of a bubble's tail */
+static void obj_text_mid(const Obj *o, float *x, float *y)
+{
+    *x = (o->x0 + o->x1) * 0.5f + o->tdx;
+    *y = (o->y0 + o->y1) * 0.5f + o->tdy;
+}
+
+static void obj_turn_knob(const Obj *o, float *x, float *y)
+{
+    float mx, my, r = fabsf(o->x1 - o->x0) * 0.25f;
+    obj_text_mid(o, &mx, &my);
+    if (r < 26.0f / zoom) r = 26.0f / zoom; /* never on top of the handle in the middle */
+    *x = mx + r * cosf(o->rot);
+    *y = my + r * sinf(o->rot);
+}
+
+/* returns 0 if the bubble has no tail */
+static int obj_tail_knob(const Obj *o, float *x, float *y)
+{
+    float cx = (o->x0 + o->x1) * 0.5f, cy = (o->y0 + o->y1) * 0.5f;
+    float a = fabsf(o->x1 - o->x0) * 0.5f, b = fabsf(o->y1 - o->y0) * 0.5f;
+    if (a < 0.5f || b < 0.5f) return 0;
+    float tx = (o->tx - cx) / a, ty = (o->ty - cy) / b;
+    if (tx * tx + ty * ty <= 1.2f * 1.2f) return 0;
+    float th = atan2f(ty, tx) + (o->tail > 0 ? o->tail : 0.17f);
+    *x = cx + a * cosf(th);
+    *y = cy + b * sinf(th);
+    return 1;
+}
+
+static int obj_in_box(const Obj *o, float mx, float my)
+{
+    float x0 = o->x0 < o->x1 ? o->x0 : o->x1, x1 = o->x0 < o->x1 ? o->x1 : o->x0;
+    float y0 = o->y0 < o->y1 ? o->y0 : o->y1, y1 = o->y0 < o->y1 ? o->y1 : o->y0;
+    return mx >= x0 && mx <= x1 && my >= y0 && my <= y1;
+}
+
+/* what of the object being edited lies under the pen */
+static int obj_hit(float sx, float sy)
+{
+    const Obj *o = &lay_obj[lay_active];
+    int type = lay_type[lay_active];
+    float mx = sx_to_page(sx), my = sy_to_page(sy);
+    if (type == OT_PANELS) {
+        for (int f = 0; f < o->nfr; f++)
+            for (int v = 0; v < o->fr[f].n; v++)
+                if (near_px(o->fr[f].xy[2 * v], o->fr[f].xy[2 * v + 1], sx, sy)) return 100 + f * 8 + v;
+        return (mx >= 0 && mx <= PAGE_W_MM && my >= 0 && my <= PAGE_H_MM) ? 200 : -2;
+    }
+    if (obj_has_knob(type) && near_px(o->tx, o->ty, sx, sy)) return 8;
+    if (type == OT_BUBBLE || type == OT_TEXT) {
+        float x, y;
+        obj_turn_knob(o, &x, &y);
+        if (near_px(x, y, sx, sy)) return 5;
+        obj_text_mid(o, &x, &y);
+        if (type == OT_BUBBLE && near_px(x, y, sx, sy)) return 6;
+        if (type == OT_BUBBLE && obj_tail_knob(o, &x, &y) && near_px(x, y, sx, sy)) return 7;
+    }
+    for (int i = 0; i < 4; i++) {
+        float x, y;
+        obj_corner(o, i, &x, &y);
+        if (near_px(x, y, sx, sy)) return i;
+    }
+    return obj_in_box(o, mx, my) ? 9 : -2;
+}
+
+/* keep the points of a frame for which nx x + ny y <= d; out has room for 16 points */
+static int half_clip(const float *in, int n, float nx, float ny, float d, float *out)
+{
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float px = in[2 * i], py = in[2 * i + 1], qx = in[2 * j], qy = in[2 * j + 1];
+        float sp = nx * px + ny * py - d, sq = nx * qx + ny * qy - d;
+        if (sp <= 0 && m < 16) { out[2 * m] = px; out[2 * m + 1] = py; m++; }
+        if ((sp <= 0) != (sq <= 0) && m < 16) {
+            float u = sp / (sp - sq);
+            out[2 * m] = px + u * (qx - px); out[2 * m + 1] = py + u * (qy - py);
+            m++;
+        }
+    }
+    return m;
+}
+
+/* cut the frames that the line from a to b passes through in two, leaving a gutter between the halves */
+static int panels_cut(Obj *o, float ax, float ay, float bx, float by)
+{
+    float dx = bx - ax, dy = by - ay, done = 0;
+    if (fabsf(dy) < fabsf(dx) * 0.14f) dy = 0;      /* nearly level: level */
+    else if (fabsf(dx) < fabsf(dy) * 0.14f) dx = 0; /* nearly upright: upright */
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 4.0f) return 0;
+    float nx = -dy / len, ny = dx / len, d0 = nx * ax + ny * ay, g = o->size * 0.5f;
+    int nf = o->nfr;
+    for (int f = 0; f < nf; f++) {
+        const float *q = o->fr[f].xy;
+        int k = o->fr[f].n, cnt = 0;
+        float tmin = 1e9f, tmax = -1e9f;
+        for (int i = 0; i < k; i++) {
+            int j = (i + 1) % k;
+            float sp = nx * q[2 * i] + ny * q[2 * i + 1] - d0, sq = nx * q[2 * j] + ny * q[2 * j + 1] - d0;
+            if ((sp < 0) == (sq < 0)) continue;
+            float u = sp / (sp - sq);
+            float x = q[2 * i] + u * (q[2 * j] - q[2 * i]), y = q[2 * i + 1] + u * (q[2 * j + 1] - q[2 * i + 1]);
+            float t = ((x - ax) * dx + (y - ay) * dy) / (len * len);
+            if (t < tmin) tmin = t;
+            if (t > tmax) tmax = t;
+            cnt++;
+        }
+        float tm = (tmin + tmax) * 0.5f;
+        if (cnt < 2 || tm < 0 || tm > 1) continue; /* the line was not drawn through this frame */
+        float A[32], B[32];
+        int na = half_clip(q, k, nx, ny, d0 - g, A), nb = half_clip(q, k, -nx, -ny, -(d0 + g), B);
+        if (na < 3 || nb < 3 || na > 8 || nb > 8 || o->nfr >= MAX_FRAMES) continue;
+        if (fabsf(poly_area(A, na)) < 9.0f || fabsf(poly_area(B, nb)) < 9.0f) continue; /* a sliver is no panel */
+        o->fr[f].n = na;
+        memcpy(o->fr[f].xy, A, (size_t)na * 2 * sizeof(float));
+        o->fr[o->nfr].n = nb;
+        memcpy(o->fr[o->nfr].xy, B, (size_t)nb * 2 * sizeof(float));
+        o->nfr++;
+        done = 1;
+    }
+    return done != 0;
+}
+
+/* the pen, while the layer being edited is an object */
+static void obj_pen(void)
+{
+    int id = lay_active, type = lay_type[id];
+    Obj *o = &lay_obj[id];
+    float px = sx_to_page(pen.sx), py = sy_to_page(pen.sy);
+    if (!pen.touching) {
+        if (og >= 0) {
+            if (og == 200 && og_moved) { /* the cut is made when the pen is lifted */
+                if (panels_cut(o, og_pen0[0], og_pen0[1], px, py)) obj_save(id);
+                else nohist--;
+            } else if (og_moved) {
+                if (type != OT_PANELS) { /* a box turned inside out is put right; none gets too small to grab */
+                    float t;
+                    if (o->x0 > o->x1) { t = o->x0; o->x0 = o->x1; o->x1 = t; }
+                    if (o->y0 > o->y1) { t = o->y0; o->y0 = o->y1; o->y1 = t; }
+                    if (o->x1 - o->x0 < 4) o->x1 = o->x0 + 4;
+                    if (o->y1 - o->y0 < 4) o->y1 = o->y0 + 4;
+                }
+                obj_save(id);
+            } else if (nohist > 0) nohist--; /* a tap changed nothing */
+            need_present = 1;
+        }
+        og = -1;
+        return;
+    }
+    if (og == -1) { /* the pen was just put down: what did it take hold of? */
+        og = obj_hit(pen.sx, pen.sy);
+        if (og == -2 && type != OT_PANELS) {
+            /* not this object: another one under the pen is picked instead, the top one first */
+            for (int z = lay_n - 1; z >= 0; z--) {
+                int other = lay_order[z];
+                if (other == id || !lay_vis[other] || !lay_type[other] || lay_type[other] == OT_PANELS) continue;
+                if (!obj_in_box(&lay_obj[other], px, py)) continue;
+                layer_select(other);
+                id = other;
+                o = &lay_obj[id];
+                og = 9;
+                break;
+            }
+        }
+        if (og >= 0) {
+            ohist_push(id);
+            og_o0 = *o;
+            og_pen0[0] = px;
+            og_pen0[1] = py;
+            og_moved = 0;
+        }
+        need_present = 1;
+        return;
+    }
+    if (og < 0) return;
+    float dx = px - og_pen0[0], dy = py - og_pen0[1];
+    if (!og_moved && (dx * dx + dy * dy) * zoom * zoom < 9.0f) return; /* not yet a drag */
+    og_moved = 1;
+    need_present = 1;
+    if (og == 200) return; /* a cut: only its line is shown until the pen is lifted */
+    if (og >= 100) {
+        int f = (og - 100) / 8, v = (og - 100) % 8;
+        o->fr[f].xy[2 * v] = clampf(px, 0, PAGE_W_MM);
+        o->fr[f].xy[2 * v + 1] = clampf(py, 0, PAGE_H_MM);
+    } else if (og == 9) {
+        o->x0 = og_o0.x0 + dx; o->x1 = og_o0.x1 + dx; o->tx = og_o0.tx + dx;
+        o->y0 = og_o0.y0 + dy; o->y1 = og_o0.y1 + dy; o->ty = og_o0.ty + dy;
+    } else if (og == 8) {
+        o->tx = og_o0.tx + dx; o->ty = og_o0.ty + dy;
+    } else if (og == 6) { /* the text, within its bubble */
+        o->tdx = og_o0.tdx + dx; o->tdy = og_o0.tdy + dy;
+    } else if (og == 5) { /* the text is turned towards the pen; near level it snaps level */
+        float mx, my;
+        obj_text_mid(o, &mx, &my);
+        o->rot = atan2f(py - my, px - mx);
+        if (fabsf(o->rot) < 0.05f) o->rot = 0;
+    } else if (og == 7) { /* how wide the tail is where it leaves the bubble */
+        float cx = (o->x0 + o->x1) * 0.5f, cy = (o->y0 + o->y1) * 0.5f;
+        float a = fabsf(o->x1 - o->x0) * 0.5f, b = fabsf(o->y1 - o->y0) * 0.5f;
+        if (a > 0.5f && b > 0.5f) {
+            float d = atan2f((py - cy) / b, (px - cx) / a) - atan2f((o->ty - cy) / b, (o->tx - cx) / a);
+            while (d > 3.14159265f) d -= 6.2831853f;
+            while (d < -3.14159265f) d += 6.2831853f;
+            o->tail = clampf(fabsf(d), 0.04f, 1.2f);
+        }
+    } else {
+        if (og == 0 || og == 3) o->x0 = og_o0.x0 + dx; else o->x1 = og_o0.x1 + dx;
+        if (og < 2) o->y0 = og_o0.y0 + dy; else o->y1 = og_o0.y1 + dy;
+    }
+    rerender_pending = 1;
+}
+
+/* round: 0 a square, 1 a round knob, 2 a round knob in orange (the handles of the text) */
+static void handle_draw(float mx, float my, int round)
+{
+    int x = (int)lroundf(page_to_sx(mx)), y = (int)lroundf(page_to_sy(my));
+    rbox(x - 8, y - 8, 17, 17, round ? 8 : 2, 255, 255, 255);
+    if (round == 2) rbox(x - 5, y - 5, 11, 11, 5, 255, 140, 0);
+    else rbox(x - 5, y - 5, 11, 11, round ? 5 : 1, 40, 120, 255);
+}
+
+/* the handles of the object being edited, drawn over the picture */
+static void obj_overlay(void)
+{
+    int type = lay_type[lay_active];
+    const Obj *o = &lay_obj[lay_active];
+    const char *hint = "";
+    if (!type || !lay_vis[lay_active]) return;
+    SDL_SetRenderDrawColor(ren, 40, 120, 255, 255);
+    if (type == OT_PANELS) {
+        for (int f = 0; f < o->nfr; f++)
+            for (int v = 0; v < o->fr[f].n; v++) {
+                int x = (int)lroundf(page_to_sx(o->fr[f].xy[2 * v])), y = (int)lroundf(page_to_sy(o->fr[f].xy[2 * v + 1]));
+                box(x - 5, y - 5, 11, 11, 255, 255, 255);
+                box(x - 3, y - 3, 7, 7, 40, 120, 255);
+            }
+        if (og == 200 && og_moved) { /* the cut being drawn */
+            float ax = page_to_sx(og_pen0[0]), ay = page_to_sy(og_pen0[1]), bx = pen.sx, by = pen.sy;
+            if (fabsf(by - ay) < fabsf(bx - ax) * 0.14f) by = ay;
+            else if (fabsf(bx - ax) < fabsf(by - ay) * 0.14f) bx = ax;
+            SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
+            for (int k = -1; k <= 1; k++) SDL_RenderDrawLine(ren, (int)ax + k, (int)ay, (int)bx + k, (int)by);
+            for (int k = -1; k <= 1; k++) SDL_RenderDrawLine(ren, (int)ax, (int)ay + k, (int)bx, (int)by + k);
+        }
+        hint = "PANELS: draw a line across a panel to cut it, drag a corner to move it      R1 undo";
+    } else {
+        int x0 = (int)lroundf(page_to_sx(o->x0)), y0 = (int)lroundf(page_to_sy(o->y0));
+        int x1 = (int)lroundf(page_to_sx(o->x1)), y1 = (int)lroundf(page_to_sy(o->y1));
+        SDL_RenderDrawLine(ren, x0, y0, x1, y0);
+        SDL_RenderDrawLine(ren, x1, y0, x1, y1);
+        SDL_RenderDrawLine(ren, x1, y1, x0, y1);
+        SDL_RenderDrawLine(ren, x0, y1, x0, y0);
+        for (int i = 0; i < 4; i++) {
+            float x, y;
+            obj_corner(o, i, &x, &y);
+            handle_draw(x, y, 0);
+        }
+        if (obj_has_knob(type)) handle_draw(o->tx, o->ty, 1);
+        if (type == OT_BUBBLE || type == OT_TEXT) {
+            float mx, my, kx, ky;
+            obj_text_mid(o, &mx, &my);
+            obj_turn_knob(o, &kx, &ky);
+            SDL_SetRenderDrawColor(ren, 255, 140, 0, 255);
+            SDL_RenderDrawLine(ren, (int)page_to_sx(mx), (int)page_to_sy(my), (int)page_to_sx(kx), (int)page_to_sy(ky));
+            handle_draw(kx, ky, 2);
+            if (type == OT_BUBBLE) {
+                handle_draw(mx, my, 2);
+                if (obj_tail_knob(o, &kx, &ky)) handle_draw(kx, ky, 1);
+            }
+        }
+        hint = type == OT_BUBBLE ? "BUBBLE  blue: move, size, tail and its width   orange: text place and turn   A text   R1 undo"
+             : type == OT_TEXT   ? "TEXT: drag it, corners for the line width, orange knob to turn it      A text      R1 undo"
+             : o->style == 1     ? "SPEED LINES: drag the box or its corners, the knob sets the direction      R1 undo"
+                                 : "EFFECT: drag the box or its corners, the knob is the centre      R1 undo";
+    }
+    rbox(W / 2 - 480, H - 58, 960, 44, 12, 0, 0, 0);
+    text(font_small, hint, W / 2, H - 50, 1, (SDL_Color){ 235, 235, 235, 255 });
+}
+
+/* ----- an object's settings: the buttons at the right of the layers panel ----- */
+
+static int obj_nset(int type) { return type == OT_PANELS ? 3 : type == OT_BUBBLE ? 5 : type == OT_TEXT ? 4 : type == OT_EFFECT ? 5 : 0; }
+
+static float cyc(float v, const float *l, int n)
+{
+    int b = 0;
+    for (int i = 1; i < n; i++)
+        if (fabsf(l[i] - v) < fabsf(l[b] - v)) b = i;
+    return l[(b + 1) % n];
+}
+
+static void obj_text_edit(int id)
+{
+    if (lay_type[id] != OT_BUBBLE && lay_type[id] != OT_TEXT) return;
+    stroke_finish();
+    title_open_obj(id);
+}
+
+/* the keyboard is done: the text goes into the object */
+static void obj_text_done(int id, const char *t, float size, int font)
+{
+    if (!lay_type[id]) return;
+    ohist_push(id);
+    snprintf(lay_obj[id].text, OBJ_TEXT_MAX, "%s", t);
+    lay_obj[id].size = size;
+    lay_obj[id].font = font;
+    obj_save(id);
+}
+
+/* what setting k of a layer says, into buf; with act, it is changed to its next value first */
+static void obj_setting(int id, int k, int act, char *buf, size_t n)
+{
+    static const float lines_b[] = { 0.3f, 0.5f, 0.8f, 1.2f }, lines_p[] = { 0.3f, 0.5f, 0.8f, 1.2f, 2.0f };
+    static const float gut[] = { 2, 3, 4, 6, 8 }, tsz[] = { 2.5f, 3, 3.5f, 4, 5, 6, 8, 12, 16 };
+    static const float cnt[] = { 40, 80, 140, 220 }, lw[] = { 0.3f, 0.6f, 1.0f, 1.6f }, gap[] = { 0.15f, 0.30f, 0.45f, 0.60f };
+    static const char *shape[] = { "ROUND", "BOX", "SHOUT", "CLOUD" }, *kind[] = { "FOCUS LINES", "SPEED LINES", "BURST" };
+    Obj *o = &lay_obj[id];
+    int type = lay_type[id], text_key = (type == OT_BUBBLE && k == 3) || (type == OT_TEXT && k == 2);
+    buf[0] = 0;
+    if (act && text_key) { obj_text_edit(id); return; }
+    if (act) ohist_push(id);
+    switch (type) {
+    case OT_PANELS:
+        if (k == 0) { if (act) o->line = cyc(o->line, lines_p, 5); snprintf(buf, n, "BORDER   %g mm", o->line); }
+        if (k == 1) { if (act) o->size = cyc(o->size, gut, 5); snprintf(buf, n, "GUTTER OF NEW CUTS   %g mm", o->size); }
+        if (k == 2) {
+            if (act) { float l = o->line, g = o->size; obj_default(id, OT_PANELS); o->line = l; o->size = g; }
+            snprintf(buf, n, "BACK TO ONE PANEL");
+        }
+        break;
+    case OT_BUBBLE:
+        if (k == 0) { if (act) o->style = (o->style + 1) % 4; snprintf(buf, n, "SHAPE   %s", shape[o->style & 3]); }
+        if (k == 1) { if (act) o->line = cyc(o->line, lines_b, 4); snprintf(buf, n, "LINE   %g mm", o->line); }
+        if (k == 2) { if (act) o->size = cyc(o->size, tsz, 7); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
+        if (k == 3) snprintf(buf, n, "EDIT TEXT");
+        if (k == 4) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FONT   %s", ed_font_name[o->font % 3]); }
+        break;
+    case OT_TEXT:
+        if (k == 0) { if (act) o->size = cyc(o->size, tsz, 9); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
+        if (k == 1) { if (act) o->color = o->color ? 0 : 0xffffff; snprintf(buf, n, "COLOUR   %s", o->color ? "WHITE" : "BLACK"); }
+        if (k == 2) snprintf(buf, n, "EDIT TEXT");
+        if (k == 3) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FONT   %s", ed_font_name[o->font % 3]); }
+        break;
+    case OT_EFFECT:
+        if (k == 0) { if (act) o->style = (o->style + 1) % 3; snprintf(buf, n, "KIND   %s", kind[o->style % 3]); }
+        if (k == 1) { if (act) o->count = (int)cyc((float)o->count, cnt, 4); snprintf(buf, n, "LINES   %d", o->count); }
+        if (k == 2) { if (act) o->line = cyc(o->line, lw, 4); snprintf(buf, n, "WIDTH   %g mm", o->line); }
+        if (k == 3) { if (act) o->gap = cyc(o->gap, gap, 4); snprintf(buf, n, "OPEN MIDDLE   %d %%", (int)lroundf(o->gap * 100)); }
+        if (k == 4) { if (act) o->color = o->color ? 0 : 0xffffff; snprintf(buf, n, "COLOUR   %s", o->color ? "WHITE" : "BLACK"); }
+        break;
+    default: break;
+    }
+    if (act) obj_save(id);
+}
+
+/* ----- the layers panel ----- */
+
 static void lpanel_toggle(void)
 {
     stroke_finish();
     lpanel_open = !lpanel_open;
     panel_open = 0;
     lpanel_del = 0;
-    if (lpanel_open)
+    lp_focus = 0;
+    og = -1;
+    if (lpanel_open) {
         for (int z = 0; z < lay_n; z++)
             if (lay_order[z] == lay_active) lpanel_sel = lp_z_row(z);
+        lp_see();
+    }
     if (pen.touching) pen_block = 1;
 }
 
-/* A, or a pen tap, on a row */
+/* A, or a pen tap, on a row: that layer is the one worked on */
 static void lpanel_activate(int row)
 {
-    int z = lp_row_z(row);
-    if (z < 0) { /* new layer: it appears at the top, selected; the panel stays open */
-        layer_new();
-        lpanel_sel = lp_z_row(lay_n - 1);
-        return;
-    }
-    layer_select(lay_order[z]);
+    layer_select(lay_order[lp_row_z(row)]);
     lpanel_open = 0;
     pen_block = pen.touching; /* the tap that chose the layer must not draw */
 }
 
+/* A, or a pen tap, on a button at the right */
+static void lpanel_press(int k)
+{
+    char buf[64];
+    int id = lay_order[lp_row_z(lpanel_sel)];
+    if (k < LP_ADD) {
+        if (!layer_new(k)) return;
+        for (int z = 0; z < lay_n; z++)
+            if (lay_order[z] == lay_active) lpanel_sel = lp_z_row(z);
+        lp_see();
+        if (k != OT_INK) { lpanel_open = 0; pen_block = pen.touching; } /* straight to its handles */
+        return;
+    }
+    if (k - LP_ADD < obj_nset(lay_type[id])) obj_setting(id, k - LP_ADD, 1, buf, sizeof(buf));
+}
+
+static void lpanel_move(int dir)
+{
+    int z = lp_row_z(lpanel_sel);
+    if (z + dir < 0 || z + dir >= lay_n) return;
+    layer_move(z, dir);
+    lpanel_sel = lp_z_row(z + dir);
+    lp_see();
+}
+
 static void lpanel_tap(float x, float y)
 {
-    for (int row = 0; row < lp_rows(); row++) {
+    lpanel_del = 0;
+    for (int row = lp_scroll; row < lay_n && row < lp_scroll + LP_VIS; row++) {
         SDL_Rect q = lp_rect(row);
         if (x < q.x || x >= q.x + q.w || y < q.y - 4 || y >= q.y + q.h + 4) continue;
-        int z = lp_row_z(row);
         lpanel_sel = row;
-        lpanel_del = 0;
-        if (z >= 0 && x >= q.x + q.w - 72) layer_toggle(lay_order[z]); /* the square at the right: show / hide */
+        lp_focus = 0;
+        if (x >= q.x + q.w - 72) layer_toggle(lay_order[lp_row_z(row)]); /* the square at the right: show / hide */
         else lpanel_activate(row);
+        need_present = 1;
+        return;
+    }
+    int nset = obj_nset(lay_type[lay_order[lp_row_z(lpanel_sel)]]);
+    for (int k = 0; k < LP_ADD + nset; k++) {
+        SDL_Rect q = lp_brect(k);
+        if (x < q.x || x >= q.x + q.w || y < q.y || y >= q.y + q.h) continue;
+        lp_focus = 1;
+        lp_item = k;
+        lpanel_press(k);
         need_present = 1;
         return;
     }
@@ -3292,64 +4494,98 @@ static void lpanel_tap(float x, float y)
 
 static void lpanel_button(int b)
 {
-    int was = lpanel_del, z = lp_row_z(lpanel_sel);
+    int was = lpanel_del, z = lp_row_z(lpanel_sel), id = lay_order[z];
+    int nitem = LP_ADD + obj_nset(lay_type[id]);
     lpanel_del = 0;
     switch (b) {
-    case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (lpanel_sel > 0) lpanel_sel--; break;
-    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (lpanel_sel < lp_rows() - 1) lpanel_sel++; break;
-    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  /* one step down in the stack */
-        if (z > 0) { layer_move(z, -1); lpanel_sel = lp_z_row(z - 1); }
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:
+        if (lp_focus) { if (lp_item > 0) lp_item -= (lp_item < LP_ADD && lp_item >= 2) ? 2 : 1; }
+        else if (lpanel_sel > 0) lpanel_sel--;
         break;
-    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: /* one step up in the stack */
-        if (z >= 0 && z < lay_n - 1) { layer_move(z, 1); lpanel_sel = lp_z_row(z + 1); }
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+        if (lp_focus) {
+            int step = lp_item < LP_ADD - 2 ? 2 : 1;
+            if (lp_item + step < nitem) lp_item += step;
+        } else if (lpanel_sel < lay_n - 1) lpanel_sel++;
         break;
-    case SDL_CONTROLLER_BUTTON_A: lpanel_activate(lpanel_sel); break;
-    case SDL_CONTROLLER_BUTTON_Y: if (z >= 0) { stroke_finish(); title_open_layer(lay_order[z]); } break; /* name, as for books */
-    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: if (z >= 0) layer_toggle(lay_order[z]); break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+        if (!lp_focus) { lp_focus = 1; lp_item = nitem > LP_ADD ? LP_ADD : 0; }
+        else if (lp_item < LP_ADD - 1 && lp_item % 2 == 0) lp_item++;
+        break;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+        if (lp_focus && lp_item < LP_ADD && lp_item % 2 == 1) lp_item--;
+        else lp_focus = 0;
+        break;
+    case SDL_CONTROLLER_BUTTON_A:
+        if (lp_focus) lpanel_press(lp_item); else lpanel_activate(lpanel_sel);
+        break;
+    case SDL_CONTROLLER_BUTTON_Y: stroke_finish(); title_open_layer(id); break; /* name, as for books */
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: layer_toggle(id); break;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: lpanel_move(1); break; /* one step up in the stack; R2 moves it down */
     case SDL_CONTROLLER_BUTTON_X:
-        if (z < 0 || lay_n <= 1) break;
+        if (lay_n <= 1) break;
         if (!was) { lpanel_del = 1; break; }
         layer_delete(z);
-        if (lpanel_sel > lp_rows() - 1) lpanel_sel = lp_rows() - 1;
         break;
     case SDL_CONTROLLER_BUTTON_B: lpanel_toggle(); break;
     default: break;
     }
+    lp_see();
+    nitem = LP_ADD + obj_nset(lay_type[lay_order[lp_row_z(lpanel_sel)]]);
+    if (lp_item > nitem - 1) lp_item = nitem - 1;
 }
 
 static void lpanel_draw(void)
 {
     const SDL_Color white = { 235, 235, 235, 255 }, grey = { 130, 130, 130, 255 }, black = { 0, 0, 0, 255 };
-    SDL_Rect f = lp_rect(0), l = lp_rect(lp_rows() - 1);
-    char buf[48];
-    rbox(f.x - 22, f.y - 22, LP_W + 44, l.y + l.h - f.y + 44 + 76, 18, 0, 0, 0);
-    for (int row = 0; row < lp_rows(); row++) {
+    char buf[64];
+    lp_see();
+    int sel_id = lay_order[lp_row_z(lpanel_sel)], nset = obj_nset(lay_type[sel_id]);
+    rbox(LP_X, LP_Y, LP_W, LP_H, 18, 0, 0, 0);
+    for (int row = lp_scroll; row < lay_n && row < lp_scroll + LP_VIS; row++) {
         SDL_Rect q = lp_rect(row);
-        int z = lp_row_z(row);
-        if (row == lpanel_sel) rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
-        if (z < 0) {
-            rbox(q.x, q.y, q.w, q.h, 10, 44, 44, 44);
-            box(q.x + 24, q.y + q.h / 2 - 2, 26, 4, 170, 170, 170);
-            box(q.x + 35, q.y + q.h / 2 - 13, 4, 26, 170, 170, 170);
-            text(font_small, "New layer", q.x + 70, q.y + q.h / 2 - 14, 0, grey);
-            continue;
+        int id = lay_order[lp_row_z(row)], active = (id == lay_active), bg = active ? 235 : 44;
+        if (row == lpanel_sel) {
+            if (lp_focus) rbox(q.x - 3, q.y - 3, q.w + 6, q.h + 6, 12, 150, 100, 0);
+            else rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
         }
-        int id = lay_order[z], active = (id == lay_active), bg = active ? 235 : 44;
-        rbox(q.x, q.y, q.w, q.h, 10, bg, bg, bg); /* the layer being drawn on is the white row */
+        rbox(q.x, q.y, q.w, q.h, 10, bg, bg, bg); /* the layer being worked on is the white row */
         layer_label(id, buf, sizeof(buf));
         text(font_small, buf, q.x + 24, q.y + q.h / 2 - 14, 0, active ? black : lay_vis[id] ? white : grey);
-        if (!lay_vis[id]) text(font_small, "hidden", q.x + q.w - 140, q.y + q.h / 2 - 14, 0, grey);
+        if (lay_type[id]) text(font_small, obj_type_name[lay_type[id]], q.x + q.w - 72, q.y + q.h / 2 - 14, 2, grey);
         /* the square at the right: filled = shown, empty = hidden */
         int fg = active ? 0 : 235;
         rbox(q.x + q.w - 52, q.y + (q.h - 30) / 2, 30, 30, 7, fg, fg, fg);
         if (!lay_vis[id]) rbox(q.x + q.w - 49, q.y + (q.h - 30) / 2 + 3, 24, 24, 5, bg, bg, bg);
         if (lpanel_del && row == lpanel_sel) {
             rbox(q.x, q.y, q.w, q.h, 10, 230, 40, 40);
-            text(font_small, "Delete with its drawing?  X again", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+            text(font_small, "Delete this layer?  X again", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
         }
     }
-    text(font_small, "A draw on it    Y name    L1 show / hide", W / 2, l.y + l.h + 22, 1, grey);
-    text(font_small, "Left / right: move down / up    X delete    B close", W / 2, l.y + l.h + 52, 1, grey);
+    if (lay_n > LP_VIS) { /* how far the list is scrolled */
+        int th = LP_VIS * LP_STEP - 8, bh = th * LP_VIS / lay_n, by = (th - bh) * lp_scroll / (lay_n - LP_VIS);
+        box(LP_X + 22 + LP_LIST_W + 9, LP_Y + 24 + by, 5, bh, 110, 110, 110);
+    }
+    text(font_small, "ADD A LAYER", LP_RX, LP_Y + 22, 0, grey);
+    for (int k = 0; k < LP_ADD + nset; k++) {
+        SDL_Rect q = lp_brect(k);
+        int can = k >= LP_ADD || (lay_n < MAX_LAYERS && (k != OT_INK || ink_count() < MAX_INK));
+        if (lp_focus && k == lp_item) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 255, 170, 0);
+        rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+        if (k < LP_ADD) snprintf(buf, sizeof(buf), "+ %s", obj_type_name[k]);
+        else obj_setting(sel_id, k - LP_ADD, 0, buf, sizeof(buf));
+        text(font_small, buf, q.x + 16, q.y + q.h / 2 - 14, 0, can ? white : grey);
+    }
+    layer_label(sel_id, buf, sizeof(buf));
+    text(font_small, nset ? buf : "An ink layer: draw on it with the pen", LP_RX, LP_Y + 250, 0, grey);
+    text(font_small, "A work on it     Y name     L1 show / hide     X delete     B close", LP_X + LP_W / 2, LP_Y + LP_H - 74, 1, grey);
+    text(font_small, "R1 / R2: move it up / down     Arrow right: the buttons     Pen: tap anything", LP_X + LP_W / 2, LP_Y + LP_H - 42, 1, grey);
+}
+
+static void obj_reset(void)
+{
+    nohist = 0;
+    og = -1;
 }
 
 /*
@@ -3511,6 +4747,7 @@ static void draw_frame(float dt)
             SDL_RenderFillRect(ren, &dot);
         }
     }
+    if (!panel_open && !lpanel_open) obj_overlay();
     if (sel_active) { /* the box, its handles, and what the buttons do */
         float c[4][2], knob[2];
         sel_screen(c, knob);
@@ -3549,7 +4786,7 @@ static void draw_frame(float dt)
            four cross lines from the circle's edge to the screen borders,
            so the spot being drawn on stays uncovered */
         float cx = pen.sx, cy = pen.sy;
-        float r = (tool_lasso || tool_select) ? 4.0f : tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom;
+        float r = (tool_lasso || tool_select || lay_type[lay_active]) ? 4.0f : tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom;
         SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
         int seg = (int)(r * 0.8f) + 12;
         if (seg > 96) seg = 96;
@@ -3569,7 +4806,7 @@ static void draw_frame(float dt)
         if (iy + in < H - 1) SDL_RenderDrawLine(ren, ix, iy + in, ix, H - 1);
     }
     if (!icon_tex[0]) icons_make();
-    int icon = tool_select ? 5 : tool_lasso ? 4 : tool_erase ? 1 : pen_fine ? 3 : 0;
+    int icon = (tool_select || lay_type[lay_active]) ? 5 : tool_lasso ? 4 : tool_erase ? 1 : pen_fine ? 3 : 0;
     char lname[48]; /* the layer being drawn on, by name; its icon is as wide as the name needs */
     layer_label(lay_active, lname, sizeof(lname));
     int lw = text_w(font_small, lname) + 28;
@@ -3641,6 +4878,13 @@ static void button(int b)
     }
     if (mode == MODE_DRAW && panel_open) { panel_button(b); need_present = 1; return; }
     if (mode == MODE_DRAW && lpanel_open) { lpanel_button(b); need_present = 1; return; }
+    if (mode == MODE_DRAW && lay_type[lay_active] && b != SDL_CONTROLLER_BUTTON_LEFTSTICK &&
+        b != SDL_CONTROLLER_BUTTON_RIGHTSHOULDER && b != SDL_CONTROLLER_BUTTON_B) {
+        /* an object layer: the drawing tools rest; A opens the keyboard for a bubble's or a text's words */
+        if (b == SDL_CONTROLLER_BUTTON_A) obj_text_edit(lay_active);
+        need_present = 1;
+        return;
+    }
     if (mode == MODE_DRAW) {
         if (b == SDL_CONTROLLER_BUTTON_LEFTSTICK) { /* page overview */
             if (overview) overview_cancel(); else overview_enter();
@@ -3701,7 +4945,9 @@ static void top_button(int which)
 
 static void redo_button(void)
 {
-    if (mode != MODE_DRAW || panel_open || lpanel_open || overview || sel_active) return;
+    if (mode != MODE_DRAW) return;
+    if (lpanel_open) { lpanel_move(-1); need_present = 1; return; } /* in the layers panel: the layer one step down */
+    if (panel_open || overview || sel_active) return;
     redo();
     need_present = 1;
 }
@@ -3710,6 +4956,7 @@ static void redo_button(void)
 static void fineliner_toggle(void)
 {
     if (mode != MODE_DRAW) return;
+    if (lay_type[lay_active] && !sel_active) return;
     if (sel_active) { /* with a selection, the same button switches between scaling and distorting */
         sel_distort = !sel_distort;
         sel_grab = -1;
@@ -3739,6 +4986,36 @@ static void script_step(void)
     case 'F': fineliner_toggle(); break;
     case 'C': top_button(0); break;
     case 'G': top_button(1); break;
+    case '1': case '2': case '3': case '4': if (mode == MODE_DRAW) layer_new(c - '0'); break; /* a new object layer */
+    case 'k': case 'K': /* cut the panels: level, or slanted */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_PANELS) {
+            ohist_push(lay_active);
+            if (c == 'k') panels_cut(&lay_obj[lay_active], 40, 120, 170, 122);
+            else panels_cut(&lay_obj[lay_active], 90, 20, 125, 110);
+            obj_save(lay_active);
+        }
+        break;
+    case 'T': if (mode == MODE_DRAW) obj_text_done(lay_active, "HELLO THERE! This is a test, isn't it?", lay_obj[lay_active].size, lay_obj[lay_active].font); break;
+    case 'N': if (mode == MODE_DRAW) obj_text_done(lay_active, "WHAT?!\nNO WAY...\nREALLY", 5, 1); break;
+    case 'w': /* a wide tail, the text moved and turned */
+        if (mode == MODE_DRAW && lay_type[lay_active]) {
+            Obj *o = &lay_obj[lay_active];
+            ohist_push(lay_active);
+            o->tail = 0.45f; o->tdx = 4; o->tdy = -3; o->rot = -0.35f;
+            obj_save(lay_active);
+        }
+        break;
+    case 'm': /* move the object */
+        if (mode == MODE_DRAW && lay_type[lay_active]) {
+            Obj *o = &lay_obj[lay_active];
+            ohist_push(lay_active);
+            o->x0 += 28; o->x1 += 28; o->tx += 28; o->y0 += 52; o->y1 += 52; o->ty += 52;
+            obj_save(lay_active);
+        }
+        break;
+    case 's': case 'q': /* the object's first / fourth setting, one step on */
+        if (mode == MODE_DRAW && lay_type[lay_active]) { char sb[64]; obj_setting(lay_active, c == 's' ? 0 : 3, 1, sb, sizeof(sb)); }
+        break;
     case 't': /* turn, enlarge and shift the selection box */
     case 'd': /* pull one corner of it away */
         if (mode == MODE_DRAW && sel_active) {
@@ -3877,6 +5154,19 @@ int main(int argc, char **argv)
     for (int i = 0; i < 3 && !font_big; i++) {
         font_big = TTF_OpenFont(fonts[i], 34);
         font_small = TTF_OpenFont(fonts[i], 22);
+        if (font_big) snprintf(font_path, sizeof(font_path), "%s", fonts[i]);
+    }
+    /* the lettering of bubbles and texts has a font of its own, which comes with the program */
+    const char *ldir[] = { "/mnt/SDCARD/Apps/MangaDraw/", "", "app/" }, *lname[] = { "TOKYRB.ttf", "TOKYRBB.ttf", "TOKYRBI.ttf" };
+    for (int k = 0; k < 3; k++)
+        for (int d = 0; d < 3 && !letter_font[k][0]; d++) {
+            char path[256];
+            snprintf(path, sizeof(path), "%s%s", ldir[d], lname[k]);
+            TTF_Font *t = TTF_OpenFont(path, 24);
+            if (!t) continue;
+            TTF_CloseFont(t);
+            snprintf(letter_font[k], sizeof(letter_font[k]), "%s", path);
+            printf("lettering font: %s\n", path);
     }
     if (!font_big || !font_small) printf("no font found: the library will have no text\n");
 
