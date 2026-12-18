@@ -1,0 +1,2183 @@
+/*
+ * MangaDraw - step 1
+ * A4 page, one pressure-sensitive pen, vector strokes.
+ * Left stick pans, right stick zooms. Pen comes from a Wacom tablet (evdev).
+ *
+ * The drawing is stored as strokes (points in page millimetres + pressure).
+ * The screen is only a rendering of that data, so zooming never loses quality.
+ */
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#include <SDL_ttf.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <linux/input.h>
+#include <sys/ioctl.h>
+#endif
+
+/* ---------- document ---------- */
+
+#define PAGE_W_MM 210.0f
+#define PAGE_H_MM 297.0f
+
+#define PRESSURE_MIN 0.15f /* at the lightest touch a line is this fraction of its full width */
+
+typedef struct {
+    float x, y; /* page position in mm */
+    float p;    /* pressure 0..1 */
+} Pt;
+
+typedef struct {
+    Pt *pts;
+    int n, cap;
+    float minx, miny, maxx, maxy; /* bounding box in mm, including line width */
+    float erase_r; /* 0 for an ink line; for an eraser line, its radius in mm at full pressure */
+    float width;   /* ink line: its width in mm at full pressure */
+} Stroke;
+
+static Stroke *strokes;
+static int nstrokes, capstrokes;
+
+/* half the width of a stroke (ink or eraser) at pressure p */
+static float stroke_radius_mm(const Stroke *s, float p)
+{
+    float full = s->erase_r > 0 ? s->erase_r : 0.5f * s->width;
+    return full * (PRESSURE_MIN + (1.0f - PRESSURE_MIN) * p);
+}
+
+static void stroke_init(Stroke *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->width = 1.0f;
+    s->minx = s->miny = 1e9f;
+    s->maxx = s->maxy = -1e9f;
+}
+
+/* take a stroke out of the list; the last stroke moves into its place */
+static void stroke_remove(int i)
+{
+    free(strokes[i].pts);
+    strokes[i] = strokes[--nstrokes];
+}
+
+static Stroke *stroke_begin(void)
+{
+    if (nstrokes == capstrokes) {
+        capstrokes = capstrokes ? capstrokes * 2 : 256;
+        strokes = realloc(strokes, (size_t)capstrokes * sizeof(Stroke));
+        if (!strokes) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    Stroke *s = &strokes[nstrokes++];
+    stroke_init(s);
+    return s;
+}
+
+static void stroke_grow_bbox(Stroke *s, Pt pt)
+{
+    float r = stroke_radius_mm(s, pt.p);
+    if (pt.x - r < s->minx) s->minx = pt.x - r;
+    if (pt.y - r < s->miny) s->miny = pt.y - r;
+    if (pt.x + r > s->maxx) s->maxx = pt.x + r;
+    if (pt.y + r > s->maxy) s->maxy = pt.y + r;
+}
+
+static void stroke_add(Stroke *s, Pt pt)
+{
+    if (s->n == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 64;
+        s->pts = realloc(s->pts, (size_t)s->cap * sizeof(Pt));
+        if (!s->pts) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    s->pts[s->n++] = pt;
+    stroke_grow_bbox(s, pt);
+}
+
+static void strokes_clear(void)
+{
+    for (int i = 0; i < nstrokes; i++) free(strokes[i].pts);
+    nstrokes = 0;
+}
+
+/* ---------- storage ---------- */
+
+/*
+ * The library is a folder of books; a book is a folder of pages:
+ *     <data>/book_0001/page_0001.mdp
+ * A page file is the text "MDP1" followed by one record per stroke:
+ * a 32-bit point count, then that many points (x mm, y mm, pressure as
+ * 32-bit floats). Every finished stroke is appended to the file straight
+ * away, so there is no "save" and a crash can lose at most the stroke in
+ * progress.
+ *
+ * The eraser paints too: an eraser line is stored like an ink line and
+ * takes away the ink that was put down before it, wherever it passes. Its
+ * record starts with the count 0xFFFFFFFE and its radius in mm, followed by
+ * a normal record. (0xFFFFFFFF + a position is an older "take this stroke
+ * out" record that is still understood.)
+ */
+#define REC_REMOVE 0xFFFFFFFFu
+#define REC_ERASER 0xFFFFFFFEu
+#define REC_WIDTH  0xFFFFFFFDu /* + the ink line's width in mm, then a normal record; without it the width is 1 mm */
+static char data_dir[512] = "/mnt/SDCARD/MangaDraw";
+static FILE *page_fp; /* the open page, for appending */
+
+static void book_path(char *out, size_t n, int book) { snprintf(out, n, "%s/book_%04d", data_dir, book); }
+static void page_path(char *out, size_t n, int book, int page)
+{
+    snprintf(out, n, "%s/book_%04d/page_%04d.mdp", data_dir, book, page);
+}
+
+static int page_create(int book, int page)
+{
+    char path[640];
+    page_path(path, sizeof(path), book, page);
+    FILE *f = fopen(path, "wb");
+    if (!f) { printf("cannot create %s: %s\n", path, strerror(errno)); return 0; }
+    fwrite("MDP1", 1, 4, f);
+    fclose(f);
+    return 1;
+}
+
+/* read a page into the stroke list */
+static void page_load(int book, int page)
+{
+    char path[640];
+    strokes_clear();
+    page_path(path, sizeof(path), book, page);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    char magic[4];
+    long good = 0;
+    if (fread(magic, 1, 4, f) == 4 && memcmp(magic, "MDP1", 4) == 0) {
+        good = 4;
+        for (;;) {
+            uint32_t n;
+            if (fread(&n, 4, 1, f) != 1) break;
+            if (n == REC_REMOVE) {
+                uint32_t idx;
+                if (fread(&idx, 4, 1, f) != 1) break;
+                if (idx < (uint32_t)nstrokes) stroke_remove((int)idx);
+                good = ftell(f);
+                continue;
+            }
+            float erase_r = 0, width = 1.0f;
+            if (n == REC_WIDTH) {
+                if (fread(&width, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1) break;
+                if (!(width > 0 && width < 1000)) break;
+            } else if (n == REC_ERASER) {
+                if (fread(&erase_r, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1) break;
+                if (!(erase_r > 0 && erase_r < 1000)) break;
+            }
+            if (n == 0 || n > 4000000) break;
+            Pt *pts = malloc((size_t)n * sizeof(Pt));
+            if (!pts) break;
+            if (fread(pts, sizeof(Pt), n, f) != n) { free(pts); break; } /* cut-off record: drop it */
+            Stroke *s = stroke_begin();
+            s->pts = pts;
+            s->n = s->cap = (int)n;
+            s->erase_r = erase_r;
+            s->width = width;
+            for (uint32_t i = 0; i < n; i++) stroke_grow_bbox(s, pts[i]);
+            good = ftell(f);
+        }
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fclose(f);
+    /* remove a damaged tail so that new strokes are appended after good data */
+    if (good >= 4 && size > good && truncate(path, good) != 0) printf("truncate %s: %s\n", path, strerror(errno));
+}
+
+static void page_open_append(int book, int page)
+{
+    char path[640];
+    page_path(path, sizeof(path), book, page);
+    page_fp = fopen(path, "ab");
+    if (!page_fp) printf("cannot open %s for saving: %s\n", path, strerror(errno));
+}
+
+static void page_append(const Stroke *s)
+{
+    if (!page_fp || s->n <= 0) return;
+    uint32_t n = (uint32_t)s->n;
+    if (s->erase_r > 0) {
+        uint32_t mark = REC_ERASER;
+        fwrite(&mark, 4, 1, page_fp);
+        fwrite(&s->erase_r, 4, 1, page_fp);
+    } else {
+        uint32_t mark = REC_WIDTH;
+        fwrite(&mark, 4, 1, page_fp);
+        fwrite(&s->width, 4, 1, page_fp);
+    }
+    fwrite(&n, 4, 1, page_fp);
+    fwrite(s->pts, sizeof(Pt), n, page_fp);
+    fflush(page_fp);
+    fsync(fileno(page_fp));
+}
+
+static void page_close(void)
+{
+    if (page_fp) fclose(page_fp);
+    page_fp = NULL;
+}
+
+static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+
+/* list the numbers of all "<prefix>NNNN<suffix>" entries in a folder, sorted */
+static int scan_ids(const char *dir, const char *prefix, const char *suffix, int **out)
+{
+    int n = 0, cap = 0;
+    int *ids = NULL;
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *e;
+        size_t pl = strlen(prefix), sl = strlen(suffix);
+        while ((e = readdir(d))) {
+            size_t l = strlen(e->d_name);
+            if (l <= pl + sl || strncmp(e->d_name, prefix, pl) != 0) continue;
+            if (strcmp(e->d_name + l - sl, suffix) != 0) continue;
+            char *end;
+            long id = strtol(e->d_name + pl, &end, 10);
+            if (end == e->d_name + pl || end != e->d_name + l - sl || id <= 0) continue;
+            if (n == cap) { cap = cap ? cap * 2 : 32; ids = realloc(ids, (size_t)cap * sizeof(int)); }
+            ids[n++] = (int)id;
+        }
+        closedir(d);
+    }
+    if (n) qsort(ids, (size_t)n, sizeof(int), cmp_int);
+    free(*out);
+    *out = ids;
+    return n;
+}
+
+/* A book's title is a small text file in its folder; without one it is shown as "Book N". */
+#define TITLE_MAX 48
+
+static void title_open(void);
+
+static void title_load(int book, char *out)
+{
+    char path[640];
+    snprintf(path, sizeof(path), "%s/book_%04d/title.txt", data_dir, book);
+    out[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t k = fread(out, 1, TITLE_MAX - 1, f);
+    fclose(f);
+    out[k] = 0;
+    for (size_t i = 0; i < k; i++)
+        if ((unsigned char)out[i] < 32 || (unsigned char)out[i] > 126) { out[i] = 0; break; }
+}
+
+static void title_save(int book, const char *t)
+{
+    char path[640];
+    snprintf(path, sizeof(path), "%s/book_%04d/title.txt", data_dir, book);
+    if (!t[0]) { unlink(path); return; }
+    FILE *f = fopen(path, "wb");
+    if (!f) { printf("cannot write %s: %s\n", path, strerror(errno)); return; }
+    fwrite(t, 1, strlen(t), f);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+}
+
+static void book_delete(int book)
+{
+    char dir[600], path[900];
+    book_path(dir, sizeof(dir), book);
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+            snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+            unlink(path);
+        }
+        closedir(d);
+    }
+    if (rmdir(dir) != 0) printf("rmdir %s: %s\n", dir, strerror(errno));
+}
+
+/* ---------- view ---------- */
+
+static int W = 1024, H = 768; /* screen */
+/*
+ * The canvas is larger than the screen by a margin on every side. When the
+ * view moves, the picture just beyond the screen edge is already there, so
+ * no blank strips flash at the borders while a new picture is being made.
+ */
+#define CANVAS_MARGIN 160
+static int CW = 1024, CH = 768; /* canvas = screen + margin on each side */
+static int margin;
+static uint32_t *canvas;    /* CW*CH, ARGB */
+static float zoom;          /* screen pixels per mm */
+static float view_cx, view_cy; /* page position (mm) shown at the screen centre */
+static float zoom_fit;
+
+/*
+ * The canvas is a rendering of the page for one particular view. While the
+ * sticks move, the current view (zoom, view_cx, view_cy) runs ahead of it:
+ * the graphics chip stretches and shifts the existing picture, and a sharp
+ * picture for the new view is rendered in the background.
+ */
+typedef struct { float zoom, cx, cy; } View;
+static View shown; /* the view the canvas was rendered for */
+static View rv;    /* the view the rendering functions below work in */
+static float min_radius_px; /* thumbnails use this so that fine lines stay visible */
+
+static int dirty_x0, dirty_y0, dirty_x1, dirty_y1; /* canvas area changed since last upload */
+
+static void dirty_reset(void) { dirty_x0 = CW; dirty_y0 = CH; dirty_x1 = 0; dirty_y1 = 0; }
+static void dirty_all(void) { dirty_x0 = 0; dirty_y0 = 0; dirty_x1 = CW; dirty_y1 = CH; }
+static void dirty_add(int x0, int y0, int x1, int y1)
+{
+    if (x0 < dirty_x0) dirty_x0 = x0;
+    if (y0 < dirty_y0) dirty_y0 = y0;
+    if (x1 > dirty_x1) dirty_x1 = x1;
+    if (y1 > dirty_y1) dirty_y1 = y1;
+}
+
+static float page_to_sx(float x) { return (x - view_cx) * zoom + W * 0.5f; }
+static float page_to_sy(float y) { return (y - view_cy) * zoom + H * 0.5f; }
+static float rv_sx(float x) { return (x - rv.cx) * rv.zoom + CW * 0.5f; }
+static float rv_sy(float y) { return (y - rv.cy) * rv.zoom + CH * 0.5f; }
+static float sx_to_page(float sx) { return (sx - W * 0.5f) / zoom + view_cx; }
+static float sy_to_page(float sy) { return (sy - H * 0.5f) / zoom + view_cy; }
+
+/* the page rectangle in the render view, clipped to the screen */
+static void page_clip(int *x0, int *y0, int *x1, int *y1)
+{
+    int a = (int)floorf(rv_sx(0)), b = (int)floorf(rv_sy(0));
+    int c = (int)ceilf(rv_sx(PAGE_W_MM)), d = (int)ceilf(rv_sy(PAGE_H_MM));
+    *x0 = a < 0 ? 0 : a;
+    *y0 = b < 0 ? 0 : b;
+    *x1 = c > CW ? CW : c;
+    *y1 = d > CH ? CH : d;
+}
+
+/*
+ * A stroke segment in screen pixels: an anti-aliased "capsule" whose radius
+ * changes from a to b. Ink is opaque black, so each pixel keeps the darkest
+ * value it has received; overlapping segments therefore never show seams.
+ * An eraser segment does the opposite: it turns what is under it back into
+ * paper. Because of that, segments must be drawn in the order they were made.
+ */
+typedef struct {
+    float ax, ay, ra, bx, by, rb;
+    int x0, y0, x1, y1; /* pixel bounding box, not yet clipped */
+    int erase;
+} Seg;
+
+static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
+{
+    g->ax = rv_sx(a.x); g->ay = rv_sy(a.y);
+    g->bx = rv_sx(b.x); g->by = rv_sy(b.y);
+    g->erase = st->erase_r > 0;
+    g->ra = stroke_radius_mm(st, a.p) * rv.zoom;
+    g->rb = stroke_radius_mm(st, b.p) * rv.zoom;
+    if (!g->erase) {
+        if (g->ra < min_radius_px) g->ra = min_radius_px;
+        if (g->rb < min_radius_px) g->rb = min_radius_px;
+    }
+    float rmax = (g->ra > g->rb ? g->ra : g->rb) + 1.0f;
+    g->x0 = (int)floorf((g->ax < g->bx ? g->ax : g->bx) - rmax);
+    g->y0 = (int)floorf((g->ay < g->by ? g->ay : g->by) - rmax);
+    g->x1 = (int)ceilf((g->ax > g->bx ? g->ax : g->bx) + rmax) + 1;
+    g->y1 = (int)ceilf((g->ay > g->by ? g->ay : g->by) + rmax) + 1;
+}
+
+/* rasterise one segment into buf, limited to the clip rectangle */
+static void seg_raster(uint32_t *buf, const Seg *g, int cx0, int cy0, int cx1, int cy1)
+{
+    int x0 = g->x0 > cx0 ? g->x0 : cx0, y0 = g->y0 > cy0 ? g->y0 : cy0;
+    int x1 = g->x1 < cx1 ? g->x1 : cx1, y1 = g->y1 < cy1 ? g->y1 : cy1;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    float ax = g->ax, ay = g->ay, ra = g->ra, dr = g->rb - g->ra;
+    float dx = g->bx - ax, dy = g->by - ay;
+    float len2 = dx * dx + dy * dy;
+    float inv = len2 > 1e-6f ? 1.0f / len2 : 0.0f;
+
+    if (g->erase) {
+        for (int y = y0; y < y1; y++) {
+            uint32_t *row = buf + (size_t)y * CW;
+            float py = y + 0.5f - ay;
+            for (int x = x0; x < x1; x++) {
+                if (row[x] == 0xffffffffu) continue; /* already paper */
+                float px = x + 0.5f - ax;
+                float t = (px * dx + py * dy) * inv;
+                if (t < 0) t = 0; else if (t > 1) t = 1;
+                float ex = px - t * dx, ey = py - t * dy;
+                float d2 = ex * ex + ey * ey;
+                float r = ra + t * dr;
+                float ro = r + 0.5f;
+                if (d2 >= ro * ro) continue;
+                float ri = r - 0.5f;
+                if (ri > 0 && d2 <= ri * ri) { row[x] = 0xffffffffu; continue; }
+                float cov = ro - sqrtf(d2);
+                if (cov > 1) cov = 1;
+                float old = (float)(row[x] & 0xff);
+                uint32_t v = (uint32_t)(old + (255.0f - old) * cov + 0.5f);
+                row[x] = 0xff000000u | (v << 16) | (v << 8) | v;
+            }
+        }
+        return;
+    }
+
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = buf + (size_t)y * CW;
+        float py = y + 0.5f - ay;
+        for (int x = x0; x < x1; x++) {
+            float px = x + 0.5f - ax;
+            float t = (px * dx + py * dy) * inv;
+            if (t < 0) t = 0; else if (t > 1) t = 1;
+            float ex = px - t * dx, ey = py - t * dy;
+            float r = ra + t * dr;
+            float d2 = ex * ex + ey * ey;
+            float ro = r + 0.5f;
+            if (d2 >= ro * ro) continue;
+            float ri = r - 0.5f;
+            if (ri > 0 && d2 <= ri * ri) { row[x] = 0xff000000u; continue; } /* fully inside: no square root needed */
+            float cov = ro - sqrtf(d2);
+            if (cov > 1) cov = 1;
+            float thin = 2.0f * r; /* lines thinner than a pixel get lighter, not jagged */
+            if (thin < 1 && cov > thin) cov = thin;
+            uint32_t v = (uint32_t)(255.0f - cov * 255.0f);
+            if (v < (row[x] & 0xff)) row[x] = 0xff000000u | (v << 16) | (v << 8) | v;
+        }
+    }
+}
+
+/* draw one new piece of the stroke being drawn, straight onto the canvas */
+static void draw_segment(Pt a, Pt b, const Stroke *st)
+{
+    Seg g;
+    int cx0, cy0, cx1, cy1;
+    rv = shown; /* the canvas still shows this view, even if the sticks have moved on */
+    seg_make(&g, a, b, st);
+    page_clip(&cx0, &cy0, &cx1, &cy1);
+    seg_raster(canvas, &g, cx0, cy0, cx1, cy1);
+    int x0 = g.x0 > cx0 ? g.x0 : cx0, y0 = g.y0 > cy0 ? g.y0 : cy0;
+    int x1 = g.x1 < cx1 ? g.x1 : cx1, y1 = g.y1 < cy1 ? g.y1 : cy1;
+    if (x0 < x1 && y0 < y1) dirty_add(x0, y0, x1, y1);
+}
+
+/* fill a rectangle, limited to the rows ry0..ry1 */
+static void fill_rect(uint32_t *buf, int x0, int y0, int x1, int y1, uint32_t c, int ry0, int ry1)
+{
+    if (x0 < 0) x0 = 0;
+    if (y0 < ry0) y0 = ry0;
+    if (x1 > CW) x1 = CW;
+    if (y1 > ry1) y1 = ry1;
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = buf + (size_t)y * CW;
+        for (int x = x0; x < x1; x++) row[x] = c;
+    }
+}
+
+/*
+ * Full redraw. Two things keep it fast when the page holds many lines:
+ *  - level of detail: points that would land closer than 3/4 of a pixel to
+ *    the previous one are skipped for this view (the stored drawing is not
+ *    changed, zooming in brings them back);
+ *  - the screen is cut into horizontal bands that all CPU cores render at
+ *    the same time.
+ */
+static int opt_lod = 1;      /* switches used by the benchmark */
+static int opt_threads = 0;  /* 0 = one per CPU core */
+
+static Seg *segs;
+static int nsegs, capsegs;
+
+static void seg_push(Pt a, Pt b, const Stroke *st)
+{
+    if (nsegs == capsegs) {
+        capsegs = capsegs ? capsegs * 2 : 4096;
+        segs = realloc(segs, (size_t)capsegs * sizeof(Seg));
+        if (!segs) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    Seg *g = &segs[nsegs];
+    seg_make(g, a, b, st);
+    if (g->x1 <= 0 || g->y1 <= 0 || g->x0 >= CW || g->y0 >= CH) return; /* off screen */
+    nsegs++;
+}
+
+static void build_segs(void)
+{
+    nsegs = 0;
+    float vx0 = rv.cx - CW * 0.5f / rv.zoom, vy0 = rv.cy - CH * 0.5f / rv.zoom;
+    float vx1 = rv.cx + CW * 0.5f / rv.zoom, vy1 = rv.cy + CH * 0.5f / rv.zoom;
+    float tol = 0.75f / rv.zoom; /* mm */
+    float tol2 = opt_lod ? tol * tol : -1.0f;
+    for (int i = 0; i < nstrokes; i++) {
+        Stroke *s = &strokes[i];
+        if (s->maxx < vx0 || s->minx > vx1 || s->maxy < vy0 || s->miny > vy1) continue;
+        Pt last = s->pts[0];
+        if (s->n == 1) { seg_push(last, last, s); continue; }
+        for (int k = 1; k < s->n; k++) {
+            Pt q = s->pts[k];
+            float dx = q.x - last.x, dy = q.y - last.y;
+            if (dx * dx + dy * dy < tol2 && k != s->n - 1) continue;
+            seg_push(last, q, s);
+            last = q;
+        }
+    }
+}
+
+#define BAND_H 32
+#define MAX_WORKERS 7
+
+static SDL_atomic_t band_next;
+static int band_count;
+static int pg_x0, pg_y0, pg_x1, pg_y1; /* page rectangle on screen, unclipped */
+static SDL_sem *sem_start, *sem_done;
+static int nworkers = -1;
+static uint32_t *job_buf; /* the buffer the bands are rendered into */
+
+static void render_band(int b)
+{
+    int y0 = b * BAND_H, y1 = y0 + BAND_H;
+    if (y1 > CH) y1 = CH;
+    fill_rect(job_buf, 0, y0, CW, y1, 0xff4a4a4a, y0, y1);                                  /* desk */
+    fill_rect(job_buf, pg_x0 + 4, pg_y0 + 4, pg_x1 + 4, pg_y1 + 4, 0xff3a3a3a, y0, y1);    /* shadow */
+    fill_rect(job_buf, pg_x0 - 1, pg_y0 - 1, pg_x1 + 1, pg_y1 + 1, 0xff202020, y0, y1);    /* edge */
+    fill_rect(job_buf, pg_x0, pg_y0, pg_x1, pg_y1, 0xffffffff, y0, y1);                    /* paper */
+
+    int cx0 = pg_x0 < 0 ? 0 : pg_x0, cx1 = pg_x1 > CW ? CW : pg_x1;
+    int cy0 = pg_y0 > y0 ? pg_y0 : y0, cy1 = pg_y1 < y1 ? pg_y1 : y1;
+    if (cx0 >= cx1 || cy0 >= cy1) return;
+    for (int i = 0; i < nsegs; i++)
+        if (segs[i].y1 > cy0 && segs[i].y0 < cy1) seg_raster(job_buf, &segs[i], cx0, cy0, cx1, cy1);
+}
+
+static void render_bands(void)
+{
+    for (;;) {
+        int b = SDL_AtomicAdd(&band_next, 1);
+        if (b >= band_count) break;
+        render_band(b);
+    }
+}
+
+static int worker_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        SDL_SemWait(sem_start);
+        render_bands();
+        SDL_SemPost(sem_done);
+    }
+    return 0;
+}
+
+static void workers_init(void)
+{
+    nworkers = SDL_GetCPUCount() - 1; /* the main thread renders too */
+    if (nworkers < 0) nworkers = 0;
+    if (nworkers > MAX_WORKERS) nworkers = MAX_WORKERS;
+    sem_start = SDL_CreateSemaphore(0);
+    sem_done = SDL_CreateSemaphore(0);
+    int made = 0;
+    for (int i = 0; i < nworkers; i++) {
+        SDL_Thread *t = SDL_CreateThread(worker_main, "render", NULL);
+        if (t) { SDL_DetachThread(t); made++; }
+    }
+    nworkers = made;
+}
+
+/* prepare a full render of view v into buf */
+static void render_setup(uint32_t *buf, View v)
+{
+    if (nworkers < 0) workers_init();
+    rv = v;
+    pg_x0 = (int)floorf(rv_sx(0)); pg_y0 = (int)floorf(rv_sy(0));
+    pg_x1 = (int)ceilf(rv_sx(PAGE_W_MM)); pg_y1 = (int)ceilf(rv_sy(PAGE_H_MM));
+    build_segs();
+    job_buf = buf;
+    band_count = (CH + BAND_H - 1) / BAND_H;
+    SDL_AtomicSet(&band_next, 0);
+}
+
+/* render view v into buf and wait until it is done */
+static void render_sync(uint32_t *buf, View v)
+{
+    render_setup(buf, v);
+    int use = nworkers;
+    if (opt_threads > 0 && opt_threads - 1 < use) use = opt_threads - 1;
+    for (int i = 0; i < use; i++) SDL_SemPost(sem_start);
+    render_bands();
+    for (int i = 0; i < use; i++) SDL_SemWait(sem_done);
+}
+
+/* re-render the canvas for the current view, and wait until it is done */
+static void redraw_all(void)
+{
+    render_sync(canvas, (View){ zoom, view_cx, view_cy });
+    shown = rv;
+    dirty_all();
+}
+
+/*
+ * Background re-render: the worker threads draw the current view into a
+ * second buffer while the main thread keeps the screen moving. When they
+ * finish, the two buffers swap places.
+ */
+static uint32_t *back;
+static int job_active, job_use, job_done;
+static View job_view;
+static int job_strokes, job_last_n; /* how much of the drawing existed when the job started */
+
+static void draw_segment(Pt a, Pt b, const Stroke *st);
+
+static void job_start(void)
+{
+    render_setup(back, (View){ zoom, view_cx, view_cy });
+    job_view = rv;
+    job_strokes = nstrokes;
+    job_last_n = nstrokes ? strokes[nstrokes - 1].n : 0;
+    job_use = nworkers;
+    job_done = 0;
+    job_active = 1;
+    for (int i = 0; i < job_use; i++) SDL_SemPost(sem_start);
+}
+
+/* returns 1 when the background render has finished and is now the canvas */
+static int job_poll(void)
+{
+    while (job_done < job_use && SDL_SemTryWait(sem_done) == 0) job_done++;
+    if (job_done < job_use) return 0;
+    uint32_t *t = canvas; canvas = back; back = t;
+    shown = job_view;
+    job_active = 0;
+    /* add whatever the pen drew while the job was running */
+    for (int i = job_strokes > 0 ? job_strokes - 1 : 0; i < nstrokes; i++) {
+        Stroke *s = &strokes[i];
+        int k0 = (i == job_strokes - 1) ? job_last_n : 0;
+        if (k0 > 0) draw_segment(s->pts[k0 - 1], s->pts[k0 - 1], s);
+        else if (s->n > 0) { draw_segment(s->pts[0], s->pts[0], s); k0 = 1; }
+        for (int k = k0; k < s->n; k++) draw_segment(s->pts[k - 1], s->pts[k], s);
+    }
+    dirty_all();
+    return 1;
+}
+
+/* wait for a running background render and throw its result away */
+static void job_drain(void)
+{
+    if (!job_active) return;
+    while (job_done < job_use) { SDL_SemWait(sem_done); job_done++; }
+    job_active = 0;
+}
+
+static void view_reset(void)
+{
+    float zx = W / PAGE_W_MM, zy = H / PAGE_H_MM;
+    zoom_fit = (zx < zy ? zx : zy) * 0.95f;
+    zoom = zoom_fit;
+    view_cx = PAGE_W_MM * 0.5f;
+    view_cy = PAGE_H_MM * 0.5f;
+}
+
+static void view_clamp(void)
+{
+    if (zoom < zoom_fit * 0.5f) zoom = zoom_fit * 0.5f;
+    if (zoom > 120.0f) zoom = 120.0f; /* here the 0.1 mm pen is 12 screen pixels wide */
+    if (view_cx < 0) view_cx = 0;
+    if (view_cy < 0) view_cy = 0;
+    if (view_cx > PAGE_W_MM) view_cx = PAGE_W_MM;
+    if (view_cy > PAGE_H_MM) view_cy = PAGE_H_MM;
+}
+
+/* ---------- pen ---------- */
+
+typedef struct {
+    float sx, sy;  /* screen position */
+    float p;       /* pressure 0..1 */
+    int in_range;  /* pen is near the tablet */
+    int touching;  /* pen tip is on the tablet */
+} Pen;
+
+static Pen pen;
+static Stroke *cur; /* stroke being drawn, or NULL */
+static float last_sx, last_sy;
+static int pen_block; /* ignore the pen until it is lifted (after picking a position in the overview) */
+
+/* the stroke in progress is complete: save it */
+static void stroke_finish(void)
+{
+    if (cur) page_append(cur);
+    cur = NULL;
+}
+
+/*
+ * Overview: pressing the left stick shows the whole page. Pressing the pen
+ * anywhere on it jumps there, back at the zoom that was in use, with the
+ * pressed spot in the middle of the screen. Pressing the stick again returns
+ * to where the view was.
+ */
+static int overview;
+static View ov_prev; /* the view before the overview was opened */
+
+static void overview_enter(void)
+{
+    ov_prev = (View){ zoom, view_cx, view_cy };
+    view_reset();
+    overview = 1;
+    stroke_finish();
+    if (pen.touching) pen_block = 1;
+}
+
+static void overview_cancel(void)
+{
+    zoom = ov_prev.zoom;
+    view_cx = ov_prev.cx;
+    view_cy = ov_prev.cy;
+    overview = 0;
+    if (pen.touching) pen_block = 1;
+}
+
+/*
+ * Eraser. It works like the pen: an eraser line is a stroke of its own that
+ * takes away the ink under it, so erasing looks and feels like painting with
+ * paper. It is a circle of a fixed size on the screen (zoom in for a finer
+ * eraser); the size it had on the page is stored with the line.
+ */
+#define ERASER_R_PX 8.0f
+static int tool_erase;   /* 0 = pen, 1 = eraser */
+
+/* pen sizes: the width of a line at full pressure, in mm on the A4 page */
+static const float pen_sizes[] = { 0.1f, 0.3f, 0.5f, 0.7f, 1.0f, 2.0f };
+#define PEN_SIZES ((int)(sizeof(pen_sizes) / sizeof(pen_sizes[0])))
+static int pen_size_i = 4;
+static int pen_fine;     /* 1 = fineliner: the pen ignores pressure and always draws its full width */
+
+static void tool_toggle(void)
+{
+    stroke_finish();
+    tool_erase = !tool_erase;
+    if (pen.touching) pen_block = 1; /* a pen that is down must be lifted before it does the other thing */
+}
+
+enum { MODE_LIBRARY, MODE_BOOK, MODE_DRAW, MODE_TITLE };
+static int mode = MODE_LIBRARY;
+
+static void kb_tap(float x, float y);
+static int ui_dirty = 1;
+
+/* called once per pen report */
+static void pen_sample(void)
+{
+    if (mode != MODE_DRAW) {
+        /* outside the drawing the pen only taps the keys of the title keyboard */
+        static int was_down;
+        if (mode == MODE_TITLE && pen.touching && !was_down) kb_tap(pen.sx, pen.sy);
+        was_down = pen.touching;
+        return;
+    }
+    if (pen_block) {
+        if (!pen.touching) pen_block = 0;
+        stroke_finish();
+        return;
+    }
+    if (overview) {
+        if (pen.touching) {
+            float x = sx_to_page(pen.sx), y = sy_to_page(pen.sy);
+            zoom = ov_prev.zoom;
+            view_cx = x;
+            view_cy = y;
+            view_clamp();
+            overview = 0;
+            pen_block = 1; /* this press picked the position; it must not also draw */
+        }
+        return;
+    }
+    if (pen.touching && pen.p > 0) {
+        Pt pt = { sx_to_page(pen.sx), sy_to_page(pen.sy), (pen_fine && !tool_erase) ? 1.0f : pen.p };
+        if (!cur) {
+            cur = stroke_begin();
+            if (tool_erase) cur->erase_r = ERASER_R_PX / zoom;
+            else cur->width = pen_sizes[pen_size_i];
+            stroke_add(cur, pt);
+            draw_segment(pt, pt, cur);
+        } else {
+            float dx = pen.sx - last_sx, dy = pen.sy - last_sy;
+            if (dx * dx + dy * dy < 0.25f) { /* moved less than half a pixel: keep the heaviest pressure */
+                Pt *lp = &cur->pts[cur->n - 1];
+                if (pt.p > lp->p) {
+                    lp->p = pt.p;
+                    stroke_grow_bbox(cur, *lp);
+                    draw_segment(*lp, *lp, cur);
+                }
+                return;
+            }
+            Pt prev = cur->pts[cur->n - 1];
+            stroke_add(cur, pt);
+            draw_segment(prev, pt, cur);
+        }
+        last_sx = pen.sx;
+        last_sy = pen.sy;
+    } else {
+        stroke_finish();
+    }
+}
+
+#ifdef __linux__
+static int pen_fd = -1;
+static int pen_xmax = 1, pen_ymax = 1, pen_pmax = 1;
+static int raw_x, raw_y, raw_p, raw_touch, raw_range;
+
+#define TESTBIT(arr, bit) ((arr[(bit) / 8] >> ((bit) % 8)) & 1)
+
+/* find any input device that reports pressure and a pen tool */
+static void pen_open(void)
+{
+    for (int i = 0; i < 32 && pen_fd < 0; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        unsigned char absb[(ABS_MAX + 8) / 8] = {0}, keyb[(KEY_MAX + 8) / 8] = {0};
+        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absb)), absb);
+        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keyb)), keyb);
+        if (TESTBIT(absb, ABS_PRESSURE) && TESTBIT(absb, ABS_X) && TESTBIT(keyb, BTN_TOOL_PEN)) {
+            struct input_absinfo ai;
+            char name[128] = "?";
+            ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+            if (ioctl(fd, EVIOCGABS(ABS_X), &ai) == 0 && ai.maximum > 0) pen_xmax = ai.maximum;
+            if (ioctl(fd, EVIOCGABS(ABS_Y), &ai) == 0 && ai.maximum > 0) pen_ymax = ai.maximum;
+            if (ioctl(fd, EVIOCGABS(ABS_PRESSURE), &ai) == 0 && ai.maximum > 0) pen_pmax = ai.maximum;
+            printf("pen: %s (%s) x 0..%d, y 0..%d, pressure 0..%d\n", name, path, pen_xmax, pen_ymax, pen_pmax);
+            fflush(stdout);
+            pen_fd = fd;
+            raw_touch = raw_range = raw_p = 0;
+        } else {
+            close(fd);
+        }
+    }
+}
+
+/*
+ * Map the tablet to the screen. The tablet is wider than the screen (16:10
+ * against 4:3), so only a centred 4:3 part of it is used: a circle drawn on
+ * the tablet stays a circle on the page.
+ */
+static void pen_map(void)
+{
+    float tw = (float)pen_xmax, th = (float)pen_ymax;
+    float use_w = th * (float)W / (float)H, use_h = th;
+    if (use_w > tw) { use_w = tw; use_h = tw * (float)H / (float)W; }
+    float nx = (raw_x - (tw - use_w) * 0.5f) / use_w;
+    float ny = (raw_y - (th - use_h) * 0.5f) / use_h;
+    if (nx < 0) nx = 0; else if (nx > 1) nx = 1;
+    if (ny < 0) ny = 0; else if (ny > 1) ny = 1;
+    pen.sx = nx * (W - 1);
+    pen.sy = ny * (H - 1);
+    pen.p = (float)raw_p / (float)pen_pmax;
+    if (pen.p > 1) pen.p = 1;
+    pen.in_range = raw_range || raw_touch;
+    pen.touching = raw_touch;
+}
+
+static void pen_poll(void)
+{
+    static Uint32 next_scan;
+    if (pen_fd < 0) {
+        Uint32 now = SDL_GetTicks();
+        if (SDL_TICKS_PASSED(now, next_scan)) { pen_open(); next_scan = now + 1000; }
+        if (pen_fd < 0) return;
+    }
+    struct input_event ev[64];
+    for (;;) {
+        ssize_t n = read(pen_fd, ev, sizeof(ev));
+        if (n < 0) {
+            if (errno == EAGAIN) break;
+            /* tablet unplugged */
+            printf("pen: disconnected\n");
+            fflush(stdout);
+            close(pen_fd);
+            pen_fd = -1;
+            pen.in_range = pen.touching = 0;
+            stroke_finish();
+            break;
+        }
+        if (n == 0) break;
+        int cnt = (int)(n / (ssize_t)sizeof(ev[0]));
+        for (int i = 0; i < cnt; i++) {
+            switch (ev[i].type) {
+            case EV_ABS:
+                if (ev[i].code == ABS_X) raw_x = ev[i].value;
+                else if (ev[i].code == ABS_Y) raw_y = ev[i].value;
+                else if (ev[i].code == ABS_PRESSURE) raw_p = ev[i].value;
+                break;
+            case EV_KEY:
+                if (ev[i].code == BTN_TOUCH) raw_touch = ev[i].value;
+                else if (ev[i].code == BTN_TOOL_PEN) raw_range = ev[i].value;
+                break;
+            case EV_SYN:
+                if (ev[i].code == SYN_REPORT) { pen_map(); pen_sample(); }
+                break;
+            }
+        }
+    }
+}
+#else
+static void pen_poll(void) {}
+#endif
+
+/* ---------- sticks ---------- */
+
+static SDL_GameController *pad;
+static SDL_Joystick *joy;
+
+static void pad_open(void)
+{
+    SDL_GameControllerAddMappingsFromFile("/usr/trimui/gamecontrollerdb.txt");
+    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+        if (SDL_IsGameController(i)) {
+            pad = SDL_GameControllerOpen(i);
+            if (pad) { printf("pad: %s\n", SDL_GameControllerName(pad)); break; }
+        }
+    }
+    if (!pad && SDL_NumJoysticks() > 0) {
+        joy = SDL_JoystickOpen(0);
+        if (joy) printf("joystick (unmapped): %s\n", SDL_JoystickName(joy));
+    }
+    if (!pad && !joy) printf("no controller found\n");
+    fflush(stdout);
+}
+
+static float axis(SDL_GameControllerAxis a, int raw_index)
+{
+    int v = 0;
+    if (pad) v = SDL_GameControllerGetAxis(pad, a);
+    else if (joy) v = SDL_JoystickGetAxis(joy, raw_index);
+    float f = v / 32767.0f;
+    const float dead = 0.18f;
+    if (f > -dead && f < dead) return 0;
+    f = (f > 0 ? f - dead : f + dead) / (1.0f - dead);
+    if (f > 1) f = 1;
+    if (f < -1) f = -1;
+    return f;
+}
+
+/* returns 1 if the view changed */
+static int sticks_update(float dt)
+{
+    float lx = axis(SDL_CONTROLLER_AXIS_LEFTX, 0), ly = axis(SDL_CONTROLLER_AXIS_LEFTY, 1);
+    float ry = axis(SDL_CONTROLLER_AXIS_RIGHTY, 4);
+    if (overview) return 0; /* the overview always shows the whole page */
+    if (lx == 0 && ly == 0 && ry == 0) return 0;
+
+    /* pan: the further the stick is pushed, the faster (up to 700 screen px per second) */
+    float speed = 700.0f * dt / zoom;
+    view_cx += lx * fabsf(lx) * speed;
+    view_cy += ly * fabsf(ly) * speed;
+    /* zoom: stick up zooms in, full deflection doubles the size in about 0.6 s */
+    if (ry != 0 && pen.in_range) {
+        /* the cursor is visible: zoom around it, so the spot under the pen stays under the pen */
+        float ax = sx_to_page(pen.sx), ay = sy_to_page(pen.sy);
+        zoom *= powf(2.0f, -ry * dt / 0.6f);
+        view_clamp(); /* limits the zoom */
+        view_cx = ax - (pen.sx - W * 0.5f) / zoom;
+        view_cy = ay - (pen.sy - H * 0.5f) / zoom;
+    } else {
+        zoom *= powf(2.0f, -ry * dt / 0.6f);
+    }
+    view_clamp();
+    return 1;
+}
+
+/* ---------- main ---------- */
+
+static volatile sig_atomic_t quit_flag;
+static void on_signal(int s) { (void)s; quit_flag = 1; }
+
+static int self_test(const char *out)
+{
+    /* render a few synthetic strokes and save the picture, for checking on a PC */
+    CW = W; CH = H;
+    canvas = malloc((size_t)W * H * 4);
+    view_reset();
+    for (int k = 0; k < 5; k++) {
+        Stroke *s = stroke_begin();
+        for (int i = 0; i <= 200; i++) {
+            float t = i / 200.0f;
+            Pt pt = { 30 + 150 * t, 40 + k * 45 + 18 * sinf(t * 9 + k), 0.02f + 0.98f * powf(sinf(t * 3.14159f), 2) };
+            stroke_add(s, pt);
+        }
+    }
+    Stroke *dot = stroke_begin();
+    stroke_add(dot, (Pt){ 105, 280, 1.0f });
+    redraw_all();
+    SDL_Surface *a = SDL_CreateRGBSurfaceWithFormatFrom(canvas, W, H, 32, W * 4, SDL_PIXELFORMAT_ARGB8888);
+    char name[512];
+    snprintf(name, sizeof(name), "%s_fit.bmp", out);
+    SDL_SaveBMP(a, name);
+    zoom = 14;
+    view_cx = 60;
+    view_cy = 50;
+    redraw_all();
+    snprintf(name, sizeof(name), "%s_zoom.bmp", out);
+    SDL_SaveBMP(a, name);
+    return 0;
+}
+
+/* time full redraws with synthetic drawings; runs without a screen */
+static int bench(void)
+{
+    canvas = malloc((size_t)W * H * 4);
+    view_reset();
+    srand(1);
+    int totals[] = { 300, 1000, 3000 };
+    for (int ti = 0; ti < 3; ti++) {
+        while (nstrokes < totals[ti]) {
+            Stroke *s = stroke_begin();
+            float x = 10 + (rand() % 1900) / 10.0f, y = 10 + (rand() % 2770) / 10.0f;
+            float dir = (rand() % 628) / 100.0f, turn = ((rand() % 200) - 100) / 4000.0f;
+            int n = 80 + rand() % 220; /* about 0.3 to 1.2 s of pen movement at 250 reports/s */
+            for (int i = 0; i < n; i++) {
+                float t = i / (float)(n - 1);
+                stroke_add(s, (Pt){ x, y, 0.05f + 0.95f * sinf(t * 3.14159f) });
+                dir += turn;
+                x += cosf(dir) * 0.25f;
+                y += sinf(dir) * 0.25f;
+                if (x < 0 || y < 0 || x > PAGE_W_MM || y > PAGE_H_MM) break;
+            }
+        }
+        int pts = 0;
+        for (int i = 0; i < nstrokes; i++) pts += strokes[i].n;
+        printf("%d strokes, %d points\n", nstrokes, pts);
+        float zooms[] = { 1, 3, 10 };
+        for (int zi = 0; zi < 3; zi++) {
+            zoom = zoom_fit * zooms[zi];
+            view_cx = PAGE_W_MM * 0.5f;
+            view_cy = PAGE_H_MM * 0.5f;
+            int cfg[3][2] = { {0, 1}, {1, 1}, {1, 0} };
+            const char *names[3] = { "no skipping, 1 core ", "skipping, 1 core    ", "skipping, all cores " };
+            for (int c = 0; c < 3; c++) {
+                opt_lod = cfg[c][0];
+                opt_threads = cfg[c][1];
+                redraw_all();
+                Uint64 t0 = SDL_GetPerformanceCounter();
+                for (int r = 0; r < 5; r++) redraw_all();
+                double ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency() / 5.0;
+                printf("  zoom x%-3g %s %7.1f ms  (%d segments)\n", zooms[zi], names[c], ms, nsegs);
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---------- library (books and pages) ---------- */
+
+
+static int *book_ids, nbooks;
+static int *book_pages;          /* number of pages in each book */
+static char (*book_titles)[TITLE_MAX]; /* "" = no title yet */
+static int *page_ids, npages;    /* pages of the open book */
+static SDL_Texture **thumbs;     /* small pictures of those pages */
+static char *thumb_done;
+static int cur_book, cur_page;   /* ids of the open book / page */
+static int sel_book, sel_page;   /* selected tile; one past the last item is the "+ new" tile */
+static int del_armed;            /* X was pressed once on the selected tile */
+static int moving;               /* the selected page is picked up and follows the arrows */
+
+static SDL_Renderer *ren;
+static SDL_Texture *tex;         /* the canvas on the graphics chip */
+static TTF_Font *font_big, *font_small;
+
+#define THUMB_W 150
+#define THUMB_H 212
+#define GRID_COLS 5
+#define GRID_ROWS 2
+#define CELL_W 184
+#define CELL_H 290
+#define GRID_X 52
+#define GRID_Y 100
+
+/* the library shows each book as a full-width row with its first pages */
+#define LIB_THUMBS 8   /* pages that fit in a row */
+#define LT_W 78
+#define LT_H 110
+#define ROW_H 130
+#define ROW_GAP 12
+#define ROW_X 40
+#define ROW_Y 96
+#define LIB_ROWS 4     /* rows on screen */
+typedef struct {
+    int ids[LIB_THUMBS], n;        /* the first pages of the book */
+    SDL_Texture *tex[LIB_THUMBS];
+    char done[LIB_THUMBS];
+} BookRow;
+static BookRow *rows;
+static int nrows;
+static int lib_top;    /* first row on screen */
+
+static void library_scan(void)
+{
+    for (int i = 0; i < nrows; i++)
+        for (int k = 0; k < LIB_THUMBS; k++)
+            if (rows[i].tex[k]) SDL_DestroyTexture(rows[i].tex[k]);
+    free(rows);
+    nbooks = scan_ids(data_dir, "book_", "", &book_ids);
+    free(book_pages);
+    book_pages = calloc((size_t)(nbooks ? nbooks : 1), sizeof(int));
+    free(book_titles);
+    book_titles = calloc((size_t)(nbooks ? nbooks : 1), TITLE_MAX);
+    for (int i = 0; i < nbooks; i++) title_load(book_ids[i], book_titles[i]);
+    rows = calloc((size_t)(nbooks ? nbooks : 1), sizeof(BookRow));
+    nrows = nbooks;
+    for (int i = 0; i < nbooks; i++) {
+        char dir[600];
+        int *tmp = NULL;
+        book_path(dir, sizeof(dir), book_ids[i]);
+        book_pages[i] = scan_ids(dir, "page_", ".mdp", &tmp);
+        rows[i].n = book_pages[i] < LIB_THUMBS ? book_pages[i] : LIB_THUMBS;
+        for (int k = 0; k < rows[i].n; k++) rows[i].ids[k] = tmp[k];
+        free(tmp);
+    }
+}
+
+/* make a small picture of a page */
+static SDL_Texture *thumb_render(int book, int page, int w, int h)
+{
+    static uint32_t buf[THUMB_W * THUMB_H]; /* large enough for both thumbnail sizes */
+    page_load(book, page);
+    int ocw = CW, och = CH;
+    CW = w;
+    CH = h;
+    min_radius_px = 0.45f;
+    render_sync(buf, (View){ w / PAGE_W_MM, PAGE_W_MM * 0.5f, PAGE_H_MM * 0.5f });
+    min_radius_px = 0;
+    CW = ocw;
+    CH = och;
+    strokes_clear();
+    SDL_Texture *t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (t) SDL_UpdateTexture(t, NULL, buf, w * 4);
+    return t;
+}
+
+/* library: make one missing page picture, rows on screen first; returns 1 if one was made */
+static int lib_thumb_make_next(void)
+{
+    for (int j = 0; j < nrows; j++) {
+        int i = (lib_top + j) % nrows;
+        for (int k = 0; k < rows[i].n; k++) {
+            if (rows[i].done[k]) continue;
+            rows[i].tex[k] = thumb_render(book_ids[i], rows[i].ids[k], LT_W, LT_H);
+            rows[i].done[k] = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void thumbs_free(void)
+{
+    for (int i = 0; i < npages; i++)
+        if (thumbs && thumbs[i]) SDL_DestroyTexture(thumbs[i]);
+    free(thumbs);
+    free(thumb_done);
+    thumbs = NULL;
+    thumb_done = NULL;
+}
+
+static void book_scan(void)
+{
+    char dir[600];
+    thumbs_free();
+    book_path(dir, sizeof(dir), cur_book);
+    npages = scan_ids(dir, "page_", ".mdp", &page_ids);
+    thumbs = calloc((size_t)(npages ? npages : 1), sizeof(SDL_Texture *));
+    thumb_done = calloc((size_t)(npages ? npages : 1), 1);
+}
+
+/* make the small picture of one page; returns 1 if one was made */
+static int thumb_make_next(void)
+{
+    for (int i = 0; i < npages; i++) {
+        if (thumb_done[i]) continue;
+        thumbs[i] = thumb_render(cur_book, page_ids[i], THUMB_W, THUMB_H);
+        thumb_done[i] = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static void page_open(int page)
+{
+    cur_page = page;
+    page_load(cur_book, cur_page);
+    page_open_append(cur_book, cur_page);
+    printf("open book %d page %d: %d strokes\n", cur_book, cur_page, nstrokes);
+    fflush(stdout);
+    overview = 0;
+    cur = NULL;
+    tool_erase = 0; /* a page always opens with the pen */
+    pen_block = pen.touching;
+    view_reset();
+    redraw_all();
+    mode = MODE_DRAW;
+}
+
+/* leave the drawing; everything is already saved except a stroke in progress */
+static void page_leave(void)
+{
+    stroke_finish();
+    job_drain();
+    page_close();
+    printf("close book %d page %d: %d strokes\n", cur_book, cur_page, nstrokes);
+    fflush(stdout);
+    strokes_clear();
+    book_scan();
+    for (int i = 0; i < npages; i++)
+        if (page_ids[i] == cur_page) sel_page = i;
+    mode = MODE_BOOK;
+    del_armed = 0;
+    ui_dirty = 1;
+}
+
+static void book_open(int book)
+{
+    cur_book = book;
+    book_scan();
+    sel_page = 0;
+    mode = MODE_BOOK;
+}
+
+/*
+ * Move the page at position `from` to position `to`; the pages in between
+ * shift by one. A page's place in the book is its file number, so this
+ * swaps file names, one neighbour at a time. The spare name used during a
+ * swap is a new page number, so if power is lost half way the page is
+ * still there, at the end of the book.
+ */
+static void page_move(int from, int to)
+{
+    while (from != to) {
+        int next = from + (to > from ? 1 : -1);
+        char a[640], b[640], spare[640];
+        page_path(a, sizeof(a), cur_book, page_ids[from]);
+        page_path(b, sizeof(b), cur_book, page_ids[next]);
+        page_path(spare, sizeof(spare), cur_book, page_ids[npages - 1] + 1);
+        if (rename(a, spare) != 0) { printf("move %s: %s\n", a, strerror(errno)); return; }
+        if (rename(b, a) != 0) { printf("move %s: %s\n", b, strerror(errno)); rename(spare, a); return; }
+        if (rename(spare, b) != 0) { printf("move %s: %s\n", spare, strerror(errno)); return; }
+        SDL_Texture *t = thumbs[from]; thumbs[from] = thumbs[next]; thumbs[next] = t;
+        char d = thumb_done[from]; thumb_done[from] = thumb_done[next]; thumb_done[next] = d;
+        from = next;
+    }
+    sel_page = to;
+}
+
+/* a button while a page is picked up */
+static void move_button(int b)
+{
+    int to = sel_page;
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  to = sel_page - 1; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: to = sel_page + 1; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (sel_page >= GRID_COLS) to = sel_page - GRID_COLS; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+        if (sel_page / GRID_COLS < (npages - 1) / GRID_COLS) to = sel_page + GRID_COLS;
+        break;
+    case SDL_CONTROLLER_BUTTON_A:
+    case SDL_CONTROLLER_BUTTON_B:
+    case SDL_CONTROLLER_BUTTON_Y:
+        moving = 0; /* put it down; it is already saved where it is */
+        printf("book %d: page put down at place %d\n", cur_book, sel_page + 1);
+        break;
+    default: break;
+    }
+    if (to < 0) to = 0;
+    if (to > npages - 1) to = npages - 1;
+    if (to != sel_page) page_move(sel_page, to);
+    fflush(stdout);
+}
+
+/* ---------- book title editor ---------- */
+
+#define TITLE_LINE_W 166 /* width of the title column in a library row */
+
+static const char *book_name(int i, char *tmp, size_t n)
+{
+    if (book_titles[i][0]) return book_titles[i];
+    snprintf(tmp, n, "Book %d", i + 1);
+    return tmp;
+}
+
+static int text_w(TTF_Font *f, const char *t)
+{
+    int w = 0, h = 0;
+    if (!f || !t[0]) return 0;
+    TTF_SizeUTF8(f, t, &w, &h);
+    return w;
+}
+
+/* split a title into the two lines of a library row; returns 0 if it does not fit */
+static int title_wrap(const char *t, char l1[TITLE_MAX], char l2[TITLE_MAX])
+{
+    int len = (int)strlen(t), fit = len;
+    strcpy(l1, t);
+    l2[0] = 0;
+    while (fit > 0 && text_w(font_small, l1) > TITLE_LINE_W) l1[--fit] = 0;
+    if (fit == len) return 1;
+    int brk = fit; /* break at the last space that still fits, else in the middle of the word */
+    for (int i = fit; i > 0; i--)
+        if (t[i] == ' ') { brk = i; break; }
+    l1[brk] = 0;
+    strcpy(l2, t + brk + (t[brk] == ' '));
+    int ok = 1;
+    for (int n = (int)strlen(l2); n > 0 && text_w(font_small, l2) > TITLE_LINE_W; ok = 0) l2[--n] = 0;
+    return ok;
+}
+
+/* the on-screen keyboard: four rows of ten keys and a row of four wide ones */
+static const char *kb_rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm,.!" };
+static const char *kb_wide[4] = { "Shift", "Space", "Delete", "Done" };
+static int kb_r = 1, kb_c, kb_shift;
+static char title_buf[TITLE_MAX];
+#define KB_X 52
+#define KB_Y 300
+#define KB_STEP_X 92
+#define KB_STEP_Y 72
+
+static SDL_Rect kb_rect(int r, int c)
+{
+    SDL_Rect q = { KB_X + c * KB_STEP_X, KB_Y + r * KB_STEP_Y, KB_STEP_X - 6, KB_STEP_Y - 6 };
+    if (r == 4) { q.x = KB_X + c * 230; q.w = 224; }
+    return q;
+}
+
+static void title_open(void)
+{
+    snprintf(title_buf, sizeof(title_buf), "%s", book_titles[sel_book]);
+    kb_r = 1;
+    kb_c = 0;
+    kb_shift = !title_buf[0]; /* a new title starts with a capital */
+    mode = MODE_TITLE;
+}
+
+static void title_done(void)
+{
+    int n = (int)strlen(title_buf);
+    while (n > 0 && title_buf[n - 1] == ' ') title_buf[--n] = 0;
+    title_save(book_ids[sel_book], title_buf);
+    printf("book %d title: \"%s\"\n", book_ids[sel_book], title_buf);
+    fflush(stdout);
+    library_scan();
+    mode = MODE_LIBRARY;
+}
+
+static void title_type(char ch)
+{
+    char l1[TITLE_MAX], l2[TITLE_MAX];
+    int n = (int)strlen(title_buf);
+    if (n >= TITLE_MAX - 1) return;
+    if (ch == ' ' && (n == 0 || title_buf[n - 1] == ' ')) return;
+    title_buf[n] = ch;
+    title_buf[n + 1] = 0;
+    if (!title_wrap(title_buf, l1, l2)) title_buf[n] = 0; /* no room left on the two lines */
+}
+
+static void kb_press(int r, int c)
+{
+    int n = (int)strlen(title_buf);
+    if (r < 4) {
+        char ch = kb_rows[r][c];
+        if (kb_shift) ch = (char)toupper((unsigned char)ch);
+        title_type(ch);
+        kb_shift = 0; /* Shift is for one letter */
+    } else if (c == 0) kb_shift = !kb_shift;
+    else if (c == 1) title_type(' ');
+    else if (c == 2) { if (n > 0) title_buf[n - 1] = 0; }
+    else title_done();
+}
+
+/* the pen touched the screen at x, y */
+static void kb_tap(float x, float y)
+{
+    for (int r = 0; r < 5; r++)
+        for (int c = 0; c < (r < 4 ? 10 : 4); c++) {
+            SDL_Rect q = kb_rect(r, c);
+            if (x >= q.x && x < q.x + q.w && y >= q.y && y < q.y + q.h) {
+                kb_r = r;
+                kb_c = c;
+                kb_press(r, c);
+                ui_dirty = 1;
+                return;
+            }
+        }
+}
+
+static void title_button(int b)
+{
+    int n = (int)strlen(title_buf);
+    int cols = kb_r < 4 ? 10 : 4;
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  if (kb_c > 0) kb_c--; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: if (kb_c < cols - 1) kb_c++; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:
+        if (kb_r == 4) { kb_r = 3; kb_c = kb_c * 10 / 4 + 1; }
+        else if (kb_r > 0) kb_r--;
+        break;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+        if (kb_r == 3) { kb_r = 4; kb_c = kb_c * 4 / 10; }
+        else if (kb_r < 3) kb_r++;
+        break;
+    case SDL_CONTROLLER_BUTTON_A: kb_press(kb_r, kb_c); break;
+    case SDL_CONTROLLER_BUTTON_B: if (n > 0) title_buf[n - 1] = 0; break;
+    case SDL_CONTROLLER_BUTTON_Y:
+    case SDL_CONTROLLER_BUTTON_START: title_done(); break;
+    default: break;
+    }
+}
+
+/* a controller button in the library or in a book */
+static void ui_button(int b)
+{
+    if (moving) { ui_dirty = 1; move_button(b); return; }
+
+    int in_book = (mode == MODE_BOOK);
+    int count = in_book ? npages : nbooks;
+    int *sel = in_book ? &sel_page : &sel_book;
+    int was_armed = del_armed;
+    del_armed = 0; /* anything but a second X cancels a delete */
+    ui_dirty = 1;
+
+    if (!in_book) { /* the library is a list: one book per row */
+        if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) { if (sel_book > 0) sel_book--; return; }
+        if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { if (sel_book < nbooks) sel_book++; return; }
+        if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) return;
+        if (b == SDL_CONTROLLER_BUTTON_Y) { if (sel_book < nbooks) title_open(); return; }
+    }
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  if (*sel > 0) (*sel)--; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: if (*sel < count) (*sel)++; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (*sel >= GRID_COLS) *sel -= GRID_COLS; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+        if (*sel + GRID_COLS <= count) *sel += GRID_COLS;
+        else if (*sel / GRID_COLS < count / GRID_COLS) *sel = count;
+        break;
+    case SDL_CONTROLLER_BUTTON_A:
+        if (!in_book) {
+            if (sel_book == nbooks) { /* new, empty book: it appears in the list, selected */
+                char dir[600];
+                int id = nbooks ? book_ids[nbooks - 1] + 1 : 1;
+                mkdir(data_dir, 0755);
+                book_path(dir, sizeof(dir), id);
+                if (mkdir(dir, 0755) != 0) { printf("mkdir %s: %s\n", dir, strerror(errno)); break; }
+                library_scan();
+                for (int i = 0; i < nbooks; i++)
+                    if (book_ids[i] == id) sel_book = i;
+            } else {
+                book_open(book_ids[sel_book]);
+            }
+        } else {
+            if (sel_page == npages) { /* new, empty page: it appears in the list, selected */
+                int id = npages ? page_ids[npages - 1] + 1 : 1;
+                if (page_create(cur_book, id)) {
+                    book_scan();
+                    for (int i = 0; i < npages; i++)
+                        if (page_ids[i] == id) sel_page = i;
+                }
+            } else {
+                page_open(page_ids[sel_page]);
+            }
+        }
+        break;
+    case SDL_CONTROLLER_BUTTON_B:
+        if (in_book) {
+            thumbs_free();
+            npages = 0;
+            library_scan();
+            for (int i = 0; i < nbooks; i++)
+                if (book_ids[i] == cur_book) sel_book = i;
+            mode = MODE_LIBRARY;
+        }
+        break;
+    case SDL_CONTROLLER_BUTTON_X:
+        if (*sel >= count) break; /* the "+ new" tile cannot be deleted */
+        if (!was_armed) { del_armed = 1; break; }
+        if (in_book) {
+            char path[640];
+            page_path(path, sizeof(path), cur_book, page_ids[sel_page]);
+            if (unlink(path) != 0) printf("delete %s: %s\n", path, strerror(errno));
+            book_scan();
+            if (sel_page > npages) sel_page = npages;
+        } else {
+            book_delete(book_ids[sel_book]);
+            library_scan();
+            if (sel_book > nbooks) sel_book = nbooks;
+        }
+        break;
+    case SDL_CONTROLLER_BUTTON_Y: /* pick up the selected page to move it */
+        if (in_book && sel_page < npages && npages > 1) moving = 1;
+        break;
+    default: break;
+    }
+    fflush(stdout);
+}
+
+static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c)
+{
+    if (!f || !str[0]) return;
+    SDL_Surface *sf = TTF_RenderUTF8_Blended(f, str, c);
+    if (!sf) return;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(ren, sf);
+    SDL_Rect r = { x, y, sf->w, sf->h };
+    if (align == 1) r.x = x - sf->w / 2;
+    if (align == 2) r.x = x - sf->w;
+    SDL_FreeSurface(sf);
+    if (!t) return;
+    SDL_RenderCopy(ren, t, NULL, &r);
+    SDL_DestroyTexture(t);
+}
+
+static void box(int x, int y, int w, int h, int r, int g, int b)
+{
+    SDL_Rect q = { x, y, w, h };
+    SDL_SetRenderDrawColor(ren, (Uint8)r, (Uint8)g, (Uint8)b, 255);
+    SDL_RenderFillRect(ren, &q);
+}
+
+/* a filled box with rounded corners */
+static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b)
+{
+    SDL_SetRenderDrawColor(ren, (Uint8)r, (Uint8)g, (Uint8)b, 255);
+    for (int i = 0; i < h; i++) {
+        int dy = i < rad ? rad - i : (i >= h - rad ? i - (h - rad - 1) : 0);
+        int in = dy > 0 ? rad - (int)lroundf(sqrtf((float)(rad * rad - dy * dy))) : 0;
+        SDL_RenderDrawLine(ren, x + in, y + i, x + w - 1 - in, y + i);
+    }
+}
+
+/* the library: one black row per book with its title, page count and first pages */
+static void lib_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 };
+    char buf[96];
+
+    SDL_SetRenderDrawColor(ren, 0x2b, 0x2b, 0x2b, 255);
+    SDL_RenderClear(ren);
+    text(font_big, "Library", ROW_X + 4, 34, 0, white);
+    snprintf(buf, sizeof(buf), "%d book%s", nbooks, nbooks == 1 ? "" : "s");
+    text(font_small, buf, W - ROW_X - 4, 44, 2, grey);
+
+    if (sel_book < lib_top) lib_top = sel_book;
+    if (sel_book >= lib_top + LIB_ROWS) lib_top = sel_book - LIB_ROWS + 1;
+
+    for (int i = lib_top; i <= nbooks && i < lib_top + LIB_ROWS; i++) {
+        int x = ROW_X, y = ROW_Y + (i - lib_top) * (ROW_H + ROW_GAP), w = W - 2 * ROW_X;
+        int armed = (i == sel_book && del_armed);
+        if (i == sel_book) {
+            if (armed) rbox(x - 5, y - 5, w + 10, ROW_H + 10, 19, 230, 40, 40);
+            else rbox(x - 5, y - 5, w + 10, ROW_H + 10, 19, 255, 170, 0);
+        }
+        rbox(x, y, w, ROW_H, 14, 0, 0, 0);
+        if (i == nbooks) { /* the "+ new" row */
+            box(x + 30, y + ROW_H / 2 - 3, 40, 6, 170, 170, 170);
+            box(x + 47, y + ROW_H / 2 - 20, 6, 40, 170, 170, 170);
+            text(font_small, "New book", x + 92, y + ROW_H / 2 - 14, 0, grey);
+            continue;
+        }
+        /* title (room for two lines) and page count */
+        char l1[TITLE_MAX], l2[TITLE_MAX];
+        title_wrap(book_name(i, buf, sizeof(buf)), l1, l2);
+        text(font_small, l1, x + 24, y + 14, 0, white);
+        text(font_small, l2, x + 24, y + 42, 0, white);
+        snprintf(buf, sizeof(buf), "%d page%s", book_pages[i], book_pages[i] == 1 ? "" : "s");
+        text(font_small, buf, x + 24, y + ROW_H - 42, 0, grey);
+        /* the pages, from page 1, as many as fit */
+        for (int k = 0; k < rows[i].n; k++) {
+            int tx = x + 200 + k * (LT_W + 12), ty = y + (ROW_H - LT_H) / 2;
+            box(tx, ty, LT_W, LT_H, 255, 255, 255);
+            if (rows[i].tex[k]) {
+                SDL_Rect q = { tx, ty, LT_W, LT_H };
+                SDL_RenderCopy(ren, rows[i].tex[k], NULL, &q);
+            }
+        }
+        if (armed) {
+            rbox(x + 8, y + 8, 184, ROW_H - 16, 8, 230, 40, 40); /* covers the title and page count */
+            text(font_small, "Delete?", x + 98, y + ROW_H / 2 - 32, 1, white);
+            text(font_small, "X again", x + 98, y + ROW_H / 2 + 2, 1, white);
+        }
+    }
+    if (nbooks == 0)
+        text(font_small, "No books yet. Press A to make one.", ROW_X + 24, ROW_Y + ROW_H + 30, 0, grey);
+
+    const char *hint = "Up / down move      A open / add      Y title      X delete      MENU quit";
+    if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
+    text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 } : grey);
+}
+
+static void title_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 };
+    char label[16];
+
+    SDL_SetRenderDrawColor(ren, 0x2b, 0x2b, 0x2b, 255);
+    SDL_RenderClear(ren);
+    text(font_big, "Book title", KB_X, 34, 0, white);
+
+    /* the title so far, with a cursor bar after it */
+    rbox(KB_X, 120, 914, 110, 14, 0, 0, 0);
+    text(font_big, title_buf, KB_X + 28, 154, 0, white);
+    box(KB_X + 28 + text_w(font_big, title_buf) + 3, 152, 3, 44, 255, 170, 0);
+
+    for (int r = 0; r < 5; r++)
+        for (int c = 0; c < (r < 4 ? 10 : 4); c++) {
+            SDL_Rect q = kb_rect(r, c);
+            int on = (r == 4 && c == 0 && kb_shift);
+            if (r == kb_r && c == kb_c) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 255, 170, 0);
+            if (on) rbox(q.x, q.y, q.w, q.h, 9, 235, 235, 235);
+            else rbox(q.x, q.y, q.w, q.h, 9, 0, 0, 0);
+            if (r < 4) {
+                label[0] = kb_shift ? (char)toupper((unsigned char)kb_rows[r][c]) : kb_rows[r][c];
+                label[1] = 0;
+            } else {
+                snprintf(label, sizeof(label), "%s", kb_wide[c]);
+            }
+            text(font_small, label, q.x + q.w / 2, q.y + q.h / 2 - 14, 1, on ? (SDL_Color){ 0, 0, 0, 255 } : white);
+        }
+
+    if (pen.in_range) { /* show where the pen is, for tapping the keys */
+        int ix = (int)lroundf(pen.sx), iy = (int)lroundf(pen.sy);
+        SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
+        SDL_RenderDrawLine(ren, ix - 14, iy, ix + 14, iy);
+        SDL_RenderDrawLine(ren, ix, iy - 14, ix, iy + 14);
+    }
+    text(font_small, "Arrows + A type, or tap keys with the pen      B delete      Y done", W / 2, H - 46, 1, grey);
+}
+
+static void ui_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 }, dark = { 40, 40, 40, 255 };
+    if (mode == MODE_LIBRARY) { lib_draw(); return; }
+    if (mode == MODE_TITLE) { title_draw(); return; }
+    int in_book = (mode == MODE_BOOK);
+    int count = in_book ? npages : nbooks;
+    int sel = in_book ? sel_page : sel_book;
+    char buf[96];
+
+    SDL_SetRenderDrawColor(ren, 0x2b, 0x2b, 0x2b, 255);
+    SDL_RenderClear(ren);
+
+    if (in_book) {
+        int pos = 1;
+        for (int i = 0; i < nbooks; i++)
+            if (book_ids[i] == cur_book) pos = i + 1;
+        char tmp[32];
+        snprintf(buf, sizeof(buf), "%s", book_name(pos - 1, tmp, sizeof(tmp)));
+    } else {
+        snprintf(buf, sizeof(buf), "Library");
+    }
+    text(font_big, buf, GRID_X + 17, 34, 0, white);
+    snprintf(buf, sizeof(buf), in_book ? "%d page%s" : "%d book%s", count, count == 1 ? "" : "s");
+    text(font_small, buf, W - GRID_X - 17, 44, 2, grey);
+
+    /* keep the selected row on screen */
+    static int top_row[2];
+    int *top = &top_row[in_book];
+    int row = sel / GRID_COLS;
+    if (row < *top) *top = row;
+    if (row >= *top + GRID_ROWS) *top = row - GRID_ROWS + 1;
+
+    for (int i = *top * GRID_COLS; i <= count && i < (*top + GRID_ROWS) * GRID_COLS; i++) {
+        int cx = GRID_X + (i % GRID_COLS) * CELL_W, cy = GRID_Y + (i / GRID_COLS - *top) * CELL_H;
+        int tx = cx + (CELL_W - THUMB_W) / 2, ty = cy + 12;
+        int armed = (i == sel && del_armed);
+
+        if (i == sel) { /* selection frame; red while a delete waits for confirmation */
+            if (armed) box(tx - 6, ty - 6, THUMB_W + 12, THUMB_H + 12, 230, 40, 40);
+            else if (moving) box(tx - 10, ty - 10, THUMB_W + 20, THUMB_H + 20, 60, 150, 255);
+            else box(tx - 6, ty - 6, THUMB_W + 12, THUMB_H + 12, 255, 170, 0);
+        }
+        if (i == count) { /* the "+ new" tile */
+            box(tx, ty, THUMB_W, THUMB_H, 0x3c, 0x3c, 0x3c);
+            box(tx + THUMB_W / 2 - 26, ty + THUMB_H / 2 - 3, 52, 6, 170, 170, 170);
+            box(tx + THUMB_W / 2 - 3, ty + THUMB_H / 2 - 26, 6, 52, 170, 170, 170);
+            text(font_small, in_book ? "New page" : "New book", tx + THUMB_W / 2, ty + THUMB_H + 12, 1, grey);
+        } else if (in_book) {
+            box(tx, ty, THUMB_W, THUMB_H, 255, 255, 255);
+            if (thumbs[i]) {
+                SDL_Rect q = { tx, ty, THUMB_W, THUMB_H };
+                SDL_RenderCopy(ren, thumbs[i], NULL, &q);
+            }
+            snprintf(buf, sizeof(buf), "%d", i + 1);
+            text(font_small, buf, tx + THUMB_W / 2, ty + THUMB_H + 12, 1, white);
+        } else {
+            box(tx, ty, THUMB_W, THUMB_H, 58, 88, 150);        /* cover */
+            box(tx, ty, 16, THUMB_H, 38, 60, 108);             /* spine */
+            box(tx + 30, ty + 40, THUMB_W - 44, 58, 240, 240, 235); /* label */
+            snprintf(buf, sizeof(buf), "Book %d", i + 1);
+            text(font_small, buf, tx + 30 + (THUMB_W - 44) / 2, ty + 54, 1, dark);
+            snprintf(buf, sizeof(buf), "%d page%s", book_pages[i], book_pages[i] == 1 ? "" : "s");
+            text(font_small, buf, tx + THUMB_W / 2, ty + THUMB_H + 12, 1, white);
+        }
+        if (i == sel && moving) {
+            box(tx, ty + THUMB_H / 2 - 18, THUMB_W, 36, 60, 150, 255);
+            text(font_small, "Moving", tx + THUMB_W / 2, ty + THUMB_H / 2 - 14, 1, white);
+        }
+        if (armed) {
+            box(tx, ty + THUMB_H / 2 - 34, THUMB_W, 68, 230, 40, 40);
+            text(font_small, "Delete?", tx + THUMB_W / 2, ty + THUMB_H / 2 - 30, 1, white);
+            text(font_small, "X again", tx + THUMB_W / 2, ty + THUMB_H / 2 + 2, 1, white);
+        }
+    }
+
+    if (count == 0)
+        text(font_small, in_book ? "This book has no pages yet. Press A to add one."
+                                 : "No books yet. Press A to make one.", GRID_X + CELL_W + 17, GRID_Y + 100, 0, grey);
+
+    const char *hint = in_book ? "Arrows move    A open / add    B back    X delete    Y move page    MENU quit"
+                               : "Arrows move      A open / add      X delete      MENU quit";
+    if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
+    if (moving) hint = "Arrows move the page.  A or Y puts it down.";
+    text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
+                                           : moving ? (SDL_Color){ 130, 190, 255, 255 } : grey);
+}
+
+/* ---------- test script (development only) ---------- */
+
+/*
+ * MANGADRAW_KEYS is a string of commands run one per frame:
+ *   U D L R A B X Y  buttons     E  pen/eraser     Z  rub the eraser down the page     S  draw a synthetic stroke     .  wait
+ * MANGADRAW_SHOT is a file prefix; a screenshot is saved after each command.
+ */
+static const char *script, *shot_prefix;
+static int script_pos, shot_no, shot_pending;
+
+static void present(void)
+{
+    if (shot_pending && shot_prefix) {
+        char name[600];
+        SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, W, H, 24, SDL_PIXELFORMAT_BGR24);
+        if (sf && SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_BGR24, sf->pixels, sf->pitch) == 0) {
+            snprintf(name, sizeof(name), "%s_%02d_%c.bmp", shot_prefix, shot_no, script[script_pos - 1]);
+            SDL_SaveBMP(sf, name);
+        }
+        SDL_FreeSurface(sf);
+        shot_no++;
+        shot_pending = 0;
+    }
+    SDL_RenderPresent(ren);
+}
+
+/* ---------- drawing screen ---------- */
+
+static int need_present = 1;
+static int startup_frames;
+static float shown_sx = -1, shown_sy = -1;
+static int shown_range;
+
+/*
+ * The tool icon at the top of the screen: a rounded square, white with a
+ * black pen line while painting, black with a white eraser while erasing.
+ */
+#define ICON_N 52
+static SDL_Texture *icon_tex[4]; /* pen, eraser, a blank one for the pen size, fineliner */
+
+static float cov(float d) { float c = 0.5f - d; return c < 0 ? 0 : c > 1 ? 1 : c; }
+
+static void icons_make(void)
+{
+    static uint32_t px[ICON_N * ICON_N];
+    for (int t = 0; t < 4; t++) {
+        for (int y = 0; y < ICON_N; y++)
+            for (int x = 0; x < ICON_N; x++) {
+                float fx = x + 0.5f - ICON_N * 0.5f, fy = y + 0.5f - ICON_N * 0.5f;
+                /* distance to the edge of the rounded square (negative inside) */
+                float h = ICON_N * 0.5f - 1, rr = 11;
+                float qx = fabsf(fx) - (h - rr), qy = fabsf(fy) - (h - rr);
+                float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+                float d = sqrtf(ox * ox + oy * oy) + (qx > qy ? (qx < 0 ? qx : 0) : (qy < 0 ? qy : 0)) - rr;
+                float alpha = cov(d);
+                float ink; /* how much of the "other" colour this pixel has */
+                if (t == 2) {
+                    ink = 0;
+                } else if (t == 0 || t == 3) {
+                    /* fineliner: an even, straight line. pen: a line from thick to thin, bottom left to top right */
+                    float ax = -11, ay = 11, bx = 12, by = -12, ra = t == 3 ? 2.0f : 4.2f, rb = t == 3 ? 2.0f : 0.9f;
+                    float dx = bx - ax, dy = by - ay;
+                    float u = ((fx - ax) * dx + (fy - ay) * dy) / (dx * dx + dy * dy);
+                    if (u < 0) u = 0; else if (u > 1) u = 1;
+                    float ex = fx - ax - u * dx, ey = fy - ay - u * dy;
+                    ink = cov(sqrtf(ex * ex + ey * ey) - (ra + u * (rb - ra)));
+                } else {
+                    /* eraser: a slanted block, one half solid, one half outlined */
+                    float lx = (fx - fy) * 0.70710678f, ly = (fx + fy) * 0.70710678f;
+                    float bx = fabsf(lx) - 11, by = fabsf(ly) - 5;
+                    float mx = bx > 0 ? bx : 0, my = by > 0 ? by : 0;
+                    float bd = sqrtf(mx * mx + my * my) + (bx > by ? (bx < 0 ? bx : 0) : (by < 0 ? by : 0)) - 2.5f;
+                    float outline = cov(fabsf(bd + 1.0f) - 1.0f);
+                    float solid = cov(bd) * cov(lx + 2.0f);
+                    ink = outline > solid ? outline : solid;
+                }
+                float border = cov(-(d + 2.2f)); /* a rim in the other colour so the icon shows on any background */
+                if (border > ink) ink = border;
+                float base = t != 1 ? 255.0f : 0.0f, other = 255.0f - base;
+                uint32_t v = (uint32_t)(base + (other - base) * ink + 0.5f);
+                px[y * ICON_N + x] = ((uint32_t)(alpha * 255.0f + 0.5f) << 24) | (v << 16) | (v << 8) | v;
+            }
+        icon_tex[t] = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, ICON_N, ICON_N);
+        if (!icon_tex[t]) return;
+        SDL_UpdateTexture(icon_tex[t], NULL, px, ICON_N * 4);
+        SDL_SetTextureBlendMode(icon_tex[t], SDL_BLENDMODE_BLEND);
+    }
+}
+
+static void draw_frame(float dt)
+{
+    if (sticks_update(dt)) need_present = 1;
+    pen_poll();
+
+    /* keep a sharp picture coming whenever the view is ahead of the canvas */
+    if (job_active && job_poll()) need_present = 1;
+    if (!job_active && (zoom != shown.zoom || view_cx != shown.cx || view_cy != shown.cy)) {
+        if (nworkers > 0) job_start();
+        else redraw_all();
+    }
+    if (zoom != shown.zoom || view_cx != shown.cx || view_cy != shown.cy) need_present = 1;
+
+    if (dirty_x1 > dirty_x0 && dirty_y1 > dirty_y0) {
+        SDL_Rect r = { dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0 };
+        SDL_UpdateTexture(tex, &r, canvas + (size_t)r.y * CW + r.x, CW * 4);
+        need_present = 1;
+    }
+    dirty_reset(); /* only after the upload, so a full redraw is never skipped */
+    if (pen.in_range != shown_range || pen.sx != shown_sx || pen.sy != shown_sy) need_present = 1;
+
+    if (startup_frames > 0) { startup_frames--; need_present = 1; }
+
+    if (!need_present) { SDL_Delay(4); return; }
+
+    if (zoom == shown.zoom && view_cx == shown.cx && view_cy == shown.cy) {
+        SDL_Rect src = { margin, margin, W, H }; /* the middle of the canvas is the screen */
+        SDL_RenderCopy(ren, tex, &src, NULL);
+    } else {
+        /* the view has moved on: show the existing picture shifted and
+           scaled to where it belongs now, over a blank desk and page */
+        SDL_SetRenderDrawColor(ren, 0x4a, 0x4a, 0x4a, 255);
+        SDL_RenderClear(ren);
+        SDL_FRect pr = { page_to_sx(0), page_to_sy(0), PAGE_W_MM * zoom, PAGE_H_MM * zoom };
+        SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+        SDL_RenderFillRectF(ren, &pr);
+        float k = zoom / shown.zoom;
+        SDL_FRect dst = {
+            (shown.cx - CW * 0.5f / shown.zoom - view_cx) * zoom + W * 0.5f,
+            (shown.cy - CH * 0.5f / shown.zoom - view_cy) * zoom + H * 0.5f,
+            CW * k, CH * k
+        };
+        SDL_RenderCopyF(ren, tex, NULL, &dst);
+    }
+    if (pen.in_range) {
+        /* cursor: a circle the size of the brush at full pressure, plus
+           four cross lines from the circle's edge to the screen borders,
+           so the spot being drawn on stays uncovered */
+        float cx = pen.sx, cy = pen.sy;
+        float r = tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom;
+        SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
+        int seg = (int)(r * 0.8f) + 12;
+        if (seg > 96) seg = 96;
+        SDL_Point ring[97];
+        for (int i = 0; i <= seg; i++) {
+            float a = i * (6.2831853f / seg);
+            ring[i].x = (int)lroundf(cx + cosf(a) * r);
+            ring[i].y = (int)lroundf(cy + sinf(a) * r);
+        }
+        SDL_RenderDrawLines(ren, ring, seg + 1);
+        int ix = (int)lroundf(cx), iy = (int)lroundf(cy);
+        int in = (int)lroundf(r) + 2;
+        /* the lines run from the circle's edge all the way to the screen borders */
+        if (ix - in > 0) SDL_RenderDrawLine(ren, 0, iy, ix - in, iy);
+        if (ix + in < W - 1) SDL_RenderDrawLine(ren, ix + in, iy, W - 1, iy);
+        if (iy - in > 0) SDL_RenderDrawLine(ren, ix, 0, ix, iy - in);
+        if (iy + in < H - 1) SDL_RenderDrawLine(ren, ix, iy + in, ix, H - 1);
+    }
+    if (!icon_tex[0]) icons_make();
+    int icon = tool_erase ? 1 : pen_fine ? 3 : 0;
+    if (icon_tex[icon]) {
+        SDL_Rect q = { W / 2 - ICON_N - 4, 10, ICON_N, ICON_N };
+        SDL_RenderCopy(ren, icon_tex[icon], NULL, &q);
+    }
+    if (icon_tex[2]) { /* the pen size as a number */
+        static SDL_Texture *num;
+        static int num_i = -1, num_w, num_h;
+        SDL_Rect q = { W / 2 + 4, 10, ICON_N, ICON_N };
+        SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
+        if (num_i != pen_size_i && font_small) {
+            char label[16];
+            snprintf(label, sizeof(label), "%g", pen_sizes[pen_size_i]);
+            SDL_Surface *sf = TTF_RenderUTF8_Blended(font_small, label, (SDL_Color){ 0, 0, 0, 255 });
+            if (num) SDL_DestroyTexture(num);
+            num = sf ? SDL_CreateTextureFromSurface(ren, sf) : NULL;
+            if (sf) { num_w = sf->w; num_h = sf->h; SDL_FreeSurface(sf); }
+            num_i = pen_size_i;
+        }
+        if (num) {
+            SDL_Rect r = { q.x + (ICON_N - num_w) / 2, q.y + (ICON_N - num_h) / 2, num_w, num_h };
+            SDL_RenderCopy(ren, num, NULL, &r);
+        }
+    }
+    present();
+    shown_sx = pen.sx;
+    shown_sy = pen.sy;
+    shown_range = pen.in_range;
+    need_present = 0;
+}
+
+/*
+ * The device's buttons are laid out the Nintendo way (A on the right, X on
+ * top), but it reports them the Xbox way, where those positions are called B
+ * and Y. Swap them so that "A" in this program is the button labelled A.
+ */
+static int physical_button(int b)
+{
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_A: return SDL_CONTROLLER_BUTTON_B;
+    case SDL_CONTROLLER_BUTTON_B: return SDL_CONTROLLER_BUTTON_A;
+    case SDL_CONTROLLER_BUTTON_X: return SDL_CONTROLLER_BUTTON_Y;
+    case SDL_CONTROLLER_BUTTON_Y: return SDL_CONTROLLER_BUTTON_X;
+    default: return b;
+    }
+}
+
+/* a controller button (named as labelled on the device), whatever screen is showing */
+static void button(int b)
+{
+    if (b == SDL_CONTROLLER_BUTTON_GUIDE) { quit_flag = 1; return; } /* MENU leaves the program */
+    if (mode == MODE_DRAW) {
+        if (b == SDL_CONTROLLER_BUTTON_LEFTSTICK) { /* page overview */
+            if (overview) overview_cancel(); else overview_enter();
+            need_present = 1;
+        } else if (b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { /* pen size */
+            pen_size_i += (b == SDL_CONTROLLER_BUTTON_DPAD_UP) ? 1 : -1;
+            if (pen_size_i < 0) pen_size_i = 0;
+            if (pen_size_i > PEN_SIZES - 1) pen_size_i = PEN_SIZES - 1;
+            need_present = 1; /* the stroke being drawn keeps its size; the next one gets the new size */
+        } else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { /* pen <-> eraser */
+            tool_toggle();
+            need_present = 1;
+        } else if (b == SDL_CONTROLLER_BUTTON_B) {  /* back to the book */
+            page_leave();
+        }
+        return;
+    }
+    if (mode == MODE_TITLE) { title_button(b); ui_dirty = 1; return; }
+    ui_button(b);
+    if (mode == MODE_DRAW) { /* a page was just opened */
+        dirty_all();
+        startup_frames = 3;
+        need_present = 1;
+    }
+}
+
+/* pressure-sensitive pen <-> fineliner; the line being drawn is finished first */
+static void fineliner_toggle(void)
+{
+    if (mode != MODE_DRAW) return;
+    stroke_finish();
+    pen_fine = !pen_fine;
+    printf("pen: %s\n", pen_fine ? "fineliner" : "pressure sensitive");
+    fflush(stdout);
+    need_present = 1;
+}
+
+static void script_step(void)
+{
+    char c = script[script_pos++];
+    switch (c) {
+    case 'U': button(SDL_CONTROLLER_BUTTON_DPAD_UP); break;
+    case 'D': button(SDL_CONTROLLER_BUTTON_DPAD_DOWN); break;
+    case 'L': button(SDL_CONTROLLER_BUTTON_DPAD_LEFT); break;
+    case 'R': button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT); break;
+    case 'A': button(SDL_CONTROLLER_BUTTON_A); break;
+    case 'B': button(SDL_CONTROLLER_BUTTON_B); break;
+    case 'X': button(SDL_CONTROLLER_BUTTON_X); break;
+    case 'Y': button(SDL_CONTROLLER_BUTTON_Y); break;
+    case 'E': button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
+    case 'F': fineliner_toggle(); break;
+    case 'Z': /* rub the eraser down the page, a little further right each time */
+        if (mode == MODE_DRAW) {
+            static int z;
+            Pt q[3] = { { 70 + 40 * z, 20, 0.05f }, { 80 + 40 * z, 150, 1 }, { 60 + 40 * z, 290, 0.3f } };
+            cur = stroke_begin();
+            cur->erase_r = ERASER_R_PX / zoom;
+            for (int i = 0; i < 3; i++) {
+                stroke_add(cur, q[i]);
+                draw_segment(q[i ? i - 1 : 0], q[i], cur);
+            }
+            stroke_finish();
+            z++;
+        }
+        break;
+    case 'S':
+        if (mode == MODE_DRAW) {
+            static int k;
+            cur = stroke_begin();
+            cur->width = pen_sizes[pen_size_i];
+            for (int i = 0; i <= 150; i++) {
+                float t = i / 150.0f;
+                Pt pt = { 30 + 150 * t, 50 + 40 * (k % 6) + 20 * sinf(t * 7 + k), 0.05f + 0.95f * sinf(t * 3.14159f) };
+                stroke_add(cur, pt);
+                if (i) draw_segment(cur->pts[i - 1], pt, cur);
+            }
+            stroke_finish();
+            k++;
+        }
+        break;
+    default: break;
+    }
+    shot_pending = 1;
+    ui_dirty = 1;
+    need_present = 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && strcmp(argv[1], "--test") == 0) return self_test(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "--bench") == 0) return bench();
+
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+    if (getenv("MANGADRAW_DATA")) snprintf(data_dir, sizeof(data_dir), "%s", getenv("MANGADRAW_DATA"));
+    script = getenv("MANGADRAW_KEYS");
+    shot_prefix = getenv("MANGADRAW_SHOT");
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_DisplayMode dm;
+    if (SDL_GetCurrentDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0 && !script) { W = dm.w; H = dm.h; }
+    SDL_Window *win = SDL_CreateWindow("MangaDraw", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, W, H, SDL_WINDOW_SHOWN);
+    if (!win) { fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
+    ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
+    if (!ren) { fprintf(stderr, "renderer: %s\n", SDL_GetError()); return 1; }
+    SDL_RendererInfo info;
+    if (SDL_GetRendererInfo(ren, &info) == 0) printf("screen %dx%d, renderer %s\n", W, H, info.name);
+    SDL_ShowCursor(SDL_DISABLE);
+
+    /* The display cycles through several buffers that start out holding
+       leftover memory. Fill all of them right away so no garbage is shown. */
+    for (int i = 0; i < 4; i++) {
+        SDL_SetRenderDrawColor(ren, 0x2b, 0x2b, 0x2b, 255);
+        SDL_RenderClear(ren);
+        SDL_RenderPresent(ren);
+    }
+
+    const char *fonts[] = { "/usr/trimui/res/regular.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf",
+                            "/System/Library/Fonts/Helvetica.ttc" };
+    if (TTF_Init() != 0) printf("TTF_Init: %s\n", TTF_GetError());
+    for (int i = 0; i < 3 && !font_big; i++) {
+        font_big = TTF_OpenFont(fonts[i], 34);
+        font_small = TTF_OpenFont(fonts[i], 22);
+    }
+    if (!font_big || !font_small) printf("no font found: the library will have no text\n");
+
+    margin = CANVAS_MARGIN;
+    CW = W + 2 * margin;
+    CH = H + 2 * margin;
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); /* smooth scaling while zooming */
+    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, CW, CH);
+    canvas = malloc((size_t)CW * CH * 4);
+    back = malloc((size_t)CW * CH * 4);
+    if (!tex || !canvas || !back) { fprintf(stderr, "texture: %s\n", SDL_GetError()); return 1; }
+
+    pad_open();
+    view_reset();
+    dirty_reset();
+    mkdir(data_dir, 0755);
+    library_scan();
+    printf("library: %s, %d books\n", data_dir, nbooks);
+    fflush(stdout);
+
+    Uint32 last = SDL_GetTicks();
+    int ui_frames = 6; /* draw the first screen into every display buffer */
+
+    while (!quit_flag) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) quit_flag = 1;
+            if (e.type == SDL_CONTROLLERBUTTONDOWN) button(physical_button(e.cbutton.button));
+            if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) {
+                /* the second left shoulder button (L2) reports as a trigger: act once per press */
+                static int l2_down;
+                if (!l2_down && e.caxis.value > 16000) { l2_down = 1; fineliner_toggle(); }
+                else if (l2_down && e.caxis.value < 8000) l2_down = 0;
+            }
+            if (e.type == SDL_KEYDOWN) { /* keyboard, for running on a computer */
+                switch (e.key.keysym.sym) {
+                case SDLK_UP: button(SDL_CONTROLLER_BUTTON_DPAD_UP); break;
+                case SDLK_DOWN: button(SDL_CONTROLLER_BUTTON_DPAD_DOWN); break;
+                case SDLK_LEFT: button(SDL_CONTROLLER_BUTTON_DPAD_LEFT); break;
+                case SDLK_RIGHT: button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT); break;
+                case SDLK_RETURN: button(SDL_CONTROLLER_BUTTON_A); break;
+                case SDLK_BACKSPACE: button(SDL_CONTROLLER_BUTTON_B); break;
+                case SDLK_x: button(SDL_CONTROLLER_BUTTON_X); break;
+                case SDLK_e: button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
+                case SDLK_f: fineliner_toggle(); break;
+                case SDLK_ESCAPE: quit_flag = 1; break;
+                default: break;
+                }
+            }
+        }
+        /* fallback way out: START + SELECT together */
+        if (pad && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START) &&
+            SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK))
+            quit_flag = 1;
+
+        if (script) {
+            if (!script[script_pos]) break;
+            script_step();
+        }
+
+        Uint32 now = SDL_GetTicks();
+        float dt = (now - last) / 1000.0f;
+        if (dt > 0.1f) dt = 0.1f;
+        last = now;
+
+        if (mode == MODE_DRAW) {
+            draw_frame(dt);
+            continue;
+        }
+
+        /* library or book: nothing moves, so only redraw after a change */
+        if (mode == MODE_BOOK && thumb_make_next()) ui_dirty = 1;
+        if (mode == MODE_LIBRARY && lib_thumb_make_next()) ui_dirty = 1;
+        {   /* keep reading the pen so nothing piles up; on the title screen it moves a pointer */
+            static float px, py;
+            static int pr;
+            pen_poll();
+            if (mode == MODE_TITLE && (pen.sx != px || pen.sy != py || pen.in_range != pr)) ui_dirty = 1;
+            px = pen.sx; py = pen.sy; pr = pen.in_range;
+        }
+        if (ui_frames > 0) { ui_frames--; ui_dirty = 1; }
+        if (ui_dirty) {
+            ui_draw();
+            present();
+            ui_dirty = 0;
+        } else {
+            SDL_Delay(10);
+        }
+    }
+
+    if (mode == MODE_DRAW) page_leave();
+    printf("exit\n");
+    SDL_Quit();
+    return 0;
+}
