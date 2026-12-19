@@ -143,6 +143,11 @@ enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE, OT_SOUND };
 #define LETTER_FILES (LETTER_FONTS + 1) /* and one more font that is not a choice: */
 #define PN_FONT LETTER_FONTS        /* the typewriter font of the page numbers */
 #define MAX_FRAMES 24
+/* what a piece of a panels layer's tape is, kept in its n: 2 = a straight strip (from x, y, to x, y, width). The two
+   frames are tape laid in a ring: middle x, y, half its width and height (to the middle of the tape), the tape's width,
+   and for the rounded one how round its corners are (their radius). */
+#define TAPE_ROUND 20     /* an oval */
+#define TAPE_ROUNDED 21   /* a box with round corners */
 typedef struct {
     float x0, y0, x1, y1;   /* its box on the page, mm (bubble, text, effect) */
     float tx, ty;           /* the tip of a bubble's tail; the centre or direction of an effect */
@@ -383,7 +388,7 @@ static void page_load(int book, int page)
                     if (o.font < 0 || o.font >= LETTER_FONTS) o.font = 0;
                     if (o.nfr < 0 || o.nfr > MAX_FRAMES) o.nfr = 0;
                     for (int i = 0; i < o.nfr; i++) {
-                        if (o.fr[i].n < 0 || o.fr[i].n > 8) o.fr[i].n = 0;
+                        if ((o.fr[i].n < 0 || o.fr[i].n > 8) && o.fr[i].n != TAPE_ROUND && o.fr[i].n != TAPE_ROUNDED) o.fr[i].n = 0;
                         for (int k = 0; k < 16; k++)
                             if (!isfinite(o.fr[i].xy[k])) o.fr[i].n = 0;
                     }
@@ -398,7 +403,7 @@ static void page_load(int book, int page)
                     if (h[1] == OT_PANELS) {
                         int tape = o.nfr > 0;
                         for (int i = 0; i < o.nfr; i++)
-                            if (o.fr[i].n != 2 || !(o.fr[i].xy[4] > 0.2f && o.fr[i].xy[4] < 300)) tape = 0;
+                            if ((o.fr[i].n != 2 && o.fr[i].n != TAPE_ROUND && o.fr[i].n != TAPE_ROUNDED) || !(o.fr[i].xy[4] > 0.2f && o.fr[i].xy[4] < 300)) tape = 0;
                         if (!tape) panels_default(&o); /* panels of the first kind (cut frames) start again as tape */
                         if (o.style < 0 || o.style > 2) o.style = 0;
                     }
@@ -2041,6 +2046,81 @@ static void tape_rect(const float *t, float grow, float *p)
 }
 
 /*
+ * A frame of tape: the closed line that lies off mm outside the middle of
+ * its tape (inside, if off is negative), as RING_PTS points. Returns 0 if
+ * nothing is left of it (the hole of a frame that is all tape).
+ */
+#define RING_PTS 64
+static int ring_loop(int kind, const float *t, float off, float *p)
+{
+    float cx = t[0], cy = t[1], a = fabsf(t[2]) + off, b = fabsf(t[3]) + off;
+    if (a < 0.05f || b < 0.05f) return 0;
+    if (kind == TAPE_ROUND) {
+        for (int i = 0; i < RING_PTS; i++) {
+            float th = i * 6.2831853f / RING_PTS;
+            p[2 * i] = cx + a * cosf(th); p[2 * i + 1] = cy + a * 0 + b * sinf(th);
+        }
+        return RING_PTS;
+    }
+    float r = t[5], lim = fabsf(t[2]) < fabsf(t[3]) ? fabsf(t[2]) : fabsf(t[3]);
+    r = (r < 0 ? 0 : r > lim ? lim : r) + off; /* the corners keep their middle: outside they are rounder, inside sharper */
+    if (r < 0) r = 0;
+    if (r > a) r = a;
+    if (r > b) r = b;
+    int per = RING_PTS / 4, n = 0;
+    for (int c = 0; c < 4; c++) { /* the corners, from the lower right one round with the clock (y runs down) */
+        float mx = cx + ((c == 0 || c == 3) ? a - r : -(a - r)), my = cy + (c < 2 ? b - r : -(b - r));
+        for (int i = 0; i < per; i++) {
+            float th = (c + (float)i / (per - 1)) * 1.5707963f;
+            p[2 * n] = mx + r * cosf(th); p[2 * n + 1] = my + r * sinf(th); n++;
+        }
+    }
+    return n;
+}
+
+/* the tape of a frame, made larger by grow mm on both of its edges, as one outline: round the outside, across to the
+   hole, back round the hole the other way and across again, which leaves the hole open */
+static int ring_poly(int kind, const float *t, float grow, float *q)
+{
+    float in[RING_PTS * 2], h = t[4] * 0.5f + grow;
+    int n = ring_loop(kind, t, h, q), m;
+    if (!n) return 0;
+    m = ring_loop(kind, t, -h, in);
+    if (!m) return n; /* no hole left */
+    q[2 * n] = q[0]; q[2 * n + 1] = q[1]; n++;
+    q[2 * n] = in[0]; q[2 * n + 1] = in[1]; n++;
+    for (int i = m - 1; i >= 0; i--) { q[2 * n] = in[2 * i]; q[2 * n + 1] = in[2 * i + 1]; n++; }
+    return n;
+}
+
+/* how far a point is from the middle of a frame's tape, mm */
+static float ring_dist(int kind, const float *t, float x, float y)
+{
+    float p[RING_PTS * 2], best = 1e18f;
+    int n = ring_loop(kind, t, 0, p);
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float dx = p[2 * j] - p[2 * i], dy = p[2 * j + 1] - p[2 * i + 1], l2 = dx * dx + dy * dy;
+        float u = l2 > 1e-9f ? ((x - p[2 * i]) * dx + (y - p[2 * i + 1]) * dy) / l2 : 0;
+        u = u < 0 ? 0 : u > 1 ? 1 : u;
+        float ex = x - (p[2 * i] + u * dx), ey = y - (p[2 * i + 1] + u * dy);
+        if (ex * ex + ey * ey < best) best = ex * ex + ey * ey;
+    }
+    return sqrtf(best);
+}
+
+/* the handles of a frame: 3 its width (at the right), 5 its height (below), 6 how round its corners are (on its top
+   edge, where the right corner begins). Returns 0 if the frame has no such handle. */
+static int ring_handle(int kind, const float *t, int v, float *x, float *y)
+{
+    float a = fabsf(t[2]), b = fabsf(t[3]), lim = a < b ? a : b, r = t[5] < 0 ? 0 : t[5] > lim ? lim : t[5];
+    if (v == 3) { *x = t[0] + a; *y = t[1]; return 1; }
+    if (v == 5) { *x = t[0]; *y = t[1] + b; return 1; }
+    if (v == 6 && kind == TAPE_ROUNDED) { *x = t[0] + a - r; *y = t[1] - b; return 1; }
+    return 0;
+}
+
+/*
  * Panels are what masking tape leaves open. Every strip of tape covers what
  * lies below it with paper white; all strips together are one shape, and
  * that shape has an outline. The outline is made by laying the same shape
@@ -2058,6 +2138,11 @@ static void panels_segs(const Obj *o)
         uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : 0xffffff; /* the last one is the white tape itself */
         for (int f = 0; f < o->nfr; f++) {
             float p[8];
+            if (o->fr[f].n == TAPE_ROUND || o->fr[f].n == TAPE_ROUNDED) {
+                float q[(2 * RING_PTS + 4) * 2];
+                oseg_poly(q, ring_poly(o->fr[f].n, o->fr[f].xy, grow[k], q), color, sid);
+                continue;
+            }
             if (o->fr[f].n != 2) continue;
             tape_rect(o->fr[f].xy, grow[k], p);
             oseg_poly(p, 4, color, sid);
@@ -6176,7 +6261,7 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 7 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 7 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 7 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : 0; }
 
 /* button k of the right column */
 static SDL_Rect lp_brect(int k)
@@ -6518,11 +6603,25 @@ static int obj_hit(float sx, float sy)
         for (int pass = 0; pass < 2; pass++)
             for (int f = o->nfr - 1; f >= 0; f--) {
                 if ((pass == 0) != (f == pan_sel)) continue;
+                if (o->fr[f].n != 2) { /* a frame: its handles */
+                    static const int hv[3] = { 6, 3, 5 };
+                    for (int i = 0; i < 3; i++) {
+                        float x, y;
+                        if (ring_handle(o->fr[f].n, o->fr[f].xy, hv[i], &x, &y) && near_px(x, y, sx, sy)) return 100 + f * 8 + hv[i];
+                    }
+                    continue;
+                }
                 for (int v = 0; v < 2; v++)
                     if (near_px(o->fr[f].xy[2 * v], o->fr[f].xy[2 * v + 1], sx, sy)) return 100 + f * 8 + v;
             }
         for (int f = o->nfr - 1; f >= 0; f--) {
             const float *t = o->fr[f].xy;
+            if (o->fr[f].n != 2) { /* a frame is taken hold of by its tape */
+                float reach = t[4] * 0.5f;
+                if (reach < 8.0f / zoom) reach = 8.0f / zoom;
+                if (ring_dist(o->fr[f].n, t, mx, my) < reach) return 100 + f * 8 + 2;
+                continue;
+            }
             float dx = t[2] - t[0], dy = t[3] - t[1], l2 = dx * dx + dy * dy;
             float u = l2 > 1e-6f ? ((mx - t[0]) * dx + (my - t[1]) * dy) / l2 : 0;
             u = u < 0 ? 0 : u > 1 ? 1 : u;
@@ -6590,8 +6689,26 @@ static int panels_add(Obj *o, float ax, float ay, float bx, float by)
     else if (fabsf(dx) < fabsf(dy) * 0.14f) bx = ax;
     if ((bx - ax) * (bx - ax) + (by - ay) * (by - ay) < 16.0f || o->nfr >= MAX_FRAMES) return 0;
     float *t = o->fr[o->nfr].xy;
+    memset(&o->fr[o->nfr], 0, sizeof(o->fr[0]));
     o->fr[o->nfr].n = 2;
     t[0] = ax; t[1] = ay; t[2] = bx; t[3] = by; t[4] = o->size;
+    pan_sel = o->nfr++;
+    return 1;
+}
+
+/* lay a frame of tape, an oval or a box with round corners, in the middle of what the screen shows */
+static int panels_add_ring(Obj *o, int kind)
+{
+    if (o->nfr >= MAX_FRAMES) return 0;
+    float vw = W / zoom, vh = H / zoom, m = (vw < vh ? vw : vh) * 0.28f;
+    float *t = o->fr[o->nfr].xy;
+    m = clampf(m, 8, 70);
+    memset(&o->fr[o->nfr], 0, sizeof(o->fr[0]));
+    o->fr[o->nfr].n = kind;
+    t[0] = clampf(view_cx, 0, PAGE_W_MM); t[1] = clampf(view_cy, 0, PAGE_H_MM);
+    t[2] = kind == TAPE_ROUNDED ? m * 1.3f : m; t[3] = m;
+    t[4] = o->size;
+    t[5] = kind == TAPE_ROUNDED ? m * 0.3f : 0;
     pan_sel = o->nfr++;
     return 1;
 }
@@ -6622,7 +6739,7 @@ static void obj_pen(void)
                     if (o->y0 > o->y1) { t = o->y0; o->y0 = o->y1; o->y1 = t; }
                     if (o->x1 - o->x0 < 4) o->x1 = o->x0 + 4;
                     if (o->y1 - o->y0 < 4) o->y1 = o->y0 + 4;
-                } else if (og >= 100 && og < 200) { /* a strip shrunk to nothing is taken off */
+                } else if (og >= 100 && og < 300 && o->fr[(og - 100) / 8].n == 2) { /* a strip shrunk to nothing is taken off */
                     const float *t = o->fr[(og - 100) / 8].xy;
                     if ((t[2] - t[0]) * (t[2] - t[0]) + (t[3] - t[1]) * (t[3] - t[1]) < 9.0f) panels_remove(o, (og - 100) / 8);
                 }
@@ -6648,7 +6765,7 @@ static void obj_pen(void)
                 break;
             }
         }
-        if (og >= 100 && og < 200) pan_sel = (og - 100) / 8;
+        if (og >= 100 && og < 300 && og != 200) pan_sel = (og - 100) / 8;
         if (og >= 0) {
             ohist_push(id);
             og_o0 = *o;
@@ -6694,7 +6811,12 @@ static void obj_pen(void)
         int f = (og - 100) / 8, v = (og - 100) % 8;
         float *t = o->fr[f].xy;
         const float *t0 = og_o0.fr[f].xy;
-        if (v == 2) { /* the whole strip */
+        if (o->fr[f].n != 2) { /* a frame: all of it, or one of its handles */
+            if (v == 2) { t[0] = t0[0] + dx; t[1] = t0[1] + dy; }
+            if (v == 3) t[2] = clampf(fabsf(px - t[0]), 2, 600);
+            if (v == 5) t[3] = clampf(fabsf(py - t[1]), 2, 600);
+            if (v == 6) t[5] = clampf(t[0] + fabsf(t[2]) - px, 0, fabsf(t[2]) < fabsf(t[3]) ? fabsf(t[2]) : fabsf(t[3]));
+        } else if (v == 2) { /* the whole strip */
             t[0] = t0[0] + dx; t[1] = t0[1] + dy; t[2] = t0[2] + dx; t[3] = t0[3] + dy;
         } else {      /* one end; nearly level or upright snaps exactly so */
             float x = clampf(px, 0, PAGE_W_MM), y = clampf(py, 0, PAGE_H_MM);
@@ -6773,6 +6895,29 @@ static void obj_overlay(void)
     if (type == OT_PANELS) {
         for (int f = 0; f < o->nfr; f++) { /* every strip: a line down its middle and a handle at each end */
             const float *t = o->fr[f].xy;
+            if (o->fr[f].n != 2) { /* a frame: the middle of its tape (the chosen one: both its edges, in orange) and its handles */
+                static const int hv[3] = { 3, 5, 6 };
+                float q[RING_PTS * 2];
+                for (int e = (f == pan_sel ? -1 : 0); e <= (f == pan_sel ? 1 : 0); e++) {
+                    int n = ring_loop(o->fr[f].n, t, e * t[4] * 0.5f, q);
+                    if (f == pan_sel && e) SDL_SetRenderDrawColor(ren, 255, 140, 0, 255);
+                    else SDL_SetRenderDrawColor(ren, 40, 120, 255, 255);
+                    for (int i = 0; i < n; i++) {
+                        int j = (i + 1) % n;
+                        oline((int)lroundf(page_to_sx(q[2 * i])), (int)lroundf(page_to_sy(q[2 * i + 1])),
+                              (int)lroundf(page_to_sx(q[2 * j])), (int)lroundf(page_to_sy(q[2 * j + 1])));
+                    }
+                }
+                for (int i = 0; i < 3; i++) {
+                    float hx, hy;
+                    if (!ring_handle(o->fr[f].n, t, hv[i], &hx, &hy)) continue;
+                    int x = (int)lroundf(page_to_sx(hx)), y = (int)lroundf(page_to_sy(hy));
+                    box(x - 11, y - 11, 23, 23, 255, 255, 255);
+                    if (f == pan_sel) box(x - 7, y - 7, 15, 15, 255, 140, 0);
+                    else box(x - 7, y - 7, 15, 15, 40, 120, 255);
+                }
+                continue;
+            }
             int x0 = (int)lroundf(page_to_sx(t[0])), y0 = (int)lroundf(page_to_sy(t[1]));
             int x1 = (int)lroundf(page_to_sx(t[2])), y1 = (int)lroundf(page_to_sy(t[3]));
             if (f == pan_sel) { /* the chosen one: its whole shape, in orange */
@@ -6910,7 +7055,7 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 2) { /* the width of the chosen strip, and of the strips laid from now on */
             float *w = pan_sel >= 0 ? &o->fr[pan_sel].xy[4] : &o->size;
             if (act) { *w = cyc(*w, gut, 9); o->size = *w; }
-            snprintf(buf, n, "%s   %g mm", pan_sel >= 0 ? "WIDTH OF THIS TAPE" : "WIDTH OF NEW TAPE", *w);
+            snprintf(buf, n, "%s   %g mm", pan_sel >= 0 ? "WIDTH OF THIS TAPE" : "WIDTH OF NEW TAPE", (double)*w);
         }
         if (k == 3) {
             if (act) panels_remove(o, pan_sel);
@@ -6920,6 +7065,8 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
             if (act) { panels_default(o); pan_sel = -1; }
             snprintf(buf, n, "START AGAIN: MARGINS ONLY");
         }
+        if (k == 5) { if (act) panels_add_ring(o, TAPE_ROUND); snprintf(buf, n, "+ OVAL FRAME"); }
+        if (k == 6) { if (act) panels_add_ring(o, TAPE_ROUNDED); snprintf(buf, n, "+ ROUND-CORNER FRAME"); }
         break;
     case OT_BUBBLE:
         if (k == 0) { if (act) o->style = (o->style + 1) % 4; snprintf(buf, n, "SHAPE   %s", shape[o->style & 3]); }
@@ -7690,6 +7837,15 @@ static void script_step(void)
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_SOUND) {
             ohist_push(lay_active);
             for (int i = 0; i < 8; i++) sound_set(&lay_obj[lay_active], i, 0, 0.6f + 0.35f * i);
+            obj_save(lay_active);
+        }
+        break;
+    case 'e': case 'f': /* a round frame / a frame with round corners on the panels */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_PANELS) {
+            ohist_push(lay_active);
+            panels_add_ring(&lay_obj[lay_active], c == 'e' ? TAPE_ROUND : TAPE_ROUNDED);
+            if (c == 'f') { float *t = lay_obj[lay_active].fr[pan_sel].xy; t[0] += 40; t[1] += 70; t[4] = 8; }
+            else { float *t = lay_obj[lay_active].fr[pan_sel].xy; t[0] -= 35; t[1] -= 60; t[2] = 45; t[3] = 30; }
             obj_save(lay_active);
         }
         break;
