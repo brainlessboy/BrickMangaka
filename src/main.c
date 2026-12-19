@@ -6491,7 +6491,7 @@ static void ui_draw(void)
         text(font_small, "Up / down choose    Left / right change    B done", W / 2, H - 46, 1, grey);
         return;
     }
-    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 settings   R1 export   MENU quit"
+    const char *hint = in_book ? "Arrows move     A open / add     B back     X delete     Y move     L1 settings     MENU quit"
                                : "Arrows move      A open / add      X delete      R1 export      MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
     if (moving) hint = "Arrows move the page.  A or Y puts it down.";
