@@ -11,7 +11,10 @@
 :root { --ink: #111; --paper: #fff; --pop: #ff8c00; --grey: #555; }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
-body { margin: 0; background: var(--paper); color: var(--ink);
+body { margin: 0; color: var(--ink);
+       /* a halftone on the paper: two grids of very light dots, the second shifted by half a step */
+       background: radial-gradient(circle, #e2e2e2 0 3px, transparent 3.6px) 0 0 / 16px 16px,
+                   radial-gradient(circle, #e2e2e2 0 3px, transparent 3.6px) 8px 8px / 16px 16px, var(--paper);
        font: 19px/1.55 "Bubble Sans", "Comic Sans MS", "Chalkboard SE", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
 .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
 h1, h2, .tag, .quote, .btn { font-family: "Bangers", "Arial Black", Impact, sans-serif; font-weight: normal; letter-spacing: 0.03em; }
