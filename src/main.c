@@ -5172,7 +5172,8 @@ static void pdf_group(Buf *out, int i, int j, float pitch_code)
     }
 }
 
-/* the page that is loaded, as a page of the PDF; returns the number of the page object */
+/* the page that is loaded, as a page of the PDF; returns the number of the page object.
+   Without a parent (0) it becomes a picture ("form") of its own size instead, to be placed on a sheet. */
 static int pdf_page(int parent)
 {
     int ocw = CW, och = CH;
@@ -5229,8 +5230,14 @@ static int pdf_page(int parent)
         } else buf_f(&page, "/F%d Do\n", f);
     }
     buf_s(&page, "Q\n");
-    int content = pdf_new(), id = pdf_new();
-    pdf_stream(content, "", &page);
+    int content = pdf_new(), id = parent ? pdf_new() : content;
+    if (parent) pdf_stream(content, "", &page);
+    else {
+        char dict[256];
+        snprintf(dict, sizeof(dict), "/Type /XObject /Subtype /Form /BBox [0 0 %.2f %.2f] /Group << /S /Transparency /I true /CS /DeviceRGB >> /Resources %d 0 R",
+                 PDF_W, PDF_H, pdf_res);
+        pdf_stream(content, dict, &page);
+    }
     Buf res = { 0 };
     buf_s(&res, "<< /XObject << ");
     if (pdf_xo.n) buf_put(&res, pdf_xo.d, pdf_xo.n);
@@ -5240,10 +5247,12 @@ static int pdf_page(int parent)
         if (pdf_alpha[a]) buf_f(&res, "/GA%d << /ca %.4f /CA %.4f >> ", a, a / 256.0f, a / 256.0f);
     buf_f(&res, ">> /Pattern %d 0 R /ColorSpace << /CsP [/Pattern /DeviceRGB] >> >>", pdf_pat_dict);
     pdf_obj(pdf_res, res.d);
-    char body[320];
-    snprintf(body, sizeof(body), "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R /Resources %d 0 R "
-             "/Group << /S /Transparency /CS /DeviceRGB >> >>", parent, PDF_W, PDF_H, content, pdf_res);
-    pdf_obj(id, body);
+    if (parent) {
+        char body[320];
+        snprintf(body, sizeof(body), "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R /Resources %d 0 R "
+                 "/Group << /S /Transparency /CS /DeviceRGB >> >>", parent, PDF_W, PDF_H, content, pdf_res);
+        pdf_obj(id, body);
+    }
     free(page.d); free(c.d); free(mask.d); free(res.d);
     return id;
 }
@@ -5657,6 +5666,8 @@ static int gd_upload(const char *path, const char *name)
     static char ans[12000];
     char set[5000], id[160], loc[1200];
     Uint32 t0 = SDL_GetTicks();
+    size_t nl = strlen(name);
+    const char *mime = nl > 4 && strcmp(name + nl - 4, ".png") == 0 ? "image/png" : "application/pdf";
     if (!gd_safe(path) || !gd_safe(name)) return -1;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!gd_token()) return -1;
@@ -5684,11 +5695,11 @@ static int gd_upload(const char *path, const char *name)
         /* tell Google a file is coming; it answers with the address to send it to */
         if (have) snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/upload/drive/v3/files/%s?uploadType=resumable\"\nrequest = \"PATCH\"\n"
                            "header = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json; charset=UTF-8\"\n"
-                           "header = \"X-Upload-Content-Type: application/pdf\"\ndata = \"{}\"\ndump-header = \"" GD_HDR "\"\n", id, gd_access);
+                           "header = \"X-Upload-Content-Type: %s\"\ndata = \"{}\"\ndump-header = \"" GD_HDR "\"\n", id, gd_access, mime);
         else snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable\"\n"
                       "header = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json; charset=UTF-8\"\n"
-                      "header = \"X-Upload-Content-Type: application/pdf\"\n"
-                      "data = \"{\\\"name\\\":\\\"%s\\\",\\\"parents\\\":[\\\"%s\\\"]}\"\ndump-header = \"" GD_HDR "\"\n", gd_access, name, gd_folder);
+                      "header = \"X-Upload-Content-Type: %s\"\n"
+                      "data = \"{\\\"name\\\":\\\"%s\\\",\\\"parents\\\":[\\\"%s\\\"]}\"\ndump-header = \"" GD_HDR "\"\n", gd_access, mime, name, gd_folder);
         unlink(GD_HDR);
         code = gd_call(set, 30, ans, sizeof(ans));
         loc[0] = 0;
@@ -5707,7 +5718,7 @@ static int gd_upload(const char *path, const char *name)
         }
         if (code == 404 && attempt == 0) { gd_folder[0] = 0; continue; } /* the folder was removed at Google: make it anew */
         if (code != 200 || !gd_safe(loc)) { printf("google: upload not begun (%d) %.200s\n", code, ans); return -1; }
-        snprintf(set, sizeof(set), "url = \"%s\"\nupload-file = \"%s\"\nheader = \"Content-Type: application/pdf\"\n", loc, path);
+        snprintf(set, sizeof(set), "url = \"%s\"\nupload-file = \"%s\"\nheader = \"Content-Type: %s\"\n", loc, path, mime);
         code = gd_call(set, 900, ans, sizeof(ans));
         printf("upload: %s -> %d, %u ms\n", name, code, (unsigned)(SDL_GetTicks() - t0));
         fflush(stdout);
@@ -5716,9 +5727,52 @@ static int gd_upload(const char *path, const char *name)
     return -1;
 }
 
-/* pages of a book (their numbers, n of them) into one PDF; the name of the file comes from the book's title */
-static void export_pdf(int book, const int *pages, int n, int first_no)
+/*
+ * The mini manga: the first eight pages of a book on one A4 sheet on its side, placed so that the sheet, cut along the
+ * line in its middle and folded along the others, becomes a booklet of eight pages. Seen with the sheet lying flat:
+ *
+ *      7   6   5   4      (these four stand on their heads)
+ *      8   1   2   3
+ *
+ * form[i], w[i] and h[i] are the pictures of the pages and their sizes in points; returns the number of the page object.
+ */
+#define MINI_PAGES 8
+static int pdf_mini(int parent, const int *form, const float *w, const float *h, int n)
 {
+    static const signed char at[MINI_PAGES][3] = { /* column, row from the bottom, upside down */
+        { 1, 0, 0 }, { 2, 0, 0 }, { 3, 0, 0 }, { 3, 1, 1 }, { 2, 1, 1 }, { 1, 1, 1 }, { 0, 1, 1 }, { 0, 0, 0 } };
+    const float sheet_w = 297.0f * PT, sheet_h = 210.0f * PT, cw = sheet_w / 4, ch = sheet_h / 2;
+    Buf c = { 0 }, xo = { 0 };
+    buf_f(&c, "1 g 0 0 %.2f %.2f re f\n", sheet_w, sheet_h);
+    for (int i = 0; i < n && i < MINI_PAGES; i++) {
+        float s = cw / w[i] < ch / h[i] ? cw / w[i] : ch / h[i]; /* as large as its place allows, in the middle of it */
+        float x0 = at[i][0] * cw + (cw - s * w[i]) * 0.5f, y0 = at[i][1] * ch + (ch - s * h[i]) * 0.5f;
+        if (at[i][2]) buf_f(&c, "q %.5f 0 0 %.5f %.3f %.3f cm /M%d Do Q\n", -s, -s, x0 + s * w[i], y0 + s * h[i], i);
+        else buf_f(&c, "q %.5f 0 0 %.5f %.3f %.3f cm /M%d Do Q\n", s, s, x0, y0, i);
+        buf_f(&xo, "/M%d %d 0 R ", i, form[i]);
+    }
+    /* hairlines: the cut in the middle as a full line, the folds as dashes */
+    buf_f(&c, "0.45 G 0.28 w [] 0 d %.2f %.2f m %.2f %.2f l S\n", cw, ch, 3 * cw, ch);
+    buf_f(&c, "[4 3] 0 d 0 %.2f m %.2f %.2f l S %.2f %.2f m %.2f %.2f l S\n", ch, cw, ch, 3 * cw, ch, sheet_w, ch);
+    for (int k = 1; k < 4; k++) buf_f(&c, "%.2f 0 m %.2f %.2f l S\n", k * cw, k * cw, sheet_h);
+    int content = pdf_new(), id = pdf_new();
+    pdf_stream(content, "", &c);
+    Buf body = { 0 };
+    buf_f(&body, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R /Resources << /XObject << %s>> >> "
+          "/Group << /S /Transparency /CS /DeviceRGB >> >>", parent, sheet_w, sheet_h, content, xo.d ? xo.d : "");
+    pdf_obj(id, body.d);
+    free(c.d); free(xo.d); free(body.d);
+    return id;
+}
+
+/* pages of a book (their numbers, n of them) into one PDF; the name of the file comes from the book's title.
+   mini: as a mini manga instead, the first eight of them on one sheet to cut and fold */
+static void export_pdf(int book, const int *pages, int n, int first_no, int mini)
+{
+    int mform[MINI_PAGES];
+    float mw[MINI_PAGES], mh[MINI_PAGES];
+    int all = n;
+    if (mini && n > MINI_PAGES) n = MINI_PAGES;
     char dir[600], title[TITLE_MAX], name[TITLE_MAX + 8], path[700], tmp[720];
     int k = 0;
     title_load(book, title);
@@ -5729,7 +5783,8 @@ static void export_pdf(int book, const int *pages, int n, int first_no)
     snprintf(dir, sizeof(dir), "%s/export", data_dir);
     mkdir(data_dir, 0755);
     mkdir(dir, 0755);
-    if (first_no > 0) snprintf(path, sizeof(path), "%s/%s_p%02d.pdf", dir, name, first_no);
+    if (mini) snprintf(path, sizeof(path), "%s/%s_mini.pdf", dir, name);
+    else if (first_no > 0) snprintf(path, sizeof(path), "%s/%s_p%02d.pdf", dir, name, first_no);
     else snprintf(path, sizeof(path), "%s/%s.pdf", dir, name);
     snprintf(tmp, sizeof(tmp), "%s.part", path);
     pdf_fp = fopen(tmp, "wb");
@@ -5747,9 +5802,11 @@ static void export_pdf(int book, const int *pages, int n, int first_no)
     for (int i = 0; i < n; i++) {
         page_load(book, pages[i]);
         pn_show(&pn, (first_no > 0 ? first_no - 1 : 0) + i); /* a single page keeps the number of its place in the book */
-        buf_f(&kids, "%d 0 R ", pdf_page(tree));
+        if (mini) { mform[i] = pdf_page(0); mw[i] = PDF_W; mh[i] = PDF_H; }
+        else buf_f(&kids, "%d 0 R ", pdf_page(tree));
         strokes_clear();
     }
+    if (mini) buf_f(&kids, "%d 0 R ", pdf_mini(tree, mform, mw, mh, n));
     pn_no = -1;
     page_paper.fmt = -1;
     paper_apply(&page_paper);
@@ -5759,7 +5816,7 @@ static void export_pdf(int book, const int *pages, int n, int first_no)
     buf_s(&b, ">>");
     pdf_obj(pdf_pat_dict, b.d);
     b.n = 0;
-    buf_f(&b, "<< /Type /Pages /Count %d /Kids [ %s] >>", n, kids.d ? kids.d : "");
+    buf_f(&b, "<< /Type /Pages /Count %d /Kids [ %s] >>", mini ? 1 : n, kids.d ? kids.d : "");
     pdf_obj(tree, b.d);
     b.n = 0;
     buf_f(&b, "<< /Type /Catalog /Pages %d 0 R >>", tree);
@@ -5786,6 +5843,10 @@ static void export_pdf(int book, const int *pages, int n, int first_no)
         snprintf(export_msg, sizeof(export_msg), "Sent %s (%ld KB) to Google Drive, folder MangaDraw", file, (size + 1023) / 1024);
     } else if (sent < 0) snprintf(export_msg, sizeof(export_msg), "Not sent, is the Wi-Fi on? Kept as export/%s (%ld KB)", file, (size + 1023) / 1024);
     else snprintf(export_msg, sizeof(export_msg), "Saved %s  (%d page%s, %ld KB)", path, n, n == 1 ? "" : "s", (size + 1023) / 1024);
+    if (mini && all > n) { /* a mini manga has eight pages and no more */
+        size_t l = strlen(export_msg);
+        snprintf(export_msg + l, sizeof(export_msg) - l, "  (pages 1 to %d of %d)", n, all);
+    }
 }
 
 static void ui_draw(void);
@@ -5840,8 +5901,153 @@ static void pn_button(int b)
     pn_save(cur_book, c);
 }
 
+/*
+ * A page as a PNG picture at 300 dots per inch. It is rendered strip by strip, so that no more than the finished
+ * picture has to be held in memory.
+ */
+#define PNG_DPI 300
+static int png_save(const char *path, const unsigned char *rgb, int w, int h)
+{
+    int len = 0;
+    unsigned char *png = stbi_write_png_to_mem(rgb, w * 3, w, h, 3, &len);
+    if (!png || len < 34) { STBIW_FREE(png); return 0; }
+    /* how many dots per metre, so that programs show and print it at its true size: a piece put in after the head */
+    unsigned per_m = (unsigned)(PNG_DPI / 0.0254 + 0.5);
+    unsigned char ph[21] = { 0, 0, 0, 9, 'p', 'H', 'Y', 's' };
+    for (int k = 0; k < 2; k++)
+        for (int j = 0; j < 4; j++) ph[8 + k * 4 + j] = (unsigned char)(per_m >> (24 - 8 * j));
+    ph[16] = 1;
+    unsigned crc = stbiw__crc32(ph + 4, 13);
+    for (int j = 0; j < 4; j++) ph[17 + j] = (unsigned char)(crc >> (24 - 8 * j));
+    FILE *f = fopen(path, "wb");
+    int ok = f && fwrite(png, 1, 33, f) == 33 && fwrite(ph, 1, 21, f) == 21 && fwrite(png + 33, 1, (size_t)len - 33, f) == (size_t)len - 33;
+    if (f) { fflush(f); fsync(fileno(f)); if (fclose(f) != 0) ok = 0; }
+    STBIW_FREE(png);
+    if (!ok) unlink(path);
+    return ok;
+}
+
+/* the page that is loaded, as a PNG file; returns 1 if it was written */
+static int png_page(const char *path)
+{
+    const float zoom = PNG_DPI / 25.4f;
+    const int w = (int)(PAGE_W_MM * zoom + 0.5f), h = (int)(PAGE_H_MM * zoom + 0.5f), tw = 1024, th = 512;
+    unsigned char *rgb = malloc((size_t)w * h * 3);
+    uint32_t *buf = malloc((size_t)tw * th * 4), *lay = malloc((size_t)tw * th * 4);
+    int ok = rgb && buf && lay;
+    if (ok) {
+        int ocw = CW, och = CH;
+        uint32_t *all[MAX_BUFS]; /* the layers take turns in one buffer */
+        for (int i = 0; i < MAX_BUFS; i++) all[i] = lay;
+        CW = tw;
+        CH = th;
+        min_radius_px = 0;
+        for (int y0 = 0; y0 < h; y0 += th)
+            for (int x0 = 0; x0 < w; x0 += tw) { /* piece by piece: the renderer is made for pictures the size of the screen */
+                render_sync(buf, all, (View){ zoom, (x0 + tw * 0.5f) / zoom, (y0 + th * 0.5f) / zoom }, nstrokes);
+                for (int y = 0; y < th && y0 + y < h; y++) {
+                    const uint32_t *src = buf + (size_t)y * tw;
+                    unsigned char *dst = rgb + ((size_t)(y0 + y) * w + x0) * 3;
+                    for (int x = 0; x < tw && x0 + x < w; x++) {
+                        dst[x * 3] = (unsigned char)(src[x] >> 16); dst[x * 3 + 1] = (unsigned char)(src[x] >> 8); dst[x * 3 + 2] = (unsigned char)src[x];
+                    }
+                }
+            }
+        CW = ocw;
+        CH = och;
+        ok = png_save(path, rgb, w, h);
+    }
+    free(rgb); free(buf); free(lay);
+    return ok;
+}
+
+/* pages of a book as PNG pictures, one file each; they go the way of the PDF */
+static void export_png(int book, const int *pages, int n, int first_no)
+{
+    char dir[600], title[TITLE_MAX], name[TITLE_MAX + 8], path[700], last[TITLE_MAX + 24] = "";
+    int k = 0, made = 0, sent = 0, failed = 0;
+    long kb = 0;
+    title_load(book, title);
+    for (const char *p = title; *p && k < TITLE_MAX - 1; p++)
+        name[k++] = isalnum((unsigned char)*p) ? *p : '_';
+    name[k] = 0;
+    if (!k) snprintf(name, sizeof(name), "book_%04d", book);
+    snprintf(dir, sizeof(dir), "%s/export", data_dir);
+    mkdir(data_dir, 0755);
+    mkdir(dir, 0755);
+    Uint32 t0 = SDL_GetTicks();
+    int online = gd_setup() && gd_refresh[0];
+    PageNo pn;
+    paper_use(book);
+    pn_load(book, &pn);
+    for (int i = 0; i < n; i++) {
+        int no = (first_no > 0 ? first_no : 1) + i;
+        snprintf(last, sizeof(last), "%s_p%02d.png", name, no);
+        snprintf(path, sizeof(path), "%s/%s", dir, last);
+        page_load(book, pages[i]);
+        pn_show(&pn, no - 1);
+        int ok = png_page(path);
+        strokes_clear();
+        if (!ok) { failed++; continue; }
+        struct stat st;
+        if (stat(path, &st) == 0) kb += ((long)st.st_size + 1023) / 1024;
+        made++;
+        if (online && gd_upload(path, last) > 0) { sent++; unlink(path); } /* the copy on Google Drive is the export */
+    }
+    pn_no = -1;
+    page_paper.fmt = -1;
+    paper_apply(&page_paper);
+    rmdir(dir); /* goes only if nothing is left in it */
+    printf("export: %d png, %ld KB, %d sent, %u ms\n", made, kb, sent, (unsigned)(SDL_GetTicks() - t0));
+    fflush(stdout);
+    if (!made) snprintf(export_msg, sizeof(export_msg), "Could not write the PNG to %s", dir);
+    else if (online && sent == made && made == 1) snprintf(export_msg, sizeof(export_msg), "Sent %s (%ld KB) to Google Drive, folder MangaDraw", last, kb);
+    else if (online && sent == made) snprintf(export_msg, sizeof(export_msg), "Sent %d PNG pictures (%ld KB) to Google Drive, folder MangaDraw", made, kb);
+    else if (online) snprintf(export_msg, sizeof(export_msg), "Sent %d of %d, is the Wi-Fi on? The rest is kept in export/", sent, made);
+    else if (made == 1) snprintf(export_msg, sizeof(export_msg), "Saved %s  (%ld KB)", path, kb);
+    else snprintf(export_msg, sizeof(export_msg), "Saved %d PNG pictures in %s  (%ld KB)", made, dir, kb);
+    if (failed) { size_t l = strlen(export_msg); snprintf(export_msg + l, sizeof(export_msg) - l, "  (%d not written)", failed); }
+}
+
+/* the export window, opened with R1: as what the page or the book is to leave */
+enum { EX_PDF, EX_MINI, EX_PNG, EX_KINDS };
+static int ex_open, ex_row;
+static void ex_button(int b)
+{
+    int in_book = (mode == MODE_BOOK);
+    ui_dirty = 1;
+    switch (b) {
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:   if (ex_row > 0) ex_row--; return;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN: if (ex_row < EX_KINDS - 1) ex_row++; return;
+    case SDL_CONTROLLER_BUTTON_B:
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: ex_open = 0; return;
+    case SDL_CONTROLLER_BUTTON_A: break;
+    default: return;
+    }
+    ex_open = 0;
+    {   /* it can take a while: say so first */
+        const char *what = ex_row == EX_PDF ? "PDF" : ex_row == EX_MINI ? "mini manga" : "PNG";
+        snprintf(export_msg, sizeof(export_msg), gd_setup() && gd_refresh[0] ? "Making the %s and sending it to Google Drive ..." : "Making the %s ...", what);
+        ui_draw();
+        present();
+        export_msg[0] = 0;
+    }
+    /* in a book, PDF and PNG are the selected page; the mini manga, and everything in the library, is the whole book */
+    if (in_book && sel_page < npages && ex_row == EX_PDF) { export_pdf(cur_book, &page_ids[sel_page], 1, sel_page + 1, 0); return; }
+    if (in_book && sel_page < npages && ex_row == EX_PNG) { export_png(cur_book, &page_ids[sel_page], 1, sel_page + 1); return; }
+    int book = in_book ? cur_book : book_ids[sel_book], *ids = NULL;
+    char dir[600];
+    book_path(dir, sizeof(dir), book);
+    int n = scan_ids(dir, "page_", ".mdp", &ids);
+    if (n < 1) snprintf(export_msg, sizeof(export_msg), "This book has no pages to export.");
+    else if (ex_row == EX_PNG) export_png(book, ids, n, 0);
+    else export_pdf(book, ids, n, 0, ex_row == EX_MINI);
+    free(ids);
+}
+
 static void ui_button(int b)
 {
+    if (ex_open) { ex_button(b); return; }
     if (moving) { ui_dirty = 1; move_button(b); return; }
     if (mode == MODE_BOOK && pn_open) { pn_button(b); return; }
 
@@ -5919,28 +6125,15 @@ static void ui_button(int b)
             if (sel_book > nbooks) sel_book = nbooks;
         }
         break;
-    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: /* export: the selected page, or in the library the whole selected book */
-        if ((in_book ? sel_page < npages : sel_book < nbooks) && gd_setup() && !gd_refresh[0] && !link_declined) {
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: /* export: a small window asks as what */
+        if (in_book ? npages < 1 : sel_book >= nbooks) break;
+        if (gd_setup() && !gd_refresh[0] && !link_declined) {
             link_open(); /* Google Drive is not connected yet: that comes first; then R1 again */
             return;
         }
-        {   /* it can take a while: say so first */
-            snprintf(export_msg, sizeof(export_msg), gd_setup() && gd_refresh[0] ? "Making the PDF and sending it to Google Drive ..." : "Making the PDF ...");
-            ui_draw();
-            present();
-            export_msg[0] = 0;
-        }
-        if (in_book && sel_page < npages) export_pdf(cur_book, &page_ids[sel_page], 1, sel_page + 1);
-        else if (!in_book && sel_book < nbooks) {
-            char dir[600];
-            int *ids = NULL;
-            book_path(dir, sizeof(dir), book_ids[sel_book]);
-            int n = scan_ids(dir, "page_", ".mdp", &ids);
-            if (n > 0) export_pdf(book_ids[sel_book], ids, n, 0);
-            else snprintf(export_msg, sizeof(export_msg), "This book has no pages to export.");
-            free(ids);
-        }
-        return; /* the message stays until the next button */
+        ex_open = 1;
+        ex_row = 0;
+        return;
     case SDL_CONTROLLER_BUTTON_Y: /* pick up the selected page to move it */
         if (in_book && sel_page < npages && npages > 1) moving = 1;
         break;
@@ -6050,7 +6243,7 @@ static void lib_draw(void)
     if (nbooks == 0)
         text(font_small, "No books yet. Press A to make one.", ROW_X + 24, ROW_Y + ROW_H + 30, 0, grey);
 
-    const char *hint = "Up / down move    A open / add    Y title    X delete    R1 book as PDF    MENU quit";
+    const char *hint = "Up / down move    A open / add    Y title    X delete    R1 export    MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
     if (export_msg[0]) hint = export_msg;
     text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
@@ -6247,6 +6440,28 @@ static void ui_draw(void)
         text(font_small, in_book ? "This book has no pages yet. Press A to add one."
                                  : "No books yet. Press A to make one.", GRID_X + CELL_W + 17, GRID_Y + 100, 0, grey);
 
+    if (ex_open) { /* the export window */
+        const int pw = 620, step = 56, ph = 84 + EX_KINDS * step + 14, px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+        int page = in_book && sel_page < npages;
+        char row[EX_KINDS][64];
+        rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
+        rbox(px, py, pw, ph, 18, 0, 0, 0);
+        text(font_big, "Export", px + 30, py + 20, 0, white);
+        if (page) snprintf(row[EX_PDF], sizeof(row[0]), "PDF   PAGE %d", sel_page + 1);
+        else snprintf(row[EX_PDF], sizeof(row[0]), "PDF   THE WHOLE BOOK");
+        snprintf(row[EX_MINI], sizeof(row[0]), "MINI MANGA   8 PAGES ON ONE SHEET");
+        if (page) snprintf(row[EX_PNG], sizeof(row[0]), "PNG 300 DPI   PAGE %d", sel_page + 1);
+        else snprintf(row[EX_PNG], sizeof(row[0]), "PNG 300 DPI   EVERY PAGE");
+        for (int i = 0; i < EX_KINDS; i++) {
+            int ry = py + 78 + i * step;
+            if (i == ex_row) rbox(px + 21, ry - 3, pw - 42, step - 2, 13, 255, 170, 0);
+            if (i == ex_row) rbox(px + 24, ry, pw - 48, step - 8, 10, 235, 235, 235);
+            else rbox(px + 24, ry, pw - 48, step - 8, 10, 0x2b, 0x2b, 0x2b);
+            text(font_small, row[i], px + 44, ry + 9, 0, i == ex_row ? dark : white);
+        }
+        text(font_small, "Up / down choose    A export    B back", W / 2, H - 46, 1, grey);
+        return;
+    }
     if (in_book && pn_open) { /* the settings of the book, over the pages */
         const int pw = 620, step = 56, has = sel_page < npages, nrow = has ? 8 : 6;
         const int ph = 84 + nrow * step + (has ? 34 : 14), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
@@ -6276,8 +6491,8 @@ static void ui_draw(void)
         text(font_small, "Up / down choose    Left / right change    B done", W / 2, H - 46, 1, grey);
         return;
     }
-    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 settings   R1 PDF   MENU quit"
-                               : "Arrows move      A open / add      X delete      MENU quit";
+    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 settings   R1 export   MENU quit"
+                               : "Arrows move      A open / add      X delete      R1 export      MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
     if (moving) hint = "Arrows move the page.  A or Y puts it down.";
     if (export_msg[0]) hint = export_msg;
