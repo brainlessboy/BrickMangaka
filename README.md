@@ -24,13 +24,21 @@
 
 ## Install
 
-You need a **Trimui Brick Pro** (stock firmware), a **Wacom One S** pen tablet
-on its USB-C port, and a computer with [Zig](https://ziglang.org) and
-`sshpass`. Switch on SSH in the Brick's settings, then:
+You need a **Trimui Brick Pro** (stock firmware) with an SD card, a
+**Wacom One S** pen tablet, and a USB-C cable to any computer.
 
-```sh
-./deploy.sh <device-ip>
-```
+1. Download [Mangaka.zip](https://github.com/brainlessboy/BrickMangaka/releases/latest/download/Mangaka.zip)
+   and unpack it. Out comes one folder, `Mangaka`.
+2. On the Brick, start **Apps → USB Storage** and connect it to the computer.
+   The SD card shows up as a drive.
+3. Copy the `Mangaka` folder into `Apps` on that drive, then eject the drive.
+4. In the Brick's settings, set **USB Mode** to **Dock Mode** and plug in the tablet.
+5. Start **MangaDraw** from the Brick's Apps menu.
 
-The app is built and copied to the SD card. Start it from the Brick's
-**Apps** menu, where it is called **MangaDraw**.
+The [project page](https://brainlessboy.github.io/BrickMangaka/#install) has
+the same steps in more detail. To update, copy a newer `Mangaka` folder over
+the old one; your books are kept elsewhere on the card.
+
+To build it yourself you need [Zig](https://ziglang.org): `./package.sh`
+makes `build/Mangaka.zip`, and `./deploy.sh <device-ip>` builds and copies
+straight to a Brick with SSH switched on.

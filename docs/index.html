@@ -61,12 +61,15 @@ h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 
 /* install */
 #install { padding: 64px 0 30px; }
-.steps { counter-reset: step; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+.steps { counter-reset: step; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 54px 28px; }
 .steps li { counter-increment: step; border: 4px solid var(--ink); padding: 54px 22px 22px; position: relative; box-shadow: 8px 8px 0 var(--ink); }
 .steps li::before { content: counter(step); position: absolute; top: -26px; left: 18px; width: 56px; height: 56px; border-radius: 50%;
                      background: var(--pop); border: 4px solid var(--ink); font: 34px/48px "Bangers", "Arial Black", sans-serif; text-align: center; }
 .steps h3 { margin: 0 0 8px; font: 26px/1.1 "Bangers", "Arial Black", sans-serif; letter-spacing: 0.03em; }
 .steps p { margin: 0; font-size: 16px; }
+.getit { margin: 0 0 54px; }
+.notes { margin: 50px 0 0; border-top: 4px solid var(--ink); padding-top: 8px; }
+.notes p { margin: 16px 0 0; font-size: 16px; }
 pre { background: var(--ink); color: var(--paper); padding: 16px 18px; margin: 14px 0 0; overflow-x: auto; font: 15px/1.5 ui-monospace, Menlo, Consolas, monospace; }
 code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.92em; }
 footer { margin-top: 60px; background: var(--ink); color: #bbb; text-align: center; padding: 26px 24px; font-size: 15px; }
@@ -255,21 +258,39 @@ footer a { color: var(--pop); }
 <div class="bar"><h2>Install it</h2></div>
 
 <section class="wrap" id="install">
+  <p class="go getit"><a class="btn pop" href="https://github.com/brainlessboy/BrickMangaka/releases/latest/download/Mangaka.zip">Download Mangaka.zip</a></p>
   <ol class="steps">
     <li>
       <h3>Get the gear</h3>
-      <p>A <strong>Trimui Brick Pro</strong> on stock firmware with an SD card, and a <strong>Wacom One S</strong> pen tablet for its USB-C port.</p>
+      <p>A <strong>Trimui Brick Pro</strong> on its stock firmware with an SD card in it, a <strong>Wacom One S</strong> pen tablet, and a USB-C cable to your computer. Any computer will do: Windows, Mac or Linux.</p>
     </li>
     <li>
-      <h3>Build and copy</h3>
-      <p>On a computer with <a href="https://ziglang.org">Zig</a> and <code>sshpass</code>, with SSH switched on in the Brick's settings:</p>
-      <pre>./deploy.sh &lt;device-ip&gt;</pre>
+      <h3>Download and unpack</h3>
+      <p>Press the button above and unpack <strong>Mangaka.zip</strong>. On Windows: right click, <em>Extract All</em>. On a Mac: double click. Out comes one folder called <strong>Mangaka</strong>. Leave it as it is.</p>
+    </li>
+    <li>
+      <h3>Make the Brick a USB drive</h3>
+      <p>On the Brick, open <strong>Apps</strong> and start <strong>USB Storage</strong>. Now connect the Brick to the computer with the cable. Its SD card shows up like a USB stick, in the Explorer, the Finder or your file manager.</p>
+    </li>
+    <li>
+      <h3>Copy one folder</h3>
+      <p>Open that drive and its folder <strong>Apps</strong> (make one with exactly that name if there is none). Drag the whole <strong>Mangaka</strong> folder into it. Wait until the copy is done, then <strong>eject</strong> the drive on the computer.</p>
+    </li>
+    <li>
+      <h3>Hand the port to the pen</h3>
+      <p>Leave USB Storage on the Brick and pull the cable. In the Brick's <strong>Settings</strong>, set <strong>USB Mode</strong> to <strong>Dock Mode</strong>, so the port listens to the tablet. You do this once. Then plug in the tablet.</p>
     </li>
     <li>
       <h3>Draw</h3>
-      <p>Plug in the tablet and start <strong>MangaDraw</strong> from the Brick's Apps menu. Press A three times and you are on your first page.</p>
+      <p>Start <strong>MangaDraw</strong> from the Brick's Apps menu. Press A three times and you are on your first page.</p>
     </li>
   </ol>
+  <div class="notes">
+    <p><strong>No cable at hand?</strong> Switch the Brick off, take out the SD card and put it in a card reader. Steps 2 and 4 stay the same, step 3 falls away.</p>
+    <p><strong>With a phone or tablet.</strong> An Android phone, or an iPhone or iPad with USB-C, can do it too: download and unpack the zip in the Files app, connect the Brick in USB Storage mode, and copy the Mangaka folder into Apps on the drive that appears.</p>
+    <p><strong>Updating.</strong> Do steps 2 to 4 again and let the new Mangaka folder replace the old one. Your books are safe: they live in their own folder on the card, not in the app's.</p>
+    <p><strong>Rather build it yourself?</strong> The <a href="https://github.com/brainlessboy/BrickMangaka">source</a> comes with a build script; the README says how.</p>
+  </div>
 </section>
 
 <footer>

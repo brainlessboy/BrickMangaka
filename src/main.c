@@ -168,6 +168,7 @@ typedef struct {
     uint32_t ocolor;        /* text: the colour of that outline */
     float tone, tdens;      /* text: what the letters are filled with, as a stroke's tone_pitch and tone_density */
     float otone, otdens;    /* text: the same for their outline */
+    int align;              /* text: how its lines stand in the box: 0 centred, 1 left, 2 right, 3 block (both edges) */
 } Obj;
 /* a panels layer as it starts: tape along the four edges of the page, which leaves a margin of 12 mm */
 static void panels_default(Obj *o)
@@ -392,6 +393,7 @@ static void page_load(int book, int page)
                             if (!isfinite(o.fr[0].xy[k])) o.fr[0].xy[k] = 0;
                         if (o.style < 0 || o.style > 5) o.style = 0;
                     }
+                    if (o.align < 0 || o.align > 3) o.align = 0;
                     if (h[1] == OT_SOUND) o.nfr = 0; /* its letters' sizes are kept where panels keep their tape */
                     if (h[1] == OT_PANELS) {
                         int tape = o.nfr > 0;
@@ -1619,6 +1621,7 @@ static float vtext_width(VFont *f, const char *t)
 #define TEXT_LINES 12
 
 /* break a text into lines no wider than maxw mm at a height of size mm; returns how many, and each one's width in mm */
+static int tl_wrap[TEXT_LINES]; /* of the lines last laid out: 1 = the line ended because the box was full */
 static int text_layout(const char *t, float size, float maxw, char lines[TEXT_LINES][OBJ_TEXT_MAX], float *lw, int style)
 {
     VFont *f = vfont_get(style);
@@ -1631,7 +1634,7 @@ static int text_layout(const char *t, float size, float maxw, char lines[TEXT_LI
         int wn = 0;
         while (*p == ' ') p++;
         if (*p == '\n') { /* a line break that was typed; an empty line stays empty */
-            if (nl < TEXT_LINES) snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur[0] ? cur : " ");
+            if (nl < TEXT_LINES) { tl_wrap[nl] = 0; snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur[0] ? cur : " "); }
             cur[0] = 0;
             p++;
             continue;
@@ -1641,13 +1644,13 @@ static int text_layout(const char *t, float size, float maxw, char lines[TEXT_LI
         word[wn] = 0;
         snprintf(cand, sizeof(cand), cur[0] ? "%s %s" : "%s%s", cur, word);
         if (cur[0] && vtext_width(f, cand) * size > maxw) {
-            if (nl < TEXT_LINES) snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur);
+            if (nl < TEXT_LINES) { tl_wrap[nl] = 1; snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur); }
             snprintf(cur, sizeof(cur), "%s", word);
         } else {
             snprintf(cur, sizeof(cur), "%.*s", OBJ_TEXT_MAX - 1, cand);
         }
     }
-    if (cur[0] && nl < TEXT_LINES) snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur);
+    if (cur[0] && nl < TEXT_LINES) { tl_wrap[nl] = 0; snprintf(lines[nl++], OBJ_TEXT_MAX, "%s", cur); }
     for (int i = 0; i < nl; i++) lw[i] = vtext_width(f, lines[i]) * size;
     return nl;
 }
@@ -1748,6 +1751,7 @@ static void vt_stroke(float r, uint32_t color, int sid)
  * are filled with that tone (on white) instead of solid colour, and with
  * otone so is the outline.
  */
+static int oseg_align;    /* how the lines of the next text stand in their width: 0 centred, 1 left, 2 right, 3 block */
 static float oseg_text_w; /* the widest line of the text last laid out, in mm (a word longer than the box sticks out of it) */
 static float oseg_text(const char *t, float cx, float cy, float maxw, float size, uint32_t color, float rot, int style,
                        float ow, uint32_t ocolor, float tone, float tdens, float otone, float otdens)
@@ -1781,13 +1785,22 @@ static float oseg_text(const char *t, float cx, float cy, float maxw, float size
         int sid = ++osid, first = nsegs;
         for (int i = 0; i < nl; i++) {
             float off = (i + 0.5f) * skip - nl * skip * 0.5f; /* this line's middle, down from the middle of the text */
-            float mx = rv_sx(cx - off * si), my = rv_sy(cy + off * co), reach = (lw[i] * 0.6f + skip + ow) * rv.zoom;
+            float mx = rv_sx(cx - off * si), my = rv_sy(cy + off * co);
+            float reach = ((oseg_align && maxw > lw[i] ? maxw : lw[i]) * 0.6f + skip + ow) * rv.zoom;
             if (my + reach < 0 || my - reach > CH || mx + reach < 0 || mx - reach > CW) continue; /* not in the picture */
             /* the line the letters stand on, so that the letters' full height is centred on the line's middle */
-            float base = off + (f->asc + f->desc) * 0.5f * size, pen = -lw[i] * 0.5f;
+            float base = off + (f->asc + f->desc) * 0.5f * size, pen = -lw[i] * 0.5f, wide = 0;
             const char *p = lines[i];
             int cp, prev = 0;
+            if (oseg_align == 1 || oseg_align == 3) pen = -maxw * 0.5f;
+            if (oseg_align == 2) pen = maxw * 0.5f - lw[i];
+            if (oseg_align == 3 && tl_wrap[i] && lw[i] < maxw) { /* block: a full line's gaps are widened to reach the right edge */
+                int gaps = 0;
+                for (const char *q = lines[i]; *q; q++) gaps += *q == ' ';
+                if (gaps) wide = (maxw - lw[i]) / gaps;
+            }
             while ((cp = u8next(&p)) != 0) {
+                if (cp == ' ') pen += wide;
                 const stbtt_vertex *v;
                 int nv, adv, g = vglyph(f, cp, &adv, &v, &nv);
                 if (prev) pen += stbtt_GetGlyphKernAdvance(&f->info, prev, g) * k;
@@ -2291,7 +2304,9 @@ static void obj_segs(int id)
         break;
     }
     case OT_TEXT: /* how high the text came out is kept: its frame is drawn that high */
+        oseg_align = o->align;
         lay_text_h[id] = oseg_text(o->text, cx, cy, 2 * a, o->size, o->color, o->rot, o->font, o->oline, o->ocolor, o->tone, o->tdens, o->otone, o->otdens);
+        oseg_align = 0;
         lay_text_w[id] = oseg_text_w;
         break;
     case OT_SOUND:
@@ -5149,7 +5164,7 @@ static void gd_line(FILE *f, char *out, size_t n)
 /* is sending to Google Drive possible at all (is the program's identity there)? */
 static int gd_setup(void)
 {
-    const char *where[] = { ".", "/mnt/SDCARD/Apps/MangaDraw", "app" };
+    const char *where[] = { ".", "/mnt/SDCARD/Apps/Mangaka", "app" };
     if (gd_loaded) return gd_id[0] != 0;
     gd_loaded = 1;
     for (int i = 0; i < 3 && !gd_id[0]; i++) {
@@ -6161,7 +6176,7 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 6 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 7 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : 0; }
 
 /* button k of the right column */
 static SDL_Rect lp_brect(int k)
@@ -6917,9 +6932,14 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 7) { if (act) o->font = (o->font + 1) % LETTER_FONTS; snprintf(buf, n, "FONT   %s", letter_font_name[o->font % LETTER_FONTS]); }
         break;
     case OT_TEXT: case OT_SOUND:
-        if (k == 6) { /* a sound word only */
+        if (k == 6 && type == OT_SOUND) {
             if (act) memset(o->fr, 0, sizeof(o->fr));
             snprintf(buf, n, "LETTERS BACK IN LINE");
+        }
+        if (k == 6 && type == OT_TEXT) { /* how the lines stand in the box */
+            static const char *al[4] = { "CENTRE", "LEFT", "RIGHT", "BLOCK" };
+            if (act) o->align = (o->align + 1) & 3;
+            snprintf(buf, n, "ALIGN   %s", al[o->align & 3]);
         }
         if (k == 0) { if (act) o->size = cyc(o->size, ed_sizes, ED_SIZES); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
         if (k == 1) snprintf(buf, n, "FILL");       /* these two open the chooser of colours and tones */
@@ -7682,6 +7702,14 @@ static void script_step(void)
         }
         break;
     case 'T': if (mode == MODE_DRAW) obj_text_done(lay_active, "HELLO THERE! This is a test, isn't it?", lay_obj[lay_active].size, lay_obj[lay_active].font); break;
+    case 'l': /* a longer text in a box 60 mm wide */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_TEXT) {
+            Obj *o = &lay_obj[lay_active];
+            float m = (o->x0 + o->x1) * 0.5f;
+            o->x0 = m - 30; o->x1 = m + 30;
+            obj_text_done(lay_active, "The rain had not stopped for three days when she finally found the door.\nIt was open.", 4, 0);
+        }
+        break;
     case 'N': if (mode == MODE_DRAW) obj_text_done(lay_active, "WHAT?!\nNO WAY...\nREALLY", 5, 1); break;
     case 'w': /* a wide tail, the text moved and turned */
         if (mode == MODE_DRAW && lay_type[lay_active]) {
@@ -7862,7 +7890,7 @@ int main(int argc, char **argv)
         if (font_big) snprintf(font_path, sizeof(font_path), "%s", fonts[i]);
     }
     /* the lettering of bubbles and texts has a font of its own, which comes with the program */
-    const char *ldir[] = { "/mnt/SDCARD/Apps/MangaDraw/", "", "app/" }, **lname = letter_file;
+    const char *ldir[] = { "/mnt/SDCARD/Apps/Mangaka/", "", "app/" }, **lname = letter_file;
     for (int k = 0; k < LETTER_FILES; k++)
         for (int d = 0; d < 3 && !letter_font[k][0]; d++) {
             char path[256];
