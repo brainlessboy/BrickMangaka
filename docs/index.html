@@ -47,6 +47,9 @@ h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 .shot { margin: 0; border: 5px solid var(--ink); box-shadow: 12px 12px 0 var(--pop); transform: rotate(1.2deg); background: #4a4a4a; }
 .feature.flip .shot { transform: rotate(-1.2deg); box-shadow: -12px 12px 0 var(--pop); }
 .shot img { display: block; width: 100%; height: auto; }
+.shots { display: grid; gap: 34px; }
+.shots .shot:nth-child(2) { transform: rotate(-1deg); }
+.feature.flip .shots .shot:nth-child(2) { transform: rotate(1deg); }
 
 /* how it works: the device with numbers on it, and what each number does */
 .how { display: grid; grid-template-columns: 4fr 6fr; gap: 56px; align-items: center; padding: 64px 24px 10px; }
@@ -82,7 +85,7 @@ footer a { color: var(--pop); }
   body { font-size: 17px; }
   .feature { grid-template-columns: 1fr; gap: 30px; padding: 46px 0; }
   .feature.flip .words { order: 0; }
-  .shot, .feature.flip .shot { transform: none; box-shadow: 8px 8px 0 var(--pop); }
+  .shot, .feature.flip .shot, .shots .shot:nth-child(2), .feature.flip .shots .shot:nth-child(2) { transform: none; box-shadow: 8px 8px 0 var(--pop); }
   .steps { grid-template-columns: 1fr; gap: 44px; }
   .how { grid-template-columns: 1fr; gap: 30px; padding-top: 46px; }
   .device svg { max-width: 300px; }
@@ -172,7 +175,7 @@ footer a { color: var(--pop); }
       <div class="words">
         <p class="tag">Perspective helpers</p>
         <h2>Draw rooms that hold together</h2>
-        <p>One, two and three point perspective with vanishing points you can drag anywhere, even off the page. A fisheye grid for dizzy angles, and a plain grid in millimetres. Hide the layer when you are done and they are gone from the export.</p>
+        <p>One, two and three point perspective with vanishing points you can drag anywhere, even off the page. A fisheye grid for dizzy angles, an isometric grid for views without a vanishing point, and a plain grid in millimetres. Hide or delete the helper layer when you are done and it is gone from the export.</p>
       </div>
       <figure class="shot"><img src="shots/helper.png" alt="Screenshot: perspective helpers" loading="lazy" width="1024" height="768"></figure>
     </section>
@@ -180,9 +183,12 @@ footer a { color: var(--pop); }
       <div class="words">
         <p class="tag">Books and pages</p>
         <h2>Your shelf, always saved</h2>
-        <p>Work lives in books, and books hold pages, each with a thumbnail so you find things at a glance. Add, reorder, title and delete with the buttons. There is no save button anywhere, because every stroke is saved as you draw it.</p>
+        <p>Work lives in books, and books hold pages, laid out in pairs like an open book, each with a thumbnail so you find things at a glance. Pick the paper for a book, from A5 to A3 or square, upright or on its side, and give single pages a format of their own. Page numbers come at the press of a button, placed and sized as you like. There is no save button anywhere, because every stroke is saved as you draw it.</p>
       </div>
-      <figure class="shot"><img src="shots/library.png" alt="Screenshot: books and pages" loading="lazy" width="1024" height="768"></figure>
+      <div class="shots">
+        <figure class="shot"><img src="shots/library.png" alt="Screenshot: the library, a book with thumbnails of its pages" loading="lazy" width="1024" height="768"></figure>
+        <figure class="shot"><img src="shots/pages.png" alt="Screenshot: the pages of a book, laid out in pairs like an open book" loading="lazy" width="1024" height="768"></figure>
+      </div>
     </section>
     <section class="feature">
       <div class="words">

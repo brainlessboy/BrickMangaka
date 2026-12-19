@@ -17,7 +17,7 @@
 - 💬 **Speech bubbles** in every mood, with lettering
 - 🔊 **Sound words** with tone fills and outlines
 - ⚡ **Effects**: focus lines, speed lines, bursts
-- 📐 **Perspective helpers**: 1, 2 and 3 point, fisheye, grid
+- 📐 **Perspective helpers**: 1, 2 and 3 point, fisheye, isometric, grid
 - 📚 **Books and pages** that save themselves
 - 📤 **Vector PDF export**, sent straight to your Google Drive
 - 🔍 **All vector**: sharp at every zoom and every print size
