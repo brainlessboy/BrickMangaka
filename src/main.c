@@ -34,8 +34,10 @@
 
 /* ---------- document ---------- */
 
-#define PAGE_W_MM 210.0f
-#define PAGE_H_MM 297.0f
+/* the paper of the open book, mm; a book without a setting is A4 upright */
+static float page_w_mm = 210.0f, page_h_mm = 297.0f;
+#define PAGE_W_MM page_w_mm
+#define PAGE_H_MM page_h_mm
 
 #define PRESSURE_MIN 0.15f /* at the lightest touch a line is this fraction of its full width */
 
@@ -133,7 +135,9 @@ static void strokes_clear(void)
 #define MAX_RUNS 8                  /* pictures shared by object layers that follow each other in the stack */
 #define MAX_BUFS (MAX_LAYERS + MAX_RUNS)
 /* what a layer is: ink to draw on, or one object that is edited by its handles */
-enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE };
+enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE, OT_SOUND };
+/* a sound word is a text whose letters each have a size of their own */
+#define IS_TEXT(t) ((t) == OT_TEXT || (t) == OT_SOUND)
 #define OBJ_TEXT_MAX 160
 #define LETTER_FONTS 6              /* choices of lettering: two fonts, each regular, bold and italic */
 #define LETTER_FILES (LETTER_FONTS + 1) /* and one more font that is not a choice: */
@@ -183,6 +187,7 @@ static float lay_text_h[MAX_LAYERS], lay_text_w[MAX_LAYERS]; /* by number: how h
 static int lay_n = 1;               /* how many layers the page has */
 static int lay_order[MAX_LAYERS];   /* their numbers, from the bottom one to the top one */
 static int lay_vis[MAX_LAYERS];     /* by number: shown or hidden */
+static int lay_op[MAX_LAYERS];      /* by number: how opaque the whole layer is, in percent */
 static int lay_active;              /* number of the layer being drawn on */
 #define LAYER_NAME_MAX 32
 static char lay_name[MAX_LAYERS][LAYER_NAME_MAX]; /* by number; "" = not named, shown as "Layer N" */
@@ -191,7 +196,7 @@ static void layers_default(void)
 {
     lay_n = 1;
     lay_order[0] = 0;
-    for (int i = 0; i < MAX_LAYERS; i++) { lay_vis[i] = 1; lay_name[i][0] = 0; lay_type[i] = OT_INK; }
+    for (int i = 0; i < MAX_LAYERS; i++) { lay_vis[i] = 1; lay_op[i] = 100; lay_name[i][0] = 0; lay_type[i] = OT_INK; }
     lay_active = 0;
 }
 
@@ -237,6 +242,10 @@ static int layer_exists(int id)
 #define REC_LNAME  0xFFFFFFF9u /* a layer's name: its number, then 32 bytes of text. Written after REC_LAYERS. */
 #define REC_OBJ    0xFFFFFFF7u /* an object layer: its number, its kind, a length, then that many bytes of its
                                   settings. Written after REC_LAYERS, and again whenever the object changes. */
+#define REC_LOP    0xFFFFFFF6u /* a layer's opacity: its number, then percent. Written after REC_LAYERS, for layers
+                                  that are not fully opaque. */
+#define REC_PAPER  0xFFFFFFF5u /* the page's own paper: format, then 1 if it lies on its side. Written after
+                                  REC_LAYERS, for a page that does not use the book's paper. */
 #define REC_WIDTH  0xFFFFFFFDu /* + the ink line's width in mm, then a normal record; without it the width is 1 mm */
 static char data_dir[512] = "/mnt/SDCARD/MangaDraw";
 static FILE *page_fp; /* the open page, for appending */
@@ -247,6 +256,52 @@ static void book_path(char *out, size_t n, int book) { snprintf(out, n, "%s/book
 static void page_path(char *out, size_t n, int book, int page)
 {
     snprintf(out, n, "%s/book_%04d/page_%04d.mdp", data_dir, book, page);
+}
+
+/*
+ * The paper is a setting of the book too: its format and which way it lies.
+ * What is drawn keeps its place measured from the top left corner. A page can
+ * have a paper of its own, kept in the page file (REC_PAPER).
+ */
+typedef struct { int fmt, land; } Paper;
+#define PAPER_FMTS 6
+static const char *paper_name[PAPER_FMTS] = { "A5", "B5", "A4", "B4", "A3", "SQUARE" };
+static const float paper_mm[PAPER_FMTS][2] = { { 148, 210 }, { 182, 257 }, { 210, 297 }, { 257, 364 }, { 297, 420 }, { 210, 210 } };
+static Paper book_paper = { 2, 0 }; /* of the open book */
+static Paper page_paper = { -1, 0 }; /* of the page that is loaded, where it has a paper of its own; fmt -1: the book's */
+
+static void paper_apply(const Paper *c)
+{
+    if (c->fmt < 0) c = &book_paper;
+    page_w_mm = paper_mm[c->fmt][c->land ? 1 : 0];
+    page_h_mm = paper_mm[c->fmt][c->land ? 0 : 1];
+}
+
+/* read a book's paper and make it the paper everything is measured on */
+static void paper_use(int book)
+{
+    char path[640];
+    int v[2];
+    book_paper = (Paper){ 2, 0 };
+    snprintf(path, sizeof(path), "%s/book_%04d/format.txt", data_dir, book);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        if (fscanf(f, "%d %d", &v[0], &v[1]) == 2 && v[0] >= 0 && v[0] < PAPER_FMTS) book_paper = (Paper){ v[0], v[1] != 0 };
+        fclose(f);
+    }
+    paper_apply(&book_paper);
+}
+
+static void paper_save(int book, const Paper *c)
+{
+    char path[640];
+    snprintf(path, sizeof(path), "%s/book_%04d/format.txt", data_dir, book);
+    FILE *f = fopen(path, "wb");
+    if (!f) { printf("cannot write %s: %s\n", path, strerror(errno)); return; }
+    fprintf(f, "%d %d\n", c->fmt, c->land);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
 }
 
 static int page_create(int book, int page)
@@ -266,6 +321,8 @@ static void page_load(int book, int page)
     char path[640];
     strokes_clear();
     layers_default();
+    page_paper.fmt = -1; /* the book's paper, unless the file says otherwise */
+    paper_apply(&page_paper);
     page_len = 0;
     page_legacy = 0;
     page_path(path, sizeof(path), book, page);
@@ -284,6 +341,8 @@ static void page_load(int book, int page)
                 if (fread(&cnt, 4, 1, f) != 1 || cnt < 1 || cnt > MAX_LAYERS) break;
                 if (fread(v, 8, cnt, f) != cnt || fread(&act, 4, 1, f) != 1) break;
                 layers_default();
+                page_paper.fmt = -1; /* a paper of the page's own follows this record, if it has one */
+                paper_apply(&page_paper);
                 lay_n = 0;
                 for (uint32_t i = 0; i < cnt; i++)
                     if (v[2 * i] < MAX_LAYERS && !layer_exists((int)v[2 * i])) {
@@ -305,7 +364,7 @@ static void page_load(int book, int page)
                 if (fread(&o, 1, take, f) != take) break;
                 while (rest > 0 && fgetc(f) != EOF) rest--;
                 if (rest > 0) break;
-                if (h[0] < MAX_LAYERS && h[1] >= OT_PANELS && h[1] <= OT_GUIDE) {
+                if (h[0] < MAX_LAYERS && h[1] >= OT_PANELS && h[1] <= OT_SOUND) {
                     float *fl[] = { &o.x0, &o.y0, &o.x1, &o.y1, &o.tx, &o.ty, &o.line, &o.size, &o.gap,
                                     &o.tail, &o.tdx, &o.tdy, &o.rot, &o.oline, &o.tone, &o.tdens, &o.otone, &o.otdens };
                     for (int i = 0; i < 18; i++)
@@ -331,8 +390,9 @@ static void page_load(int book, int page)
                         o.nfr = 0;
                         for (int k = 0; k < 4; k++)
                             if (!isfinite(o.fr[0].xy[k])) o.fr[0].xy[k] = 0;
-                        if (o.style < 0 || o.style > 4) o.style = 0;
+                        if (o.style < 0 || o.style > 5) o.style = 0;
                     }
+                    if (h[1] == OT_SOUND) o.nfr = 0; /* its letters' sizes are kept where panels keep their tape */
                     if (h[1] == OT_PANELS) {
                         int tape = o.nfr > 0;
                         for (int i = 0; i < o.nfr; i++)
@@ -345,6 +405,20 @@ static void page_load(int book, int page)
                 }
                 good = ftell(f);
                 meta += good - rec_start;
+                continue;
+            }
+            if (n == REC_PAPER) {
+                uint32_t v[2];
+                if (fread(v, 4, 2, f) != 2) break;
+                if (v[0] < PAPER_FMTS) { page_paper = (Paper){ (int)v[0], v[1] != 0 }; paper_apply(&page_paper); }
+                good = ftell(f);
+                continue;
+            }
+            if (n == REC_LOP) {
+                uint32_t v[2];
+                if (fread(v, 4, 2, f) != 2) break;
+                if (v[0] < MAX_LAYERS) lay_op[v[0]] = v[1] > 100 ? 100 : (int)v[1];
+                good = ftell(f);
                 continue;
             }
             if (n == REC_LNAME) {
@@ -486,6 +560,17 @@ static long layers_write(FILE *f)
         fwrite(nm, 1, sizeof(nm), f);
         len += 8 + (long)sizeof(nm);
     }
+    for (int z = 0; z < lay_n; z++) { /* how opaque the layers are that are not fully so */
+        uint32_t oh[3] = { REC_LOP, (uint32_t)lay_order[z], (uint32_t)lay_op[lay_order[z]] };
+        if (oh[2] == 100) continue;
+        fwrite(oh, 4, 3, f);
+        len += 12;
+    }
+    if (page_paper.fmt >= 0) { /* the page's own paper */
+        uint32_t ph[3] = { REC_PAPER, (uint32_t)page_paper.fmt, (uint32_t)page_paper.land };
+        fwrite(ph, 4, 3, f);
+        len += 12;
+    }
     for (int z = 0; z < lay_n; z++) /* and the objects */
         if (lay_type[lay_order[z]]) len += obj_write(f, lay_order[z]);
     return len;
@@ -493,7 +578,7 @@ static long layers_write(FILE *f)
 
 static int layers_are_default(void)
 {
-    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_active == 0 && !lay_name[0][0];
+    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_op[0] == 100 && lay_active == 0 && !lay_name[0][0] && page_paper.fmt < 0;
 }
 
 /* the layers changed: remember that in the page file */
@@ -636,6 +721,7 @@ static const int pn_sizes[] = { 3, 4, 5, 6, 8, 10 }; /* height of the type, mm *
 #define PN_START_MAX 9999
 static PageNo book_pn;  /* of the open book */
 static int pn_open, pn_row; /* its settings are shown over the list of pages; the row chosen there */
+static Paper pn_page;       /* the paper of the page selected in the list, while those settings are shown */
 static PageNo pn_as;    /* how the number of the page being rendered is set */
 static int pn_no = -1;  /* and that number; -1: none */
 
@@ -760,6 +846,7 @@ static void page_clip(int *x0, int *y0, int *x1, int *y1)
  * strokes must be drawn in the order they were made.
  */
 static int shown_nz, shown_z_id[MAX_BUFS]; /* the pictures the canvas was put together from, bottom to top */
+static int shown_z_op[MAX_BUFS];           /* and how opaque each is laid down, 0..255 */
 static uint32_t *layers[MAX_BUFS]; /* by layer number (object layers: by shared picture, from MAX_LAYERS on): CW*CH, the ink of that layer in the shown view */
 static uint32_t *layer_base; /* one layer without the stroke that is being drawn right now */
 static int base_valid, base_layer; /* whether layer_base is up to date, and which layer it is of */
@@ -1005,6 +1092,14 @@ static inline uint32_t px_erase(uint32_t d, int c)
            (div255(((d >> 8) & 0xff) * k) << 8) | div255((d & 0xff) * k);
 }
 
+/* a layer pixel made more see-through: op is 0..255 */
+static inline uint32_t px_fade(uint32_t l, int op)
+{
+    uint32_t k = (uint32_t)op;
+    return (div255((l >> 24) * k) << 24) | (div255(((l >> 16) & 0xff) * k) << 16) |
+           (div255(((l >> 8) & 0xff) * k) << 8) | div255((l & 0xff) * k);
+}
+
 /* a layer pixel laid over a solid background pixel */
 static inline uint32_t px_over(uint32_t l, uint32_t bg)
 {
@@ -1180,7 +1275,7 @@ static inline uint32_t compose_px(size_t o)
     uint32_t c = PAPER;
     for (int z = 0; z < shown_nz; z++) {
         const uint32_t *l = layers[shown_z_id[z]];
-        if (l) c = px_over(l[o], c);
+        if (l && l[o]) c = px_over(shown_z_op[z] == 255 ? l[o] : px_fade(l[o], shown_z_op[z]), c);
     }
     return c;
 }
@@ -1719,6 +1814,142 @@ static float oseg_text(const char *t, float cx, float cy, float maxw, float size
     return nl * skip;
 }
 
+/*
+ * A sound word. It is a text that is not broken into lines by its box (only
+ * where a line break was typed), and each of its letters has a size, a place
+ * and a turn of its own. They are kept by the letter's place in the text, in
+ * the numbers of fr[] taken as one row of MAX_FRAMES * 16: first the sizes (a
+ * factor on the size of the text; 0 = not set = 1), then how far the letter
+ * is moved to the right and down from where it would stand (in sizes of the
+ * text, along the word), then how far it is turned (radians). The first
+ * SOUND_LETTERS letters can be set; a letter grows, shrinks and turns about
+ * its own middle.
+ */
+#define SOUND_MIN 0.3f
+#define SOUND_MAX 4.0f
+#define SOUND_LETTERS (MAX_FRAMES * 16 / 4)
+typedef struct { int idx, cp; float x, mid, s, adv, ox, oy, rot; } SLetter; /* x: its left edge from the middle of the text,
+                                                mid: the middle of its line, down from the middle of the text, ox, oy: moved, mm */
+/* which: 0 size, 1 moved right, 2 moved down, 3 turned */
+static float sound_get(const Obj *o, int idx, int which)
+{
+    if (idx < 0 || idx >= SOUND_LETTERS) return which ? 0 : 1;
+    int i = which * SOUND_LETTERS + idx;
+    float v = o->fr[i / 16].xy[i % 16];
+    if (!isfinite(v)) v = 0;
+    if (which == 0) return !(v > 0) ? 1 : v < SOUND_MIN ? SOUND_MIN : v > SOUND_MAX ? SOUND_MAX : v;
+    if (which == 3) return v < -3.1416f ? -3.1416f : v > 3.1416f ? 3.1416f : v;
+    return v < -40 ? -40 : v > 40 ? 40 : v;
+}
+
+static void sound_set(Obj *o, int idx, int which, float v)
+{
+    if (idx < 0 || idx >= SOUND_LETTERS) return;
+    int i = which * SOUND_LETTERS + idx;
+    o->fr[i / 16].xy[i % 16] = v;
+}
+
+static float sound_scale(const Obj *o, int idx) { return sound_get(o, idx, 0); }
+
+/* where the letters stand; returns how many, w and h get the size of the whole */
+static int sound_layout(const Obj *o, SLetter *L, float *w, float *h)
+{
+    VFont *f = vfont_get(o->font);
+    *w = *h = 0;
+    if (!f || !o->text[0]) return 0;
+    float k = f->em * o->size, skip = f->skip * o->size, pen = 0, top = 0, big = 0, prevs = 1;
+    int n = 0, idx = 0, line0 = 0, prev = 0;
+    const char *p = o->text;
+    for (;;) {
+        int cp = u8next(&p);
+        if (cp == 0 || cp == '\n') { /* the line is done: centred, and as high as its biggest letter */
+            float lh = skip * (big > 0 ? big : 1);
+            for (int i = line0; i < n; i++) { L[i].x -= pen * 0.5f; L[i].mid = top + lh * 0.5f; }
+            if (pen > *w) *w = pen;
+            top += lh;
+            line0 = n; pen = 0; prev = 0; big = 0;
+            if (!cp) break;
+            idx++;
+            continue;
+        }
+        float sc = sound_scale(o, idx);
+        int adv, g = vglyph(f, cp, &adv, NULL, NULL);
+        if (prev) pen += stbtt_GetGlyphKernAdvance(&f->info, prev, g) * k * (sc < prevs ? sc : prevs);
+        if (n < OBJ_TEXT_MAX) {
+            L[n].idx = idx; L[n].cp = cp; L[n].x = pen; L[n].mid = 0; L[n].s = sc; L[n].adv = adv * k * sc;
+            L[n].ox = sound_get(o, idx, 1) * o->size; L[n].oy = sound_get(o, idx, 2) * o->size; L[n].rot = sound_get(o, idx, 3);
+            n++;
+        }
+        if (sc > big) big = sc;
+        pen += adv * k * sc;
+        prev = g; prevs = sc;
+        idx++;
+    }
+    for (int i = 0; i < n; i++) L[i].mid -= top * 0.5f;
+    *h = top;
+    return n;
+}
+
+/* the sound word of a layer, about cx, cy; returns its height. Colours, outline and tones as for a text. */
+static float oseg_sound(const Obj *o, float cx, float cy)
+{
+    SLetter L[OBJ_TEXT_MAX];
+    float w, h, size = o->size, ow = o->oline;
+    int n = sound_layout(o, L, &w, &h);
+    oseg_text_w = w;
+    if (!n) return 0;
+    VFont *f = vfont_get(o->font);
+    if (size * rv.zoom < 2) return h; /* too small to read: left out */
+    {
+        float far = 0;
+        for (int i = 0; i < n; i++) {
+            if (fabsf(L[i].ox) > far) far = fabsf(L[i].ox);
+            if (fabsf(L[i].oy) > far) far = fabsf(L[i].oy);
+        }
+        float mx = rv_sx(cx), my = rv_sy(cy), reach = (w * 0.6f + h + ow + far * 1.5f) * rv.zoom;
+        if (my + reach < 0 || my - reach > CH || mx + reach < 0 || mx - reach > CW) return h; /* not in the picture */
+    }
+    int lean = letter_lean(o->font);
+    float wco = cosf(o->rot), wsi = sinf(o->rot);
+    if (ow > 0 && ow * rv.zoom < 1) ow = 1 / rv.zoom;
+    float bw0 = o->font % 3 == 1 ? size * (o->font >= 3 ? 0.015f : 0.035f) : 0;
+    struct { int line; uint32_t color; int toned; } pass[4];
+    int npass = 0;
+    if (ow > 0 && o->otone > 0) { pass[npass].line = 1; pass[npass].color = 0xffffff; pass[npass++].toned = 0; }
+    if (ow > 0) { pass[npass].line = 1; pass[npass].color = o->ocolor; pass[npass++].toned = o->otone > 0 ? 2 : 0; }
+    if (o->tone > 0 || (ow > 0 && o->otone > 0)) { pass[npass].line = 0; pass[npass].color = 0xffffff; pass[npass++].toned = 0; }
+    pass[npass].line = 0; pass[npass].color = o->color; pass[npass++].toned = o->tone > 0;
+    for (int ps = 0; ps < npass; ps++) {
+        int sid = ++osid, first = nsegs;
+        for (int i = 0; i < n; i++) {
+            const stbtt_vertex *v;
+            int nv, adv;
+            vglyph(f, L[i].cp, &adv, &v, &nv);
+            if (nv <= 0) continue;
+            float k = f->em * size * L[i].s, bw = bw0 * L[i].s;
+            /* the letter's middle on the page; from there it is laid out turned by the word's turn and its own */
+            float lx = L[i].x + L[i].adv * 0.5f + L[i].ox, ly = L[i].mid + L[i].oy;
+            float mx = cx + lx * wco - ly * wsi, my = cy + lx * wsi + ly * wco;
+            float co = cosf(o->rot + L[i].rot), si = sinf(o->rot + L[i].rot);
+            float base = (f->asc + f->desc) * 0.5f * size * L[i].s, pen = -L[i].adv * 0.5f;
+            vt_m[0] = k * co; vt_m[1] = k * si;  vt_m[2] = mx + pen * co - base * si;
+            vt_m[3] = k * si; vt_m[4] = -k * co; vt_m[5] = my + pen * si + base * co;
+            if (lean) { vt_m[1] += vt_m[0] * 0.21f; vt_m[4] += vt_m[3] * 0.21f; }
+            vt_shape(v, nv, k * rv.zoom);
+            if (pass[ps].line) vt_stroke(ow + bw, pass[ps].color, sid);
+            else {
+                vt_fill(pass[ps].color, sid);
+                if (bw > 0) vt_stroke(bw, pass[ps].color, sid);
+            }
+        }
+        for (int i = first; i < nsegs && pass[ps].toned; i++) {
+            if (pass[ps].toned == 1) seg_tone(&segs[i], o->tone, o->tdens, cy - h * 0.5f, cy + h * 0.5f);
+            else seg_tone(&segs[i], o->otone, o->otdens, cy - h * 0.5f, cy + h * 0.5f);
+        }
+    }
+    return h;
+}
+
 /* the page number: black typewriter figures near an edge of the paper */
 static void pn_segs(void)
 {
@@ -1897,6 +2128,7 @@ static void effect_segs(const Obj *o)
  *   style 2  three point: a third one above or below
  *   style 3  spheric: the curved lines of a fisheye view, in the oval the box holds
  *   style 4  grid: squares of a set size
+ *   style 5  isometric: upright lines and lines 30 degrees up to either side, edges of a set length
  * The first vanishing point is the knob (tx, ty); the second and third are
  * kept in fr[0].xy. All lines end at the box.
  */
@@ -1980,6 +2212,21 @@ static void guide_segs(const Obj *o)
         oseg_line(cx - a, cy + b, hw, cx + a, cy + b, hw, col[0], sid);
         return;
     }
+    if (o->style == 5) { /* isometric: three sets of lines through the middle of the box, 60 degrees apart */
+        static const float dir[3][2] = { { 0, 1 }, { 0.8660254f, -0.5f }, { 0.8660254f, 0.5f } };
+        float d = (o->size < 1 ? 1 : o->size) * 0.8660254f; /* between two lines, for edges of the set length */
+        int K = (int)((a + b) / d) + 1;
+        for (int f = 0; f < 3; f++) {
+            float dx = dir[f][0], dy = dir[f][1];
+            int sid = ++osid;
+            for (int i = -K; i <= K; i++) {
+                float px = cx - dy * d * i, py = cy + dx * d * i, t0 = -1e6f, t1 = 1e6f;
+                if (!box_clip(px, py, dx, dy, o, &t0, &t1) || t1 - t0 < 0.01f) continue;
+                oseg_line(px + dx * t0, py + dy * t0, hw, px + dx * t1, py + dy * t1, hw, col[f], sid);
+            }
+        }
+        return;
+    }
     /* spheric: curves from top to bottom and from side to side, as on a globe seen head on, and lines to the middle */
     enum { STEPS = 32 };
     int n = N / 4 < 3 ? 3 : N / 4, sid1 = ++osid, sid2 = ++osid, sid3 = ++osid, sid4 = ++osid;
@@ -2047,6 +2294,10 @@ static void obj_segs(int id)
         lay_text_h[id] = oseg_text(o->text, cx, cy, 2 * a, o->size, o->color, o->rot, o->font, o->oline, o->ocolor, o->tone, o->tdens, o->otone, o->otdens);
         lay_text_w[id] = oseg_text_w;
         break;
+    case OT_SOUND:
+        lay_text_h[id] = oseg_sound(o, cx, cy);
+        lay_text_w[id] = oseg_text_w;
+        break;
     case OT_EFFECT: effect_segs(o); break;
     case OT_GUIDE: guide_segs(o); break;
     default: break;
@@ -2055,6 +2306,7 @@ static void obj_segs(int id)
 
 /* what a render works on: the shown layers from the bottom up, and each one's run of segments */
 static int job_nz, job_z_id[MAX_BUFS], job_z0[MAX_BUFS], job_z1[MAX_BUFS];
+static int job_z_op[MAX_BUFS]; /* how opaque each is laid over what lies below, 0..255 */
 
 /* the segments of the first `count` strokes: layer by layer, in drawing order within a layer */
 static void build_segs(int count)
@@ -2071,11 +2323,14 @@ static void build_segs(int count)
     for (int z = 0; z < lay_n; z++) {
       int id = lay_order[z];
       if (!lay_vis[id]) continue;
-      if (lay_type[id]) { /* an object: its pieces join those of the object layers right below it */
+      int op = (lay_op[id] * 255 + 50) / 100;
+      if (lay_type[id]) { /* an object: its pieces join those of the object layers right below it that are as opaque */
+          if (run_open && job_z_op[job_nz] != op) { job_nz++; run_open = 0; }
           if (!run_open) {
               if (nrun >= MAX_RUNS) continue;
               job_z_id[job_nz] = MAX_LAYERS + nrun++;
               job_z0[job_nz] = nsegs;
+              job_z_op[job_nz] = op;
               run_open = 1;
           }
           obj_segs(id);
@@ -2084,6 +2339,7 @@ static void build_segs(int count)
       }
       if (run_open) { job_nz++; run_open = 0; }
       job_z_id[job_nz] = id;
+      job_z_op[job_nz] = op;
       job_z0[job_nz] = nsegs;
       for (int i = 0; i < count; i++) {
         Stroke *s = &strokes[i];
@@ -2123,10 +2379,12 @@ static void build_segs(int count)
       }
       job_z1[job_nz++] = nsegs;
     }
-    if (pn_no >= 0) { /* the page number lies over everything, like an object layer on top */
+    if (pn_no >= 0) { /* the page number lies over everything, like a fully opaque object layer on top */
+        if (run_open && job_z_op[job_nz] != 255) { job_nz++; run_open = 0; }
         if (!run_open && nrun < MAX_RUNS) {
             job_z_id[job_nz] = MAX_LAYERS + nrun++;
             job_z0[job_nz] = job_z1[job_nz] = nsegs;
+            job_z_op[job_nz] = 255;
             run_open = 1;
         }
         if (run_open) { pn_segs(); job_z1[job_nz] = nsegs; }
@@ -2211,8 +2469,14 @@ static void render_band(int b)
         /* this layer over the paper and the layers below it */
         for (int y = cy0; y < cy1; y++) {
             uint32_t *lrow = lay + (size_t)y * CW, *brow = job_buf + (size_t)y * CW;
-            for (int x = cx0; x < cx1; x++)
-                if (lrow[x]) brow[x] = px_over(lrow[x], brow[x]);
+            int op = job_z_op[z];
+            if (op == 255) {
+                for (int x = cx0; x < cx1; x++)
+                    if (lrow[x]) brow[x] = px_over(lrow[x], brow[x]);
+            } else if (op > 0) {
+                for (int x = cx0; x < cx1; x++)
+                    if (lrow[x]) brow[x] = px_over(px_fade(lrow[x], op), brow[x]);
+            }
         }
     }
 }
@@ -2353,6 +2617,7 @@ static void redraw_all(void)
     shown = rv;
     shown_nz = job_nz;
     memcpy(shown_z_id, job_z_id, sizeof(shown_z_id));
+    memcpy(shown_z_op, job_z_op, sizeof(shown_z_op));
     live_replay(count);
     dirty_all();
 }
@@ -2393,6 +2658,7 @@ static int job_poll(void)
     shown = job_view;
     shown_nz = job_nz;
     memcpy(shown_z_id, job_z_id, sizeof(shown_z_id));
+    memcpy(shown_z_op, job_z_op, sizeof(shown_z_op));
     job_active = 0;
     live_replay(job_strokes); /* whatever the pen drew while the job was running */
     dirty_all();
@@ -2598,6 +2864,10 @@ static const uint32_t palette[PAL_ROWS * PAL_COLS] = {
 static uint32_t pen_color = 0x000000;
 static int panel_open, panel_sel;
 static int lpanel_open; /* the layers panel (second lit top button) */
+static int lp_drag = -1; /* the layer whose opacity slider the pen holds, or -1 */
+static void lpanel_drag(float x);
+static void lpanel_drag_end(void);
+static void lpanel_opacity_step(void);
 static void lpanel_tap(float x, float y);
 #define SW 64          /* a colour square */
 #define SW_STEP 74
@@ -3296,6 +3566,9 @@ static void pen_sample(void)
         if (pen.touching && !was_down) {
             if (panel_open) panel_tap(pen.sx, pen.sy);
             else lpanel_tap(pen.sx, pen.sy);
+        } else if (lpanel_open && lp_drag >= 0) { /* an opacity slider follows the pen until it is lifted */
+            if (pen.touching) lpanel_drag(pen.sx);
+            else lpanel_drag_end();
         }
         was_down = pen.touching;
         return;
@@ -3746,9 +4019,10 @@ static SDL_Renderer *ren;
 static SDL_Texture *tex;         /* the canvas on the graphics chip */
 static TTF_Font *font_big, *font_small;
 
-#define THUMB_W 150
-#define THUMB_H 212
-#define GRID_COLS 5
+#define THUMB_W 140   /* the box a small picture of a page fits in */
+#define THUMB_H 198
+#define GRID_COLS 6    /* an even number: the pages lie in pairs, as in the open book */
+#define PAIR_GAP 4      /* between the two pages of a pair */
 #define GRID_ROWS 2
 #define CELL_W 184
 #define CELL_H 290
@@ -3798,12 +4072,24 @@ static void library_scan(void)
     }
 }
 
+/* the size of the current paper's small picture in a box of w x h */
+static void thumb_fit(int w, int h, int *tw, int *th)
+{
+    float z = w / PAGE_W_MM < h / PAGE_H_MM ? w / PAGE_W_MM : h / PAGE_H_MM;
+    *tw = (int)lroundf(PAGE_W_MM * z);
+    *th = (int)lroundf(PAGE_H_MM * z);
+    if (*tw < 1) *tw = 1;
+    if (*th < 1) *th = 1;
+}
+
 /* make a small picture of a page */
 static SDL_Texture *thumb_render(int book, int page, int w, int h)
 {
     static uint32_t buf[THUMB_W * THUMB_H], lay[THUMB_W * THUMB_H]; /* large enough for both thumbnail sizes */
+    paper_use(book);
     page_load(book, page);
     int ocw = CW, och = CH;
+    thumb_fit(w, h, &w, &h);
     CW = w;
     CH = h;
     min_radius_px = 0.45f;
@@ -3814,6 +4100,8 @@ static SDL_Texture *thumb_render(int book, int page, int w, int h)
     CW = ocw;
     CH = och;
     strokes_clear();
+    page_paper.fmt = -1;
+    paper_apply(&page_paper);
     SDL_Texture *t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h);
     if (t) SDL_UpdateTexture(t, NULL, buf, w * 4);
     return t;
@@ -3907,6 +4195,8 @@ static void page_leave(void)
     job_drain();
     page_close();
     pn_no = -1; /* the small pictures of pages carry no number */
+    page_paper.fmt = -1; /* and the list of pages is laid out for the book's paper */
+    paper_apply(&page_paper);
     printf("close book %d page %d: %d strokes\n", cur_book, cur_page, nstrokes);
     fflush(stdout);
     strokes_clear();
@@ -3922,6 +4212,7 @@ static void page_leave(void)
 static void book_open(int book)
 {
     cur_book = book;
+    paper_use(book);
     pn_load(book, &book_pn);
     book_scan();
     sel_page = 0;
@@ -3962,7 +4253,7 @@ static void move_button(int b)
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: to = sel_page + 1; break;
     case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (sel_page >= GRID_COLS) to = sel_page - GRID_COLS; break;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
-        if (sel_page / GRID_COLS < (npages - 1) / GRID_COLS) to = sel_page + GRID_COLS;
+        if ((sel_page + 1) / GRID_COLS < npages / GRID_COLS) to = sel_page + GRID_COLS;
         break;
     case SDL_CONTROLLER_BUTTON_A:
     case SDL_CONTROLLER_BUTTON_B:
@@ -4229,7 +4520,7 @@ static void title_button(int b)
  *  - ink that lets the paper show through is a group painted in one go.
  */
 #define EXP_Z 50.0f        /* pieces are made at this many units per mm */
-#define EXP_N 16384        /* and on a canvas this large, so nothing is left out as "off screen" */
+#define EXP_N 32768        /* and on a canvas this large, so nothing is left out as "off screen" */
 #define PT (72.0f / 25.4f) /* PDF units per mm */
 #define PDF_W (PAGE_W_MM * PT)
 #define PDF_H (PAGE_H_MM * PT)
@@ -4653,7 +4944,10 @@ static int pdf_page(int parent)
         }
         if (!any) continue;
         int f = pdf_form(&c, 0);
-        buf_f(&page, "/F%d Do\n", f);
+        if (job_z_op[z] < 255) { /* the layer as a whole, see-through */
+            buf_f(&pdf_gs, "/GL%d << /ca %.4f /CA %.4f >> ", ++pdf_ngs, job_z_op[z] / 255.0f, job_z_op[z] / 255.0f);
+            buf_f(&page, "q /GL%d gs /F%d Do Q\n", pdf_ngs, f);
+        } else buf_f(&page, "/F%d Do\n", f);
     }
     buf_s(&page, "Q\n");
     int content = pdf_new(), id = pdf_new();
@@ -5169,6 +5463,7 @@ static void export_pdf(int book, const int *pages, int n, int first_no)
     pdf_pat_dict = pdf_new();
     Buf kids = { 0 };
     PageNo pn;
+    paper_use(book);
     pn_load(book, &pn);
     for (int i = 0; i < n; i++) {
         page_load(book, pages[i]);
@@ -5177,6 +5472,8 @@ static void export_pdf(int book, const int *pages, int n, int first_no)
         strokes_clear();
     }
     pn_no = -1;
+    page_paper.fmt = -1;
+    paper_apply(&page_paper);
     Buf b = { 0 };
     buf_s(&b, "<< ");
     for (int i = 0; i < pdf_npat; i++) buf_f(&b, "/P%d %d 0 R ", pdf_pat[i].id, pdf_pat[i].id);
@@ -5223,7 +5520,7 @@ static void pn_button(int b)
     ui_dirty = 1;
     switch (b) {
     case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (pn_row > 0) pn_row--; return;
-    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (pn_row < 3) pn_row++; return;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (pn_row < (sel_page < npages ? 7 : 5)) pn_row++; return;
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  d = -1; break;
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
     case SDL_CONTROLLER_BUTTON_A:          d = 1; break;
@@ -5231,11 +5528,36 @@ static void pn_button(int b)
     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: pn_open = 0; return;
     default: return;
     }
+    if (pn_row < 2) { /* the paper: the small pictures of the pages are made again on it */
+        if (pn_row == 0) book_paper.fmt = (book_paper.fmt + d + PAPER_FMTS) % PAPER_FMTS;
+        else book_paper.land = !book_paper.land;
+        paper_save(cur_book, &book_paper);
+        paper_apply(&book_paper);
+        book_scan();
+        return;
+    }
+    if (pn_row >= 6) { /* the selected page's own paper: written into its file */
+        if (sel_page >= npages) return;
+        if (pn_row == 6) pn_page.fmt = (pn_page.fmt + 1 + d + PAPER_FMTS + 1) % (PAPER_FMTS + 1) - 1; /* -1: the book's */
+        else if (pn_page.fmt < 0) pn_page = (Paper){ book_paper.fmt, !book_paper.land }; /* the book's, the other way up */
+        else pn_page.land = !pn_page.land;
+        if (pn_page.fmt < 0) pn_page.land = 0;
+        page_load(cur_book, page_ids[sel_page]);
+        page_paper = pn_page;
+        page_rewrite(cur_book, page_ids[sel_page]);
+        strokes_clear();
+        page_paper.fmt = -1;
+        paper_apply(&page_paper);
+        if (thumbs[sel_page]) SDL_DestroyTexture(thumbs[sel_page]);
+        thumbs[sel_page] = NULL;
+        thumb_done[sel_page] = 0; /* its small picture is made again */
+        return;
+    }
     PageNo *c = &book_pn;
-    if (pn_row == 0) c->on = !c->on;
-    if (pn_row == 1) c->pos = (c->pos + d + PN_POS) % PN_POS;
-    if (pn_row == 2) c->start = c->start + d < 0 ? 0 : c->start + d > PN_START_MAX ? PN_START_MAX : c->start + d;
-    if (pn_row == 3) c->size = (c->size + d + PN_SIZES) % PN_SIZES;
+    if (pn_row == 2) c->on = !c->on;
+    if (pn_row == 3) c->pos = (c->pos + d + PN_POS) % PN_POS;
+    if (pn_row == 4) c->start = c->start + d < 0 ? 0 : c->start + d > PN_START_MAX ? PN_START_MAX : c->start + d;
+    if (pn_row == 5) c->size = (c->size + d + PN_SIZES) % PN_SIZES;
     pn_save(cur_book, c);
 }
 
@@ -5262,9 +5584,9 @@ static void ui_button(int b)
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  if (*sel > 0) (*sel)--; break;
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: if (*sel < count) (*sel)++; break;
     case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (*sel >= GRID_COLS) *sel -= GRID_COLS; break;
-    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN: /* the first place of the list stays empty: page 1 is a right-hand page */
         if (*sel + GRID_COLS <= count) *sel += GRID_COLS;
-        else if (*sel / GRID_COLS < count / GRID_COLS) *sel = count;
+        else if ((*sel + 1) / GRID_COLS < (count + 1) / GRID_COLS) *sel = count;
         break;
     case SDL_CONTROLLER_BUTTON_A:
         if (!in_book) {
@@ -5343,8 +5665,19 @@ static void ui_button(int b)
     case SDL_CONTROLLER_BUTTON_Y: /* pick up the selected page to move it */
         if (in_book && sel_page < npages && npages > 1) moving = 1;
         break;
-    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: /* the page numbers of this book */
-        if (in_book) { pn_open = 1; pn_row = 0; }
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: /* the settings of this book: paper, page numbers; and the selected page's paper */
+        if (in_book) {
+            pn_open = 1;
+            pn_row = 0;
+            pn_page = (Paper){ -1, 0 };
+            if (sel_page < npages) { /* what paper that page has is in its file */
+                page_load(cur_book, page_ids[sel_page]);
+                pn_page = page_paper;
+                strokes_clear();
+                page_paper.fmt = -1;
+                paper_apply(&page_paper);
+            }
+        }
         break;
     default: break;
     }
@@ -5423,9 +5756,9 @@ static void lib_draw(void)
         /* the pages, from page 1, as many as fit */
         for (int k = 0; k < rows[i].n; k++) {
             int tx = x + 200 + k * (LT_W + 12), ty = y + (ROW_H - LT_H) / 2;
-            box(tx, ty, LT_W, LT_H, 255, 255, 255);
-            if (rows[i].tex[k]) {
-                SDL_Rect q = { tx, ty, LT_W, LT_H };
+            int qw, qh;
+            if (rows[i].tex[k] && SDL_QueryTexture(rows[i].tex[k], NULL, NULL, &qw, &qh) == 0) { /* its paper, in the middle of its place */
+                SDL_Rect q = { tx + (LT_W - qw) / 2, ty + (LT_H - qh) / 2, qw, qh };
                 SDL_RenderCopy(ren, rows[i].tex[k], NULL, &q);
             }
         }
@@ -5577,53 +5910,57 @@ static void ui_draw(void)
     snprintf(buf, sizeof(buf), in_book ? "%d page%s" : "%d book%s", count, count == 1 ? "" : "s");
     text(font_small, buf, W - GRID_X - 17, 44, 2, grey);
 
-    /* keep the selected row on screen */
-    static int top_row[2];
-    int *top = &top_row[in_book];
-    int row = sel / GRID_COLS;
+    /*
+     * The pages lie as in the open book: page 1 alone on the right, then
+     * pairs that face each other, close together, with room between pairs.
+     */
+    static int top_row;
+    int *top = &top_row;
+    int row = (sel + 1) / GRID_COLS;
     if (row < *top) *top = row;
     if (row >= *top + GRID_ROWS) *top = row - GRID_ROWS + 1;
+    const int pair_w = 2 * THUMB_W + PAIR_GAP, pairs = GRID_COLS / 2, pair_room = (W - pairs * pair_w) / (pairs + 1);
+    int fw, fh;
+    thumb_fit(THUMB_W, THUMB_H, &fw, &fh);
 
-    for (int i = *top * GRID_COLS; i <= count && i < (*top + GRID_ROWS) * GRID_COLS; i++) {
-        int cx = GRID_X + (i % GRID_COLS) * CELL_W, cy = GRID_Y + (i / GRID_COLS - *top) * CELL_H;
-        int tx = cx + (CELL_W - THUMB_W) / 2, ty = cy + 12;
+    for (int slot = *top * GRID_COLS; slot < (*top + GRID_ROWS) * GRID_COLS; slot++) {
+        int i = slot - 1, col = slot % GRID_COLS;
+        if (i < 0 || i > count) continue;
+        int bx = pair_room + (col / 2) * (pair_w + pair_room) + (col % 2) * (THUMB_W + PAIR_GAP); /* the place's box */
+        int by = GRID_Y + (slot / GRID_COLS - *top) * CELL_H + 12;
+        int tw = fw, th = fh;
+        if (i == count) thumb_fit(THUMB_W * 3 / 4, THUMB_H * 3 / 4, &tw, &th);
+        else if (thumbs[i]) SDL_QueryTexture(thumbs[i], NULL, NULL, &tw, &th); /* a page may have a paper of its own */
+        int tx = col % 2 ? bx : bx + THUMB_W - tw, ty = by + (THUMB_H - th) / 2; /* at the fold, in the middle of the height */
         int armed = (i == sel && del_armed);
 
         if (i == sel) { /* selection frame; red while a delete waits for confirmation */
-            if (armed) box(tx - 6, ty - 6, THUMB_W + 12, THUMB_H + 12, 230, 40, 40);
-            else if (moving) box(tx - 10, ty - 10, THUMB_W + 20, THUMB_H + 20, 60, 150, 255);
-            else box(tx - 6, ty - 6, THUMB_W + 12, THUMB_H + 12, 255, 170, 0);
+            if (armed) box(tx - 6, ty - 6, tw + 12, th + 12, 230, 40, 40);
+            else if (moving) box(tx - 10, ty - 10, tw + 20, th + 20, 60, 150, 255);
+            else box(tx - 6, ty - 6, tw + 12, th + 12, 255, 170, 0);
         }
         if (i == count) { /* the "+ new" tile */
-            box(tx, ty, THUMB_W, THUMB_H, 0x3c, 0x3c, 0x3c);
-            box(tx + THUMB_W / 2 - 26, ty + THUMB_H / 2 - 3, 52, 6, 170, 170, 170);
-            box(tx + THUMB_W / 2 - 3, ty + THUMB_H / 2 - 26, 6, 52, 170, 170, 170);
-            text(font_small, in_book ? "New page" : "New book", tx + THUMB_W / 2, ty + THUMB_H + 12, 1, grey);
-        } else if (in_book) {
-            box(tx, ty, THUMB_W, THUMB_H, 255, 255, 255);
+            box(tx, ty, tw, th, 0x3c, 0x3c, 0x3c);
+            box(tx + tw / 2 - 20, ty + th / 2 - 3, 40, 6, 170, 170, 170);
+            box(tx + tw / 2 - 3, ty + th / 2 - 20, 6, 40, 170, 170, 170);
+            text(font_small, "New page", bx + (col % 2 ? tw / 2 : THUMB_W - tw / 2), by + THUMB_H + 12, 1, grey);
+        } else {
+            box(tx, ty, tw, th, 255, 255, 255);
             if (thumbs[i]) {
-                SDL_Rect q = { tx, ty, THUMB_W, THUMB_H };
+                SDL_Rect q = { tx, ty, tw, th };
                 SDL_RenderCopy(ren, thumbs[i], NULL, &q);
             }
             snprintf(buf, sizeof(buf), "%d", i + 1);
-            text(font_small, buf, tx + THUMB_W / 2, ty + THUMB_H + 12, 1, white);
-        } else {
-            box(tx, ty, THUMB_W, THUMB_H, 58, 88, 150);        /* cover */
-            box(tx, ty, 16, THUMB_H, 38, 60, 108);             /* spine */
-            box(tx + 30, ty + 40, THUMB_W - 44, 58, 240, 240, 235); /* label */
-            snprintf(buf, sizeof(buf), "Book %d", i + 1);
-            text(font_small, buf, tx + 30 + (THUMB_W - 44) / 2, ty + 54, 1, dark);
-            snprintf(buf, sizeof(buf), "%d page%s", book_pages[i], book_pages[i] == 1 ? "" : "s");
-            text(font_small, buf, tx + THUMB_W / 2, ty + THUMB_H + 12, 1, white);
+            text(font_small, buf, tx + tw / 2, by + THUMB_H + 12, 1, white);
         }
         if (i == sel && moving) {
-            box(tx, ty + THUMB_H / 2 - 18, THUMB_W, 36, 60, 150, 255);
-            text(font_small, "Moving", tx + THUMB_W / 2, ty + THUMB_H / 2 - 14, 1, white);
+            box(tx, ty + th / 2 - 18, tw, 36, 60, 150, 255);
+            text(font_small, "Moving", tx + tw / 2, ty + th / 2 - 14, 1, white);
         }
         if (armed) {
-            box(tx, ty + THUMB_H / 2 - 34, THUMB_W, 68, 230, 40, 40);
-            text(font_small, "Delete?", tx + THUMB_W / 2, ty + THUMB_H / 2 - 30, 1, white);
-            text(font_small, "X again", tx + THUMB_W / 2, ty + THUMB_H / 2 + 2, 1, white);
+            box(tx, ty + th / 2 - 34, tw, 68, 230, 40, 40);
+            text(font_small, "Delete?", tx + tw / 2, ty + th / 2 - 30, 1, white);
+            text(font_small, "X again", tx + tw / 2, ty + th / 2 + 2, 1, white);
         }
     }
 
@@ -5631,27 +5968,36 @@ static void ui_draw(void)
         text(font_small, in_book ? "This book has no pages yet. Press A to add one."
                                  : "No books yet. Press A to make one.", GRID_X + CELL_W + 17, GRID_Y + 100, 0, grey);
 
-    if (in_book && pn_open) { /* the page numbers, over the pages */
-        const int pw = 620, ph = 356, px = (W - pw) / 2, py = (H - ph) / 2 - 20;
-        char row[4][64];
+    if (in_book && pn_open) { /* the settings of the book, over the pages */
+        const int pw = 620, step = 56, has = sel_page < npages, nrow = has ? 8 : 6;
+        const int ph = 84 + nrow * step + (has ? 34 : 14), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+        char row[8][64];
+        const Paper *pp = pn_page.fmt < 0 ? &book_paper : &pn_page;
         rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
         rbox(px, py, pw, ph, 18, 0, 0, 0);
-        text(font_big, "Page numbers", px + 30, py + 22, 0, white);
-        snprintf(row[0], sizeof(row[0]), "NUMBERS   %s", book_pn.on ? "ON" : "OFF");
-        snprintf(row[1], sizeof(row[1]), "POSITION   %s", pn_pos_name[book_pn.pos]);
-        snprintf(row[2], sizeof(row[2]), "FIRST PAGE IS   %d", book_pn.start);
-        snprintf(row[3], sizeof(row[3]), "SIZE   %d mm", pn_sizes[book_pn.size]);
-        for (int i = 0; i < 4; i++) {
-            int ry = py + 86 + i * 62;
-            if (i == pn_row) rbox(px + 21, ry - 3, pw - 42, 58, 13, 255, 170, 0);
-            if (i == pn_row) rbox(px + 24, ry, pw - 48, 52, 10, 235, 235, 235);
-            else rbox(px + 24, ry, pw - 48, 52, 10, 0x2b, 0x2b, 0x2b);
-            text(font_small, row[i], px + 44, ry + 11, 0, i == pn_row ? dark : (book_pn.on || i == 0 ? white : grey));
+        text(font_big, "Book settings", px + 30, py + 20, 0, white);
+        snprintf(row[0], sizeof(row[0]), "PAPER   %s   %.0f x %.0f mm", paper_name[book_paper.fmt], PAGE_W_MM, PAGE_H_MM);
+        snprintf(row[1], sizeof(row[1]), "ORIENTATION   %s", book_paper.fmt == 5 ? "-" : book_paper.land ? "LANDSCAPE" : "PORTRAIT");
+        snprintf(row[2], sizeof(row[2]), "PAGE NUMBERS   %s", book_pn.on ? "ON" : "OFF");
+        snprintf(row[3], sizeof(row[3]), "NUMBER AT   %s", pn_pos_name[book_pn.pos]);
+        snprintf(row[4], sizeof(row[4]), "FIRST PAGE IS   %d", book_pn.start);
+        snprintf(row[5], sizeof(row[5]), "NUMBER SIZE   %d mm", pn_sizes[book_pn.size]);
+        if (pn_page.fmt < 0) snprintf(row[6], sizeof(row[6]), "PAGE %d PAPER   AS THE BOOK", sel_page + 1);
+        else snprintf(row[6], sizeof(row[6]), "PAGE %d PAPER   %s   %.0f x %.0f mm", sel_page + 1, paper_name[pn_page.fmt],
+                      paper_mm[pn_page.fmt][pn_page.land ? 1 : 0], paper_mm[pn_page.fmt][pn_page.land ? 0 : 1]);
+        snprintf(row[7], sizeof(row[7]), "PAGE %d ORIENTATION   %s", sel_page + 1, pp->fmt == 5 ? "-" : pp->land ? "LANDSCAPE" : "PORTRAIT");
+        for (int i = 0; i < nrow; i++) {
+            int ry = py + 78 + i * step + (i >= 6 ? 20 : 0); /* the page's own rows stand a little apart */
+            if (i == pn_row) rbox(px + 21, ry - 3, pw - 42, step - 2, 13, 255, 170, 0);
+            if (i == pn_row) rbox(px + 24, ry, pw - 48, step - 8, 10, 235, 235, 235);
+            else rbox(px + 24, ry, pw - 48, step - 8, 10, 0x2b, 0x2b, 0x2b);
+            int live = i < 3 || (i < 6 ? book_pn.on : i == 6 || pn_page.fmt >= 0);
+            text(font_small, row[i], px + 44, ry + 9, 0, i == pn_row ? dark : live ? white : grey);
         }
         text(font_small, "Up / down choose    Left / right change    B done", W / 2, H - 46, 1, grey);
         return;
     }
-    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 numbers   R1 PDF   MENU quit"
+    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 settings   R1 PDF   MENU quit"
                                : "Arrows move      A open / add      X delete      MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
     if (moving) hint = "Arrows move the page.  A or Y puts it down.";
@@ -5789,11 +6135,11 @@ static int lpanel_del; /* X was pressed once on this row */
 #define LP_VIS 7          /* rows of the list on screen */
 #define LP_RX (LP_X + 22 + LP_LIST_W + 26) /* the column of buttons at the right */
 #define LP_RW 372
-#define LP_ADD 6          /* "add" buttons: one per kind of layer */
+#define LP_ADD 7          /* "add" buttons: one per kind of layer */
 static int lp_focus;      /* 0: the list of layers, 1: the buttons at the right */
 static int lp_item;       /* which button: first the "add" ones, then the settings of the layer under the cursor */
 static int lp_scroll;
-static const char *obj_type_name[] = { "INK", "PANELS", "BUBBLE", "TEXT", "EFFECT", "HELPER" };
+static const char *obj_type_name[] = { "INK", "PANELS", "BUBBLE", "TEXT", "EFFECT", "HELPER", "SOUND" };
 
 static int lp_row_z(int row) { return lay_n - 1 - row; }
 static int lp_z_row(int z) { return lay_n - 1 - z; }
@@ -5815,13 +6161,13 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 6 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 5 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 6 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : 0; }
 
 /* button k of the right column */
 static SDL_Rect lp_brect(int k)
 {
     if (k < LP_ADD) {
-        SDL_Rect q = { LP_RX + (k % 2) * 190, LP_Y + 56 + (k / 2) * 58, 182, 50 };
+        SDL_Rect q = { LP_RX + (k % 2) * 190, LP_Y + 54 + (k / 2) * 44, 182, 38 }; /* four rows of two */
         return q;
     }
     int nset = obj_nset(lay_type[lay_order[lp_row_z(lpanel_sel)]]); /* many settings stand closer together */
@@ -5836,7 +6182,7 @@ static const char *layer_label(int id, char *buf, size_t n)
     const Obj *o = &lay_obj[id];
     if (lay_name[id][0]) snprintf(buf, n, "%s", lay_name[id]);
     else if (lay_type[id] == OT_INK) snprintf(buf, n, "LAYER %d", id + 1);
-    else if ((lay_type[id] == OT_BUBBLE || lay_type[id] == OT_TEXT) && o->text[0]) {
+    else if ((lay_type[id] == OT_BUBBLE || IS_TEXT(lay_type[id])) && o->text[0]) {
         snprintf(buf, n, "%.14s%s", o->text, strlen(o->text) > 14 ? ".." : ""); /* its own words say best which one it is */
         for (char *c = buf; *c; c++) *c = *c == '\n' ? ' ' : (char)toupper((unsigned char)*c);
     } else snprintf(buf, n, "%s %d", obj_type_name[lay_type[id]], id + 1);
@@ -5934,6 +6280,11 @@ static void obj_default(int id, int type)
         o->size = 4.0f;
         snprintf(o->text, sizeof(o->text), "TEXT");
         break;
+    case OT_SOUND:
+        w = clampf(vw * 0.40f, 20, 120); h = 16;
+        o->size = 12.0f;
+        snprintf(o->text, sizeof(o->text), "BOOM");
+        break;
     default:
         w = clampf(vw * 0.5f, 30, 180); h = clampf(vh * 0.5f, 30, 250);
         o->tx = cx; o->ty = cy;
@@ -5959,7 +6310,7 @@ static int layer_new(int type)
        the top panels layer, if there is one, so that the panels cut them off at their borders. */
     int at = lay_n;
     if (type == OT_INK || type == OT_EFFECT) {
-        while (at > 0 && (lay_type[lay_order[at - 1]] == OT_BUBBLE || lay_type[lay_order[at - 1]] == OT_TEXT)) at--;
+        while (at > 0 && (lay_type[lay_order[at - 1]] == OT_BUBBLE || IS_TEXT(lay_type[lay_order[at - 1]]))) at--;
         for (int z = at - 1; z >= 0; z--)
             if (lay_type[lay_order[z]] == OT_PANELS) { at = z; break; }
     }
@@ -5967,6 +6318,7 @@ static int layer_new(int type)
     lay_order[at] = id;
     lay_n++;
     lay_vis[id] = 1;
+    lay_op[id] = 100;
     lay_name[id][0] = 0;
     lay_type[id] = type;
     if (type != OT_INK) obj_default(id, type);
@@ -6030,6 +6382,32 @@ static int obj_has_knob(int type) { return type == OT_BUBBLE || type == OT_EFFEC
 /* has this object a knob at (tx, ty)? A helper has one while it has a vanishing point */
 static int obj_knob(const Obj *o, int type) { return obj_has_knob(type) || (type == OT_GUIDE && guide_vps(o) > 0); }
 
+/* the middle of a sound word's letter on the page */
+#define SOUND_KNOB_PX 14.0f
+static void sound_mid(const Obj *o, const SLetter *l, float *x, float *y)
+{
+    float lx = l->x + l->adv * 0.5f + l->ox, ly = l->mid + l->oy, co = cosf(o->rot), si = sinf(o->rot);
+    *x = (o->x0 + o->x1) * 0.5f + lx * co - ly * si;
+    *y = (o->y0 + o->y1) * 0.5f + lx * si + ly * co;
+}
+
+/* half the height of a letter, mm */
+static float sound_half(const Obj *o, const SLetter *l)
+{
+    VFont *f = vfont_get(o->font);
+    return (f ? f->skip : 1) * o->size * l->s * 0.5f;
+}
+
+/* its knob: above the letter, as the letter is turned. How far it is from the middle sets the letter's size, and
+   where it is around the middle how the letter is turned. */
+static void sound_knob(const Obj *o, const SLetter *l, float *x, float *y)
+{
+    float mx, my, d = sound_half(o, l) + SOUND_KNOB_PX / zoom, a = o->rot + l->rot;
+    sound_mid(o, l, &mx, &my);
+    *x = mx + d * sinf(a);
+    *y = my - d * cosf(a);
+}
+
 static int near_px(float mx, float my, float sx, float sy)
 {
     float dx = page_to_sx(mx) - sx, dy = page_to_sy(my) - sy;
@@ -6045,7 +6423,7 @@ static int near_px(float mx, float my, float sx, float sy)
 static int obj_text_frame(const Obj *o, float *cx, float *cy, float *ha, float *hb, float *co, float *si)
 {
     long id = o - lay_obj;
-    if (id < 0 || id >= MAX_LAYERS || lay_type[id] != OT_TEXT) return 0;
+    if (id < 0 || id >= MAX_LAYERS || !IS_TEXT(lay_type[id])) return 0;
     float h = lay_text_h[id];
     if (h < o->size) h = o->size; /* nothing written yet, or not drawn yet: a line's worth */
     *cx = (o->x0 + o->x1) * 0.5f;
@@ -6146,7 +6524,20 @@ static int obj_hit(float sx, float sy)
             guide_vp(o, i, &x, &y);
             if (near_px(x, y, sx, sy)) return 9 + i; /* 10, 11: the second and third vanishing point */
         }
-    if (type == OT_BUBBLE || type == OT_TEXT) {
+    if (type == OT_SOUND) { /* the nearest letter's knob: 300 + the letter's place in the text */
+        SLetter L[OBJ_TEXT_MAX];
+        float w, h, best = 18.0f * 18.0f;
+        int n = sound_layout(o, L, &w, &h), hit = -1;
+        for (int i = 0; i < n; i++) {
+            float x, y;
+            if (L[i].cp == ' ' || L[i].idx >= SOUND_LETTERS) continue;
+            sound_knob(o, &L[i], &x, &y);
+            float dx = page_to_sx(x) - sx, dy = page_to_sy(y) - sy;
+            if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; hit = L[i].idx; }
+        }
+        if (hit >= 0) return 300 + hit;
+    }
+    if (type == OT_BUBBLE || IS_TEXT(type)) {
         float x, y;
         obj_turn_knob(o, &x, &y);
         if (near_px(x, y, sx, sy)) return 5;
@@ -6158,6 +6549,20 @@ static int obj_hit(float sx, float sy)
         float x, y;
         obj_corner(o, i, &x, &y);
         if (near_px(x, y, sx, sy)) return i;
+    }
+    if (type == OT_SOUND) { /* a letter itself: 500 + its place in the text; the last in the text lies on top */
+        SLetter L[OBJ_TEXT_MAX];
+        float w, h;
+        int n = sound_layout(o, L, &w, &h);
+        for (int i = n - 1; i >= 0; i--) {
+            float x, y, a = o->rot + L[i].rot;
+            if (L[i].cp == ' ' || L[i].idx >= SOUND_LETTERS) continue;
+            sound_mid(o, &L[i], &x, &y);
+            float u = (mx - x) * cosf(a) + (my - y) * sinf(a), v = -(mx - x) * sinf(a) + (my - y) * cosf(a);
+            float hu = L[i].adv * 0.5f, hv = sound_half(o, &L[i]) * 0.8f;
+            if (hu < 8.0f / zoom) hu = 8.0f / zoom;
+            if (fabsf(u) < hu && fabsf(v) < hv) return 500 + L[i].idx;
+        }
     }
     return obj_in_box(o, mx, my) ? 9 : -2;
 }
@@ -6245,7 +6650,32 @@ static void obj_pen(void)
     og_moved = 1;
     need_present = 1;
     if (og == 200) return; /* a cut: only its line is shown until the pen is lifted */
-    if (og >= 100) {
+    if (og >= 300) { /* a letter of a sound word, by its knob (300 +) or by itself (500 +) */
+        SLetter L[OBJ_TEXT_MAX];
+        float w, h;
+        int idx = og >= 500 ? og - 500 : og - 300, n = sound_layout(&og_o0, L, &w, &h);
+        for (int i = 0; i < n; i++) {
+            if (L[i].idx != idx) continue;
+            if (og >= 500) { /* moved with the pen; kept along the word, in sizes of the text */
+                float co = cosf(o->rot), si = sinf(o->rot), sz = o->size > 0.1f ? o->size : 0.1f;
+                sound_set(o, idx, 1, sound_get(&og_o0, idx, 1) + (dx * co + dy * si) / sz);
+                sound_set(o, idx, 2, sound_get(&og_o0, idx, 2) + (-dx * si + dy * co) / sz);
+            } else { /* the knob follows the pen: how far from the letter's middle is its size, where around it its turn */
+                float mx, my;
+                sound_mid(&og_o0, &L[i], &mx, &my);
+                float vx = px - mx, vy = py - my, d = sqrtf(vx * vx + vy * vy);
+                float sc = (d - SOUND_KNOB_PX / zoom) / (sound_half(&og_o0, &L[i]) / L[i].s);
+                float r = atan2f(vx, -vy) - o->rot;
+                while (r > 3.14159265f) r -= 6.2831853f;
+                while (r < -3.14159265f) r += 6.2831853f;
+                if (fabsf(sc - 1.0f) < 0.06f) sc = 1.0f; /* near the size of the text, and near upright, it snaps */
+                if (fabsf(r) < 0.09f) r = 0;
+                sound_set(o, idx, 0, clampf(sc, SOUND_MIN, SOUND_MAX));
+                sound_set(o, idx, 3, r);
+            }
+            break;
+        }
+    } else if (og >= 100) {
         int f = (og - 100) / 8, v = (og - 100) % 8;
         float *t = o->fr[f].xy;
         const float *t0 = og_o0.fr[f].xy;
@@ -6284,7 +6714,7 @@ static void obj_pen(void)
             while (d < -3.14159265f) d += 6.2831853f;
             o->tail = clampf(fabsf(d), 0.04f, 1.2f);
         }
-    } else if (lay_type[o - lay_obj] == OT_TEXT) {
+    } else if (IS_TEXT(lay_type[o - lay_obj])) {
         /* a corner of a text: the side it is on moves along the text's own direction, the other side stays */
         float co = cosf(o->rot), si = sinf(o->rot), du = dx * co + dy * si;
         float cx0 = (og_o0.x0 + og_o0.x1) * 0.5f, cy0 = (og_o0.y0 + og_o0.y1) * 0.5f;
@@ -6376,18 +6806,33 @@ static void obj_overlay(void)
                 guide_vp(o, i, &x, &y);
                 handle_draw(x, y, 1);
             }
-        if (type == OT_BUBBLE || type == OT_TEXT) {
+        if (type == OT_SOUND) { /* a small knob over every letter; the one held is orange */
+            SLetter L[OBJ_TEXT_MAX];
+            float w, h;
+            int n = sound_layout(o, L, &w, &h);
+            for (int i = 0; i < n; i++) {
+                float mx, my;
+                if (L[i].cp == ' ' || L[i].idx >= SOUND_LETTERS) continue;
+                sound_knob(o, &L[i], &mx, &my);
+                int x = (int)lroundf(page_to_sx(mx)), y = (int)lroundf(page_to_sy(my));
+                rbox(x - 9, y - 9, 19, 19, 9, 255, 255, 255);
+                if (og == 300 + L[i].idx || og == 500 + L[i].idx) rbox(x - 6, y - 6, 13, 13, 6, 255, 140, 0);
+                else rbox(x - 6, y - 6, 13, 13, 6, 40, 120, 255);
+            }
+        }
+        if (type == OT_BUBBLE || IS_TEXT(type)) {
             float mx, my, kx, ky;
             obj_text_mid(o, &mx, &my);
             obj_turn_knob(o, &kx, &ky);
             SDL_SetRenderDrawColor(ren, 255, 140, 0, 255);
             oline((int)page_to_sx(mx), (int)page_to_sy(my), (int)page_to_sx(kx), (int)page_to_sy(ky));
             handle_draw(kx, ky, 2);
-            handle_draw(mx, my, 2); /* the middle of the text */
+            if (type != OT_SOUND) handle_draw(mx, my, 2); /* the middle of the text (a sound word's letters stay free) */
             if (type == OT_BUBBLE && obj_tail_knob(o, &kx, &ky)) handle_draw(kx, ky, 1);
         }
         hint = type == OT_BUBBLE ? "BUBBLE  blue: move, size, tail and its width   orange: text place and turn   A text   R1 undo"
              : type == OT_TEXT   ? "TEXT: drag it, corners for the line width, orange knob to turn it      A text      R1 undo"
+             : type == OT_SOUND  ? "SOUND  drag a letter: move it   its knob: size and turn   orange: turn the word   A text   R1 undo"
              : type == OT_GUIDE  ? "" /* no words: they would only cover the lines */
              : o->style == 1     ? "SPEED LINES: drag the box or its corners, the knob sets the direction      R1 undo"
                                  : "EFFECT: drag the box or its corners, the knob is the centre      R1 undo";
@@ -6410,7 +6855,7 @@ static float cyc(float v, const float *l, int n)
 
 static void obj_text_edit(int id)
 {
-    if (lay_type[id] != OT_BUBBLE && lay_type[id] != OT_TEXT) return;
+    if (lay_type[id] != OT_BUBBLE && !IS_TEXT(lay_type[id])) return;
     stroke_finish();
     title_open_obj(id);
 }
@@ -6437,10 +6882,10 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
     Obj *o = &lay_obj[id];
     static const char *look[] = { "WHITE, BLACK LINE", "BLACK, WHITE LINE", "BLACK, BLACK LINE" };
     static const float oln[] = { 0, 0.2f, 0.4f, 0.7f, 1.0f, 1.5f, 2.0f, 3.0f };
-    int type = lay_type[id], text_key = (type == OT_BUBBLE && k == 6) || (type == OT_TEXT && k == 4);
+    int type = lay_type[id], text_key = (type == OT_BUBBLE && k == 6) || (IS_TEXT(type) && k == 4);
     buf[0] = 0;
     if (act && text_key) { obj_text_edit(id); return; }
-    if (act && type == OT_TEXT && (k == 1 || k == 2)) { panel_open_obj(id, k); return; } /* the chooser of colours and tones */
+    if (act && IS_TEXT(type) && (k == 1 || k == 2)) { panel_open_obj(id, k); return; } /* the chooser of colours and tones */
     if (act) ohist_push(id);
     switch (type) {
     case OT_PANELS:
@@ -6471,7 +6916,11 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 6) snprintf(buf, n, "EDIT TEXT");
         if (k == 7) { if (act) o->font = (o->font + 1) % LETTER_FONTS; snprintf(buf, n, "FONT   %s", letter_font_name[o->font % LETTER_FONTS]); }
         break;
-    case OT_TEXT:
+    case OT_TEXT: case OT_SOUND:
+        if (k == 6) { /* a sound word only */
+            if (act) memset(o->fr, 0, sizeof(o->fr));
+            snprintf(buf, n, "LETTERS BACK IN LINE");
+        }
         if (k == 0) { if (act) o->size = cyc(o->size, ed_sizes, ED_SIZES); snprintf(buf, n, "TEXT SIZE   %g mm", o->size); }
         if (k == 1) snprintf(buf, n, "FILL");       /* these two open the chooser of colours and tones */
         if (k == 2) snprintf(buf, n, "OUTLINE");
@@ -6490,12 +6939,12 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 4) { if (act) o->color = o->color ? 0 : 0xffffff; snprintf(buf, n, "COLOUR   %s", o->color ? "WHITE" : "BLACK"); }
         break;
     case OT_GUIDE: {
-        static const char *gk[5] = { "ONE POINT", "TWO POINT", "THREE POINT", "SPHERIC", "GRID" };
+        static const char *gk[6] = { "ONE POINT", "TWO POINT", "THREE POINT", "SPHERIC", "GRID", "ISOMETRIC" };
         static const char *gc[3] = { "COLOURED", "BLUE", "BLACK" };
         static const float gn[4] = { 8, 16, 32, 64 }, gs[5] = { 2, 5, 10, 20, 40 }, gw[4] = { 0.1f, 0.2f, 0.3f, 0.5f };
-        if (k == 0) { if (act) { o->style = (o->style + 1) % 5; guide_place(o); } snprintf(buf, n, "KIND   %s", gk[o->style % 5]); }
+        if (k == 0) { if (act) { o->style = (o->style + 1) % 6; guide_place(o); } snprintf(buf, n, "KIND   %s", gk[o->style % 6]); }
         if (k == 1) {
-            if (o->style == 4) { if (act) o->size = cyc(o->size, gs, 5); snprintf(buf, n, "SQUARES   %g mm", o->size); }
+            if (o->style >= 4) { if (act) o->size = cyc(o->size, gs, 5); snprintf(buf, n, "%s   %g mm", o->style == 4 ? "SQUARES" : "EDGES", o->size); }
             else { if (act) o->count = (int)cyc((float)o->count, gn, 4); snprintf(buf, n, "LINES   %d", o->count); }
         }
         if (k == 2) { if (act) o->line = cyc(o->line, gw, 4); snprintf(buf, n, "WIDTH   %g mm", o->line); }
@@ -6512,6 +6961,7 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
 static void lpanel_toggle(void)
 {
     stroke_finish();
+    if (lp_drag >= 0) lpanel_drag_end(); /* a slider still held is let go */
     lpanel_open = !lpanel_open;
     panel_open = 0;
     panel_obj = 0;
@@ -6559,14 +7009,58 @@ static void lpanel_move(int dir)
     lp_see();
 }
 
+/* the opacity slider of a row: where its line begins and ends */
+static void lp_slider(SDL_Rect q, int *x0, int *x1) { *x0 = q.x + 24; *x1 = q.x + q.w - 172; }
+
+/* the pen on a slider: the layer is as opaque as the pen is far along it */
+static void lpanel_drag(float x)
+{
+    int x0, x1, row = -1;
+    for (int z = 0; z < lay_n; z++)
+        if (lay_order[z] == lp_drag) row = lp_z_row(z);
+    if (row < 0) { lp_drag = -1; return; }
+    lp_slider(lp_rect(row), &x0, &x1);
+    int op = (int)lroundf((x - x0) * 100.0f / (x1 - x0));
+    op = op < 0 ? 0 : op > 100 ? 100 : op;
+    if (op == lay_op[lp_drag]) return;
+    lay_op[lp_drag] = op;
+    rerender_pending = 1;
+    need_present = 1;
+}
+
+/* the pen is lifted off a slider: what it was set to is kept in the page file */
+static void lpanel_drag_end(void)
+{
+    lp_drag = -1;
+    layer_changed();
+}
+
+/* L2 in the panel: the chosen layer ten percent more see-through; from the faintest back to solid */
+static void lpanel_opacity_step(void)
+{
+    int id = lay_order[lp_row_z(lpanel_sel)];
+    stroke_finish();
+    lay_op[id] = lay_op[id] <= 10 ? 100 : (lay_op[id] - 1) / 10 * 10;
+    layer_changed();
+}
+
 static void lpanel_tap(float x, float y)
 {
     lpanel_del = 0;
     for (int row = lp_scroll; row < lay_n && row < lp_scroll + LP_VIS; row++) {
         SDL_Rect q = lp_rect(row);
+        int x0, x1;
         if (x < q.x || x >= q.x + q.w || y < q.y - 4 || y >= q.y + q.h + 4) continue;
         lpanel_sel = row;
         lp_focus = 0;
+        lp_slider(q, &x0, &x1);
+        if (y >= q.y + q.h - 28 && x >= x0 - 14 && x <= x1 + 14) { /* its slider: how opaque the layer is */
+            stroke_finish();
+            lp_drag = lay_order[lp_row_z(row)];
+            lpanel_drag(x);
+            need_present = 1;
+            return;
+        }
         if (x >= q.x + q.w - 72) layer_toggle(lay_order[lp_row_z(row)]); /* the square at the right: show / hide */
         else lpanel_activate(row);
         need_present = 1;
@@ -6644,8 +7138,18 @@ static void lpanel_draw(void)
         }
         rbox(q.x, q.y, q.w, q.h, 10, bg, bg, bg); /* the layer being worked on is the white row */
         layer_label(id, buf, sizeof(buf));
-        text(font_small, buf, q.x + 24, q.y + q.h / 2 - 14, 0, active ? black : lay_vis[id] ? white : grey);
-        if (lay_type[id]) text(font_small, obj_type_name[lay_type[id]], q.x + q.w - 72, q.y + q.h / 2 - 14, 2, grey);
+        text(font_small, buf, q.x + 24, q.y + 3, 0, active ? black : lay_vis[id] ? white : grey);
+        if (lay_type[id]) text(font_small, obj_type_name[lay_type[id]], q.x + q.w - 72, q.y + 3, 2, grey);
+        {   /* its slider: how opaque the layer is, with the figure after it */
+            int x0, x1, sy = q.y + q.h - 15, tr = active ? 190 : 85, on = active ? 40 : 225;
+            lp_slider(q, &x0, &x1);
+            int kx = x0 + (x1 - x0) * lay_op[id] / 100;
+            rbox(x0, sy - 3, x1 - x0, 6, 3, tr, tr, tr);
+            if (kx > x0 + 3) rbox(x0, sy - 3, kx - x0, 6, 3, on, on, on);
+            rbox(kx - 8, sy - 8, 16, 16, 8, on, on, on);
+            snprintf(buf, sizeof(buf), "%d %%", lay_op[id]);
+            text(font_small, buf, q.x + q.w - 72, q.y + q.h - 30, 2, active ? black : grey);
+        }
         /* the square at the right: filled = shown, empty = hidden */
         int fg = active ? 0 : 235;
         rbox(q.x + q.w - 52, q.y + (q.h - 30) / 2, 30, 30, 7, fg, fg, fg);
@@ -6668,7 +7172,7 @@ static void lpanel_draw(void)
         if (k < LP_ADD) snprintf(buf, sizeof(buf), "+ %s", obj_type_name[k]);
         else obj_setting(sel_id, k - LP_ADD, 0, buf, sizeof(buf));
         text(font_small, buf, q.x + 16, q.y + q.h / 2 - 14, 0, can ? white : grey);
-        if (lay_type[sel_id] == OT_TEXT && (k == LP_ADD + 1 || k == LP_ADD + 2)) { /* what the fill / the outline is now */
+        if (IS_TEXT(lay_type[sel_id]) && (k == LP_ADD + 1 || k == LP_ADD + 2)) { /* what the fill / the outline is now */
             const Obj *o = &lay_obj[sel_id];
             uint32_t c = k == LP_ADD + 1 ? o->color : o->ocolor;
             int sw = q.h - 12, sx = q.x + q.w - sw - 8, sy = q.y + 6, ti = 0;
@@ -6684,8 +7188,8 @@ static void lpanel_draw(void)
     }
     layer_label(sel_id, buf, sizeof(buf));
     text(font_small, nset ? buf : "An ink layer: draw on it with the pen", LP_RX, LP_Y + 238, 0, grey);
-    text(font_small, "A work on it     Y name     L1 show / hide     X delete     B close", LP_X + LP_W / 2, LP_Y + LP_H - 74, 1, grey);
-    text(font_small, "R1 / R2: move it up / down     Arrow right: the buttons     Pen: tap anything", LP_X + LP_W / 2, LP_Y + LP_H - 42, 1, grey);
+    text(font_small, "A work on it    Y name    L1 show / hide    L2 opacity    X delete    B close", LP_X + LP_W / 2, LP_Y + LP_H - 74, 1, grey);
+    text(font_small, "R1 / R2: move it up / down    Arrow right: the buttons    Pen: tap, drag a slider", LP_X + LP_W / 2, LP_Y + LP_H - 42, 1, grey);
 }
 
 /* the width in mm of the chosen strip of tape, or of the strips laid next */
@@ -7096,6 +7600,7 @@ static void redo_button(void)
 static void fineliner_toggle(void)
 {
     if (mode != MODE_DRAW) return;
+    if (lpanel_open) { lpanel_opacity_step(); return; } /* in the layers panel the same button makes a layer more see-through */
     if (lay_type[lay_active] && !sel_active) return;
     if (sel_active) { /* with a selection, the same button switches between scaling and distorting */
         sel_distort = !sel_distort;
@@ -7136,6 +7641,38 @@ static void script_step(void)
     case 'G': top_button(1); break;
     case '1': case '2': case '3': case '4': if (mode == MODE_DRAW) layer_new(c - '0'); break; /* a new object layer */
     case 'g': if (mode == MODE_DRAW) layer_new(OT_GUIDE); break;
+    case 'n': if (mode == MODE_DRAW) layer_new(OT_SOUND); break;
+    case 'V': /* the pen takes the knob of a sound word's second letter and pulls it 60 pixels up */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_SOUND) {
+            SLetter L[OBJ_TEXT_MAX];
+            float w, h, x, y;
+            if (sound_layout(&lay_obj[lay_active], L, &w, &h) > 1) {
+                sound_knob(&lay_obj[lay_active], &L[1], &x, &y);
+                pen.sx = page_to_sx(x); pen.sy = page_to_sy(y); pen.touching = 1;
+                obj_pen();
+                pen.sy -= 60; pen.sx += 45;
+                obj_pen();
+                pen.touching = 0;
+                obj_pen();
+                if (sound_layout(&lay_obj[lay_active], L, &w, &h) > 3) { /* and takes the fourth letter itself, down and right */
+                    sound_mid(&lay_obj[lay_active], &L[3], &x, &y);
+                    pen.sx = page_to_sx(x); pen.sy = page_to_sy(y); pen.touching = 1;
+                    obj_pen();
+                    pen.sx += 30; pen.sy += 40;
+                    obj_pen();
+                    pen.touching = 0;
+                    obj_pen();
+                }
+            }
+        }
+        break;
+    case 'v': /* a sound word's letters, each bigger than the one before */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_SOUND) {
+            ohist_push(lay_active);
+            for (int i = 0; i < 8; i++) sound_set(&lay_obj[lay_active], i, 0, 0.6f + 0.35f * i);
+            obj_save(lay_active);
+        }
+        break;
     case 'k': case 'K': /* cut the panels: level, or slanted */
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_PANELS) {
             ohist_push(lay_active);
