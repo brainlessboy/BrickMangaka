@@ -59,7 +59,11 @@ typedef struct {
     float tone_pitch;   /* ink line: 0 = solid ink; otherwise a halftone, dots this many mm apart ... */
     float tone_density; /* ... covering this share of the area (0..1) */
     int fill;           /* 1 = a filled shape: the points are its outline (lasso fill) */
+    int brush;          /* ink line: the brush it was drawn with (0 = the round pen) */
 } Stroke;
+/* the brushes: the round pen, three flat nibs (held upright, level, and slanted like a calligraphy pen), a brush
+   that leaves scattered dots, and a rake of five fine points */
+enum { BR_ROUND, BR_UPRIGHT, BR_LEVEL, BR_SLANT, BR_DOTS, BR_RAKE, BR_RAKE_LEVEL, BR_RAKE_UPRIGHT, BRUSHES }; /* BR_RAKE is the slanted one */
 
 static Stroke *strokes;
 static int nstrokes, capstrokes;
@@ -243,6 +247,8 @@ static int layer_exists(int id)
                                   eraser radius), colour, opacity, layer, then a normal record */
 #define REC_STROKE2 0xFFFFFFF8u /* the record written today: as REC_STROKE, with the halftone's dot spacing in mm
                                    (0 = solid ink) and its density added after the layer */
+#define REC_STROKE3 0xFFFFFFF3u /* as REC_STROKE2, with the brush added after the tone; written for lines drawn
+                                   with another brush than the round pen */
 #define REC_LAYERS 0xFFFFFFFAu /* the layers: how many, then number + shown for each from bottom to top, then
                                   the number of the one being drawn on. The last such record counts. */
 #define REC_LNAME  0xFFFFFFF9u /* a layer's name: its number, then 32 bytes of text. Written after REC_LAYERS. */
@@ -443,7 +449,7 @@ static void page_load(int book, int page)
                 good = ftell(f);
                 continue;
             }
-            if (n != REC_STROKE && n != REC_STROKE2) page_legacy = 1;
+            if (n != REC_STROKE && n != REC_STROKE2 && n != REC_STROKE3) page_legacy = 1;
             if (n == REC_REMOVE) {
                 uint32_t idx;
                 if (fread(&idx, 4, 1, f) != 1) break;
@@ -453,14 +459,16 @@ static void page_load(int book, int page)
             }
             float erase_r = 0, width = 1.0f, opacity = 1.0f, tone[2] = { 0, 0 };
             int fill = 0;
-            uint32_t color = 0, layer_no = 0;
-            if (n == REC_STROKE || n == REC_STROKE2) {
+            uint32_t color = 0, layer_no = 0, brush = 0;
+            if (n == REC_STROKE || n == REC_STROKE2 || n == REC_STROKE3) {
                 uint32_t kind;
                 float size;
-                int with_tone = (n == REC_STROKE2);
+                int with_tone = (n == REC_STROKE2 || n == REC_STROKE3), with_brush = (n == REC_STROKE3);
                 if (fread(&kind, 4, 1, f) != 1 || fread(&size, 4, 1, f) != 1 || fread(&color, 4, 1, f) != 1 ||
                     fread(&opacity, 4, 1, f) != 1 || fread(&layer_no, 4, 1, f) != 1) break;
                 if (with_tone && fread(tone, 4, 2, f) != 2) break;
+                if (with_brush && fread(&brush, 4, 1, f) != 1) break;
+                if (brush >= BRUSHES) brush = 0;
                 if (fread(&n, 4, 1, f) != 1) break;
                 if (!(tone[0] >= 0 && tone[0] < 100) || !(tone[1] >= 0 && tone[1] <= 1)) break;
                 if (!(size > 0 && size < 1000) || !(opacity >= 0 && opacity <= 1) || kind > 2) break;
@@ -490,6 +498,7 @@ static void page_load(int book, int page)
             s->file_off = rec_start;
             s->tone_pitch = tone[0];
             s->tone_density = tone[1];
+            s->brush = (int)brush;
             for (uint32_t i = 0; i < n; i++) stroke_grow_bbox(s, pts[i]);
             good = ftell(f);
         }
@@ -521,7 +530,8 @@ static void page_open_append(int book, int page)
 static long stroke_write(FILE *f, const Stroke *s)
 {
     uint32_t n = (uint32_t)s->n;
-    uint32_t head[2] = { REC_STROKE2, s->fill ? 2u : s->erase_r > 0 ? 1u : 0u }; /* kind: ink, eraser, filled shape */
+    uint32_t brush = (s->fill || s->erase_r > 0 || s->brush < 0 || s->brush >= BRUSHES) ? 0u : (uint32_t)s->brush;
+    uint32_t head[2] = { brush ? REC_STROKE3 : REC_STROKE2, s->fill ? 2u : s->erase_r > 0 ? 1u : 0u }; /* kind: ink, eraser, filled shape */
     float size = s->erase_r > 0 ? s->erase_r : s->width;
     uint32_t layer_no = (uint32_t)s->layer;
     fwrite(head, 4, 2, f);
@@ -531,9 +541,10 @@ static long stroke_write(FILE *f, const Stroke *s)
     fwrite(&layer_no, 4, 1, f);
     fwrite(&s->tone_pitch, 4, 1, f);
     fwrite(&s->tone_density, 4, 1, f);
+    if (brush) fwrite(&brush, 4, 1, f);
     fwrite(&n, 4, 1, f);
     fwrite(s->pts, sizeof(Pt), n, f);
-    return 36 + (long)n * (long)sizeof(Pt);
+    return (brush ? 40 : 36) + (long)n * (long)sizeof(Pt);
 }
 
 /* write one object's record; returns its length in bytes */
@@ -1306,44 +1317,163 @@ static void live_commit(void)
     cc_x0 = CW; cc_y0 = CH; cc_x1 = 0; cc_y1 = 0;
 }
 
-/* draw one new piece of the stroke being drawn, straight into the shown picture */
-static void draw_segment(Pt a, Pt b, const Stroke *st)
+/*
+ * What a brush leaves between two points of a line, for the view rv, in
+ * pixels: round lines (from a to b, a radius at each end) and four-cornered
+ * filled shapes. k is the number of the line's point that b is; the dots of
+ * the dot brush are made from it, so they fall the same way every time.
+ */
+typedef struct { int quad; float ax, ay, ra, bx, by, rb, q[8]; } Piece;
+#define PIECES_MAX 24
+
+static uint32_t br_hash(uint32_t x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
+static float br_rnd(uint32_t *s) { *s = br_hash(*s + 0x9e3779b9U); return (float)(*s >> 8) * (1.0f / 16777216.0f); }
+
+static void piece_line(Piece *p, float ax, float ay, float ra, float bx, float by, float rb)
+{
+    p->quad = 0;
+    p->ax = ax; p->ay = ay; p->ra = ra; p->bx = bx; p->by = by; p->rb = rb;
+}
+
+static int brush_pieces(const Stroke *st, Pt a, Pt b, int k, Piece *out)
+{
+    int brush = (st->erase_r > 0 || st->fill || st->brush < 0 || st->brush >= BRUSHES) ? BR_ROUND : st->brush, n = 0;
+    float ax = rv_sx(a.x), ay = rv_sy(a.y), bx = rv_sx(b.x), by = rv_sy(b.y);
+    float ra = stroke_radius_mm(st, a.p) * rv.zoom, rb = stroke_radius_mm(st, b.p) * rv.zoom;
+    float mn = st->erase_r > 0 ? 0 : min_radius_px;
+    if (brush == BR_ROUND) {
+        piece_line(&out[0], ax, ay, ra < mn ? mn : ra, bx, by, rb < mn ? mn : rb);
+        return 1;
+    }
+    if (brush == BR_DOTS) {
+        /* dots scattered over the width of the line: about as many per mm as cover a third of it */
+        uint32_t sd = br_hash((uint32_t)k * 2654435761U + 12345U);
+        float R = (ra + rb) * 0.5f, Rmm = R / rv.zoom, len = sqrtf((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+        float e = len * 3.0f / (Rmm > 0.5f ? Rmm : 0.5f), least = mn > 0.35f ? mn : 0.35f;
+        if (k == 0) e = 2;
+        int cnt = (int)e;
+        if (br_rnd(&sd) < e - (float)cnt) cnt++;
+        if (cnt > PIECES_MAX) cnt = PIECES_MAX;
+        for (int i = 0; i < cnt; i++) {
+            float t = br_rnd(&sd), ang = br_rnd(&sd) * 6.2831853f, d = sqrtf(br_rnd(&sd)) * R * 0.85f;
+            float r = R * (0.10f + 0.22f * br_rnd(&sd));
+            float x = ax + (bx - ax) * t + d * cosf(ang), y = ay + (by - ay) * t + d * sinf(ang);
+            piece_line(&out[n++], x, y, r < least ? least : r, x, y, r < least ? least : r);
+        }
+        return n;
+    }
+    /* how the nib is held: across the screen it runs from -n to n */
+    int level = brush == BR_LEVEL || brush == BR_RAKE_LEVEL, upright = brush == BR_UPRIGHT || brush == BR_RAKE_UPRIGHT;
+    float nx = level ? 1.0f : upright ? 0.0f : 0.70710678f;
+    float ny = level ? 0.0f : upright ? 1.0f : -0.70710678f;
+    if (brush == BR_RAKE || brush == BR_RAKE_LEVEL || brush == BR_RAKE_UPRIGHT) { /* five fine points side by side */
+        float least = mn > 0.4f ? mn : 0.4f, ta = ra * 0.10f, tb = rb * 0.10f;
+        for (int i = -2; i <= 2; i++) {
+            float o = i * 0.44f;
+            piece_line(&out[n++], ax + nx * ra * o, ay + ny * ra * o, ta < least ? least : ta,
+                       bx + nx * rb * o, by + ny * rb * o, tb < least ? least : tb);
+        }
+        return n;
+    }
+    /* a flat nib: what it sweeps over between the two points, made a touch longer at both ends so that no seam shows
+       between one piece and the next. Where the line runs along the nib there is next to nothing to sweep over: there
+       the nib itself is laid down, as a fine line. */
+    float t = (ra > rb ? ra : rb) * 0.04f, least = mn > 0.5f ? mn : 0.5f;
+    if (t < least) t = least;
+    float sa = ra > t ? ra - t : 0, sb = rb > t ? rb - t : 0; /* the nib's round ends stay within its length */
+    float dx = bx - ax, dy = by - ay, len = sqrtf(dx * dx + dy * dy), across = 0;
+    if (len > 1e-4f) {
+        float e = (ra > rb ? ra : rb) * 0.15f; /* by a tenth of a mm, less for a fine nib, and half a pixel at least */
+        if (e > 0.1f * rv.zoom) e = 0.1f * rv.zoom;
+        if (e < 0.5f) e = 0.5f;
+        dx /= len; dy /= len;
+        across = fabsf(dx * ny - dy * nx); /* 1 = straight across the nib, 0 = along it */
+        /* the two ends are moved apart, square to the nib, so that this piece and the next lie over each other */
+        float sg = (dx * -ny + dy * nx) < 0 ? -1.0f : 1.0f, mx = -ny * sg * e, my = nx * sg * e;
+        Piece *p = &out[n++];
+        p->quad = 1;
+        p->q[0] = ax - mx - nx * ra; p->q[1] = ay - my - ny * ra;
+        p->q[2] = ax - mx + nx * ra; p->q[3] = ay - my + ny * ra;
+        p->q[4] = bx + mx + nx * rb; p->q[5] = by + my + ny * rb;
+        p->q[6] = bx + mx - nx * rb; p->q[7] = by + my - ny * rb;
+    }
+    if (across * (ra > rb ? ra : rb) < 2 * t) {
+        if (k <= 1) piece_line(&out[n++], ax - nx * sa, ay - ny * sa, t, ax + nx * sa, ay + ny * sa, t);
+        piece_line(&out[n++], bx - nx * sb, by - ny * sb, t, bx + nx * sb, by + ny * sb, t);
+    }
+    return n;
+}
+
+/* a piece into the entry g of the render list (which seg_make has given the line's colour, opacity and tone) */
+static void piece_seg(Seg *g, const Piece *p)
+{
+    if (p->quad) {
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (int i = 0; i < 4; i++) {
+            if (p->q[2 * i] < x0) x0 = p->q[2 * i];
+            if (p->q[2 * i] > x1) x1 = p->q[2 * i];
+            if (p->q[2 * i + 1] < y0) y0 = p->q[2 * i + 1];
+            if (p->q[2 * i + 1] > y1) y1 = p->q[2 * i + 1];
+        }
+        g->x0 = (int)floorf(x0) - 1; g->y0 = (int)floorf(y0) - 1;
+        g->x1 = (int)ceilf(x1) + 2;  g->y1 = (int)ceilf(y1) + 2;
+        return;
+    }
+    g->ax = p->ax; g->ay = p->ay; g->ra = p->ra;
+    g->bx = p->bx; g->by = p->by; g->rb = p->rb;
+    float rmax = (g->ra > g->rb ? g->ra : g->rb) + 1.0f;
+    g->x0 = (int)floorf((g->ax < g->bx ? g->ax : g->bx) - rmax);
+    g->y0 = (int)floorf((g->ay < g->by ? g->ay : g->by) - rmax);
+    g->x1 = (int)ceilf((g->ax > g->bx ? g->ax : g->bx) + rmax) + 1;
+    g->y1 = (int)ceilf((g->ay > g->by ? g->ay : g->by) + rmax) + 1;
+}
+
+/* draw one new piece of the stroke being drawn, straight into the shown picture; b is the line's point number k */
+static void draw_piece(Pt a, Pt b, const Stroke *st, int k)
 {
     Seg g;
+    Piece pc[PIECES_MAX];
     int cx0, cy0, cx1, cy1;
     rv = shown; /* the canvas still shows this view, even if the sticks have moved on */
     seg_make(&g, a, b, st);
     page_clip(&cx0, &cy0, &cx1, &cy1);
-    int x0 = g.x0 > cx0 ? g.x0 : cx0, y0 = g.y0 > cy0 ? g.y0 : cy0;
-    int x1 = g.x1 < cx1 ? g.x1 : cx1, y1 = g.y1 < cy1 ? g.y1 : cy1;
-    if (x0 >= x1 || y0 >= y1) return;
     uint32_t *layer = layers[st->layer];
     if (!layer || !lay_vis[st->layer]) return;
-    if (!base_valid || base_layer != st->layer) {
-        memcpy(layer_base, layer, (size_t)CW * CH * 4);
-        base_valid = 1;
-        base_layer = st->layer;
-    }
-
-    seg_cov(cur_cov, 0, &g, cx0, cy0, cx1, cy1);
-    for (int y = y0; y < y1; y++) {
-        size_t o = (size_t)y * CW;
-        for (int x = x0; x < x1; x++) {
-            int c = cur_cov[o + x];
-            if (!c) continue;
-            if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
-            /* always worked out from the base, so doing a pixel again changes nothing */
-            uint32_t l = g.erase ? px_erase(layer_base[o + x], c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
-            layer[o + x] = l;
-            canvas[o + x] = compose_px(o + x); /* ink only exists on the page, and the page is paper */
+    int np = brush_pieces(st, a, b, k, pc);
+    for (int i = 0; i < np; i++) {
+        piece_seg(&g, &pc[i]);
+        int x0 = g.x0 > cx0 ? g.x0 : cx0, y0 = g.y0 > cy0 ? g.y0 : cy0;
+        int x1 = g.x1 < cx1 ? g.x1 : cx1, y1 = g.y1 < cy1 ? g.y1 : cy1;
+        if (x0 >= x1 || y0 >= y1) continue;
+        if (!base_valid || base_layer != st->layer) {
+            memcpy(layer_base, layer, (size_t)CW * CH * 4);
+            base_valid = 1;
+            base_layer = st->layer;
         }
+        if (pc[i].quad) poly_cov(cur_cov, 0, pc[i].q, 4, x0, y0, x1, y1);
+        else seg_cov(cur_cov, 0, &g, cx0, cy0, cx1, cy1);
+        for (int y = y0; y < y1; y++) {
+            size_t o = (size_t)y * CW;
+            for (int x = x0; x < x1; x++) {
+                int c = cur_cov[o + x];
+                if (!c) continue;
+                if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
+                /* always worked out from the base, so doing a pixel again changes nothing */
+                uint32_t l = g.erase ? px_erase(layer_base[o + x], c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
+                layer[o + x] = l;
+                canvas[o + x] = compose_px(o + x); /* ink only exists on the page, and the page is paper */
+            }
+        }
+        if (x0 < cc_x0) cc_x0 = x0;
+        if (y0 < cc_y0) cc_y0 = y0;
+        if (x1 > cc_x1) cc_x1 = x1;
+        if (y1 > cc_y1) cc_y1 = y1;
+        dirty_add(x0, y0, x1, y1);
     }
-    if (x0 < cc_x0) cc_x0 = x0;
-    if (y0 < cc_y0) cc_y0 = y0;
-    if (x1 > cc_x1) cc_x1 = x1;
-    if (y1 > cc_y1) cc_y1 = y1;
-    dirty_add(x0, y0, x1, y1);
 }
+
+/* the same for the piece that ends in the line's last point */
+static void draw_segment(Pt a, Pt b, const Stroke *st) { draw_piece(a, b, st, st->n - 1); }
 
 /* fill a rectangle, limited to the rows ry0..ry1 */
 static void fill_rect(uint32_t *buf, int x0, int y0, int x1, int y1, uint32_t c, int ry0, int ry1)
@@ -1374,18 +1504,34 @@ static size_t npoly, cappoly;
 static Seg *segs;
 static int nsegs, capsegs;
 
-static void seg_push(Pt a, Pt b, const Stroke *st, int sid)
+static void seg_push(Pt a, Pt b, const Stroke *st, int sid, int k)
 {
-    if (nsegs == capsegs) {
-        capsegs = capsegs ? capsegs * 2 : 4096;
-        segs = realloc(segs, (size_t)capsegs * sizeof(Seg));
-        if (!segs) { fprintf(stderr, "out of memory\n"); exit(1); }
+    Piece pc[PIECES_MAX];
+    int np = brush_pieces(st, a, b, k, pc);
+    for (int i = 0; i < np; i++) {
+        if (nsegs == capsegs) {
+            capsegs = capsegs ? capsegs * 2 : 4096;
+            segs = realloc(segs, (size_t)capsegs * sizeof(Seg));
+            if (!segs) { fprintf(stderr, "out of memory\n"); exit(1); }
+        }
+        Seg *g = &segs[nsegs];
+        seg_make(g, a, b, st);
+        g->sid = sid;
+        piece_seg(g, &pc[i]);
+        if (g->x1 <= 0 || g->y1 <= 0 || g->x0 >= CW || g->y0 >= CH) continue; /* off screen */
+        if (pc[i].quad) { /* its outline goes with the outlines of the filled shapes */
+            if (npoly + 8 > cappoly) {
+                cappoly = (npoly + 8) * 2;
+                polybuf = realloc(polybuf, cappoly * sizeof(float));
+                if (!polybuf) { fprintf(stderr, "out of memory\n"); exit(1); }
+            }
+            memcpy(polybuf + npoly, pc[i].q, 8 * sizeof(float));
+            g->poly_n = 4;
+            g->poly_off = npoly;
+            npoly += 8;
+        }
+        nsegs++;
     }
-    Seg *g = &segs[nsegs];
-    seg_make(g, a, b, st);
-    g->sid = sid;
-    if (g->x1 <= 0 || g->y1 <= 0 || g->x0 >= CW || g->y0 >= CH) return; /* off screen */
-    nsegs++;
 }
 
 /* ---------- objects: panels, bubbles, text, effects ---------- */
@@ -2468,12 +2614,13 @@ static void build_segs(int count)
             nsegs++;
             continue;
         }
-        if (s->n == 1) { seg_push(last, last, s, i); continue; }
+        if (s->n == 1) { seg_push(last, last, s, i, 0); continue; }
+        int every = s->brush == BR_DOTS; /* the dots are counted out piece by piece: none is passed over */
         for (int k = 1; k < s->n; k++) {
             Pt q = s->pts[k];
             float dx = q.x - last.x, dy = q.y - last.y;
-            if (dx * dx + dy * dy < tol2 && k != s->n - 1) continue;
-            seg_push(last, q, s, i);
+            if (!every && dx * dx + dy * dy < tol2 && k != s->n - 1) continue;
+            seg_push(last, q, s, i, k);
             last = q;
         }
       }
@@ -2695,7 +2842,7 @@ static void fill_draw_live(const Stroke *st)
 static void stroke_draw_live(const Stroke *s)
 {
     if (s->fill) { fill_draw_live(s); return; }
-    for (int k = 0; k < s->n; k++) draw_segment(s->pts[k ? k - 1 : 0], s->pts[k], s);
+    for (int k = 0; k < s->n; k++) draw_piece(s->pts[k ? k - 1 : 0], s->pts[k], s, k);
 }
 
 /* after a fresh render that held the first `from` strokes: add the newer ones */
@@ -2946,6 +3093,20 @@ static const float tones[TONES][2] = {
     { 81.00f, 0.10f },                     /* splatter */
 };
 static int pen_tone;
+static int pen_brush; /* which of the brushes the pen is */
+/* The panel offers four: the round pen, the flat nib, the dots and the rake. How the flat nib is held (level, slanted
+   or upright) is one of its variants, stepped through with L2 like pressure and fineliner. */
+#define PANEL_BRUSHES 4
+static int pen_flat = BR_SLANT; /* how the flat nib is held when it is picked */
+static int pen_rake = BR_RAKE;  /* and the rake */
+static int brush_flat(int b) { return b == BR_UPRIGHT || b == BR_LEVEL || b == BR_SLANT; }
+static int brush_rake(int b) { return b == BR_RAKE || b == BR_RAKE_LEVEL || b == BR_RAKE_UPRIGHT; }
+/* how a flat nib or a rake is held: 0 level, 1 slanted, 2 upright; -1 for the other brushes */
+static int brush_hold(int b)
+{
+    return b == BR_LEVEL || b == BR_RAKE_LEVEL ? 0 : b == BR_SLANT || b == BR_RAKE ? 1 : b == BR_UPRIGHT || b == BR_RAKE_UPRIGHT ? 2 : -1;
+}
+static int panel_brush_id(int j) { return j == 0 ? BR_ROUND : j == 1 ? pen_flat : j == 2 ? BR_DOTS : pen_rake; }
 
 #define PAL_COLS 8
 #define PAL_ROWS 4
@@ -2973,11 +3134,14 @@ static void lpanel_tap(float x, float y);
 #define SW_STEP 74
 #define PANEL_PAD 22
 
+#define PANEL_BRUSH (PAL_N + TONES) /* the entries of the panel after the colours and tones: the brushes */
 static SDL_Rect swatch_rect(int i)
 {
-    int pw = PAL_COLS * SW_STEP - (SW_STEP - SW), ph = PANEL_ROWS * SW_STEP - (SW_STEP - SW) + 14;
-    int gap = i >= PAL_N ? 14 : 0; /* the tones stand a little apart */
-    SDL_Rect q = { (W - pw) / 2 + (i % PAL_COLS) * SW_STEP, (H - ph) / 2 + (i / PAL_COLS) * SW_STEP + gap, SW, SW };
+    /* from the top: a row of brushes, the colours, and the tones; each of the three stands a little apart */
+    int pw = PAL_COLS * SW_STEP - (SW_STEP - SW), ph = (PANEL_ROWS + 1) * SW_STEP - (SW_STEP - SW) + 28;
+    int row = i >= PANEL_BRUSH ? 0 : 1 + i / PAL_COLS, col = i >= PANEL_BRUSH ? i - PANEL_BRUSH : i % PAL_COLS;
+    int gap = i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 28 : 14;
+    SDL_Rect q = { (W - pw) / 2 + col * SW_STEP, (H - ph) / 2 + row * SW_STEP + gap, SW, SW };
     return q;
 }
 
@@ -3052,7 +3216,8 @@ static void panel_pick(int i)
         pen_block = pen.touching;
         return;
     }
-    if (i >= PAL_N) pen_tone = i - PAL_N;
+    if (i >= PANEL_BRUSH) pen_brush = panel_brush_id(i - PANEL_BRUSH);
+    else if (i >= PAL_N) pen_tone = i - PAL_N;
     else pen_color = palette[i];
     panel_open = 0;
     pen_block = pen.touching; /* the tap that picked the colour must not draw */
@@ -3061,7 +3226,7 @@ static void panel_pick(int i)
 /* the pen touched the screen while the panel is open */
 static void panel_tap(float x, float y)
 {
-    for (int i = 0; i < PAL_N + TONES; i++) {
+    for (int i = 0; i < PANEL_BRUSH + (panel_obj ? 0 : PANEL_BRUSHES); i++) { /* a text has no brush */
         SDL_Rect q = swatch_rect(i);
         if (x >= q.x - 5 && x < q.x + q.w + 5 && y >= q.y - 5 && y < q.y + q.h + 5) { panel_pick(i); return; }
     }
@@ -3070,10 +3235,23 @@ static void panel_tap(float x, float y)
 static void panel_button(int b)
 {
     switch (b) {
-    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  if (panel_sel % PAL_COLS > 0) panel_sel--; break;
-    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: if (panel_sel % PAL_COLS < PAL_COLS - 1) panel_sel++; break;
-    case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (panel_sel >= PAL_COLS) panel_sel -= PAL_COLS; break;
-    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  if (panel_sel < (PANEL_ROWS - 1) * PAL_COLS) panel_sel += PAL_COLS; break;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+        if (panel_sel >= PANEL_BRUSH) { if (panel_sel > PANEL_BRUSH) panel_sel--; }
+        else if (panel_sel % PAL_COLS > 0) panel_sel--;
+        break;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+        if (panel_sel >= PANEL_BRUSH) { if (panel_sel < PANEL_BRUSH + PANEL_BRUSHES - 1) panel_sel++; }
+        else if (panel_sel % PAL_COLS < PAL_COLS - 1) panel_sel++;
+        break;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:
+        if (panel_sel >= PANEL_BRUSH) break;
+        if (panel_sel >= PAL_COLS) panel_sel -= PAL_COLS;
+        else if (!panel_obj) panel_sel = PANEL_BRUSH + (panel_sel < PANEL_BRUSHES ? panel_sel : PANEL_BRUSHES - 1); /* up to the brushes */
+        break;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+        if (panel_sel >= PANEL_BRUSH) panel_sel -= PANEL_BRUSH;
+        else if (panel_sel < (PANEL_ROWS - 1) * PAL_COLS) panel_sel += PAL_COLS;
+        break;
     case SDL_CONTROLLER_BUTTON_A: panel_pick(panel_sel); break;
     case SDL_CONTROLLER_BUTTON_B: panel_toggle(); break;
     default: break;
@@ -3743,6 +3921,7 @@ static void pen_sample(void)
                 cur->color = pen_color;
                 cur->tone_pitch = tones[pen_tone][0];
                 cur->tone_density = tones[pen_tone][1];
+                cur->brush = pen_brush;
             }
             stroke_add(cur, pt);
             draw_segment(pt, pt, cur);
@@ -7504,13 +7683,34 @@ static void draw_frame(float dt)
     static int panel_was;
     if (panel_open != panel_was) { panel_was = panel_open; need_present = 1; }
     if (panel_open) {
-        SDL_Rect f = swatch_rect(0), l = swatch_rect(PAL_N + TONES - 1);
+        SDL_Rect f = swatch_rect(panel_obj ? 0 : PANEL_BRUSH), l = swatch_rect(PAL_N + TONES - 1);
         rbox(f.x - PANEL_PAD, f.y - PANEL_PAD, l.x + l.w - f.x + 2 * PANEL_PAD, l.y + l.h - f.y + 2 * PANEL_PAD, 18, 0, 0, 0);
         if (panel_obj) { /* what is being set, and how to get back */
             int pw = l.x + l.w - f.x + 2 * PANEL_PAD;
             rbox(f.x - PANEL_PAD, f.y - PANEL_PAD - 58, pw, 48, 14, 0, 0, 0);
             text(font_small, panel_part == 1 ? "FILL OF THE LETTERS: colour and tone      B done" : "OUTLINE OF THE LETTERS: colour and tone      B done",
                  f.x - PANEL_PAD + pw / 2, f.y - PANEL_PAD - 48, 1, (SDL_Color){ 235, 235, 235, 255 });
+        }
+        for (int j = 0; j < PANEL_BRUSHES && !panel_obj; j++) { /* the brushes: what each leaves, black on paper */
+            SDL_Rect q = swatch_rect(PANEL_BRUSH + j);
+            int cx = q.x + q.w / 2, cy = q.y + q.h / 2, b = panel_brush_id(j);
+            if (PANEL_BRUSH + j == panel_sel) rbox(q.x - 6, q.y - 6, q.w + 12, q.h + 12, 14, 255, 170, 0);
+            else if (b == pen_brush) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 150, 150, 150);
+            rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
+            if (b == BR_ROUND) rbox(cx - 16, cy - 16, 33, 33, 16, 0, 0, 0);
+            if (b == BR_UPRIGHT) box(cx - 3, cy - 21, 7, 43, 0, 0, 0);
+            if (b == BR_LEVEL) box(cx - 21, cy - 3, 43, 7, 0, 0, 0);
+            if (b == BR_SLANT)
+                for (int i = -15; i <= 15; i++) box(cx + i - 3, cy - i - 3, 7, 7, 0, 0, 0);
+            if (b == BR_DOTS) {
+                static const signed char d[9][3] = { { -14, -10, 5 }, { 2, -16, 3 }, { 14, -6, 4 }, { -4, -2, 6 }, { 10, 8, 5 },
+                                                     { -16, 8, 3 }, { -6, 14, 4 }, { 18, 18, 3 }, { 4, 18, 2 } };
+                for (int i = 0; i < 9; i++) rbox(cx + d[i][0] - d[i][2], cy + d[i][1] - d[i][2], 2 * d[i][2] + 1, 2 * d[i][2] + 1, d[i][2], 0, 0, 0);
+            }
+            if (brush_rake(b)) {
+                int ux = brush_hold(b) == 2 ? 0 : 1, uy = brush_hold(b) == 0 ? 0 : -1;
+                for (int i = -2; i <= 2; i++) rbox(cx + ux * i * 8 - 3, cy + uy * i * 8 - 3, 7, 7, 3, 0, 0, 0);
+            }
         }
         for (int t = 0; t < TONES; t++) { /* the tones, shown in the pen colour on paper */
             SDL_Rect q = swatch_rect(PAL_N + t);
@@ -7619,7 +7819,24 @@ static void draw_frame(float dt)
     int lw = text_w(font_small, lname) + 28;
     if (lw < ICON_N) lw = ICON_N;
     int ix0 = W / 2 - (4 * ICON_N + lw + 32) / 2;
-    if (icon_tex[icon]) {
+    if ((icon == 0 || icon == 3) && brush_hold(pen_brush) >= 0 && icon_tex[2]) {
+        /* the flat nib: a bar the way the nib is held, even for the fineliner, swelling for the pen with pressure.
+           The rake: its five points, in the same way. */
+        SDL_Rect q = { ix0, 10, ICON_N, ICON_N };
+        int cx = ix0 + ICON_N / 2, cy = 10 + ICON_N / 2;
+        int ux = brush_hold(pen_brush) == 2 ? 0 : 1, uy = brush_hold(pen_brush) == 0 ? 0 : -1;
+        SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
+        if (brush_rake(pen_brush))
+            for (int i = -2; i <= 2; i++) {
+                int h = icon == 3 ? 2 : 1 + (i + 2) / 2;
+                rbox(cx + ux * i * 7 - h, cy + uy * i * 7 - h, 2 * h + 1, 2 * h + 1, h, 0, 0, 0);
+            }
+        else
+            for (int i = -13; i <= 13; i++) {
+                int h = icon == 3 ? 3 : 1 + (i + 13) / 6; /* half its thickness */
+                box(cx + ux * i - h, cy + uy * i - h, 2 * h + 1, 2 * h + 1, 0, 0, 0);
+            }
+    } else if (icon_tex[icon]) {
         SDL_Rect q = { ix0, 10, ICON_N, ICON_N };
         SDL_RenderCopy(ren, icon_tex[icon], NULL, &q);
     }
@@ -7784,7 +8001,14 @@ static void fineliner_toggle(void)
         need_present = 1;
         return;
     }
-    pen_fine = !pen_fine;
+    if (brush_hold(pen_brush) >= 0) {
+        /* the flat nib and the rake have six variants: level, slanted and upright, each with pressure and then as a fineliner */
+        static const int flat[3] = { BR_LEVEL, BR_SLANT, BR_UPRIGHT }, rake[3] = { BR_RAKE_LEVEL, BR_RAKE, BR_RAKE_UPRIGHT };
+        int h = (brush_hold(pen_brush) + 1) % 3;
+        if (h == 0) pen_fine = !pen_fine;
+        if (brush_flat(pen_brush)) pen_brush = pen_flat = flat[h];
+        else pen_brush = pen_rake = rake[h];
+    } else pen_fine = !pen_fine;
     printf("pen: %s\n", pen_fine ? "fineliner" : "pressure sensitive");
     fflush(stdout);
     need_present = 1;
@@ -7937,6 +8161,7 @@ static void script_step(void)
             cur->color = pen_color;
             cur->tone_pitch = tones[pen_tone][0];
             cur->tone_density = tones[pen_tone][1];
+            cur->brush = pen_brush;
             for (int i = 0; i <= 200; i++) {
                 float t = i / 200.0f * 6.2831853f * 1.5f;
                 Pt pt = { 105 + 14 * pk + 45 * cosf(t), 110 + 30 * pk + 60 * sinf(t * 2), 1 };
@@ -7968,6 +8193,7 @@ static void script_step(void)
             whole_end();
         }
         break;
+    case 'b': { static int j; pen_brush = panel_brush_id(j = (j + 1) % PANEL_BRUSHES); } break; /* the next brush of the panel */
     case 'S':
         if (mode == MODE_DRAW) {
             static int k;
@@ -7978,6 +8204,7 @@ static void script_step(void)
             cur->color = pen_color;
             cur->tone_pitch = tones[pen_tone][0];
             cur->tone_density = tones[pen_tone][1];
+            cur->brush = pen_brush;
             for (int i = 0; i <= 150; i++) {
                 float t = i / 150.0f;
                 Pt pt = { 30 + 150 * t, 50 + 40 * (k % 6) + 20 * sinf(t * 7 + k), 0.05f + 0.95f * sinf(t * 3.14159f) };
