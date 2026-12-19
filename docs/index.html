@@ -56,9 +56,11 @@ h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 .device svg { display: block; width: 100%; max-width: 380px; height: auto; margin: 0 auto; }
 .howlead { margin: 0 0 18px; font-size: 20px; }
 .keys { counter-reset: key; list-style: none; margin: 0; padding: 0; }
-.keys li { counter-increment: key; position: relative; padding: 9px 0 9px 58px; border-bottom: 2px solid var(--ink); }
-.keys li::before { content: counter(key); position: absolute; left: 0; top: 6px; width: 38px; height: 38px; border-radius: 50%;
-                   border: 4px solid var(--ink); background: var(--pop); font: 24px/32px "Bangers", "Arial Black", sans-serif; text-align: center; }
+.keys li { counter-increment: key; position: relative; padding: 12px 0 12px 58px; min-height: 64px; box-sizing: border-box;
+           display: flex; align-items: center; border-bottom: 2px solid var(--ink); }
+.keys li::before { content: counter(key); position: absolute; left: 0; top: 50%; margin-top: -20px; width: 40px; height: 40px; border-radius: 50%;
+                   box-sizing: border-box; border: 4px solid var(--ink); background: var(--pop); font: 24px/1 "Bangers", "Arial Black", sans-serif;
+                   display: flex; align-items: center; justify-content: center; padding: 1px 2px 0 0; }
 .hownote { margin: 18px 0 0; color: var(--grey); }
 
 /* install */
@@ -66,7 +68,8 @@ h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 .steps { counter-reset: step; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 54px 28px; }
 .steps > li { counter-increment: step; border: 4px solid var(--ink); padding: 54px 22px 22px; position: relative; box-shadow: 8px 8px 0 var(--ink); background: var(--paper); }
 .steps > li::before { content: counter(step); position: absolute; top: -26px; left: 18px; width: 56px; height: 56px; border-radius: 50%;
-                     background: var(--pop); border: 4px solid var(--ink); font: 34px/48px "Bangers", "Arial Black", sans-serif; text-align: center; }
+                     background: var(--pop); border: 4px solid var(--ink); font: 34px/1 "Bangers", "Arial Black", sans-serif;
+                     box-sizing: border-box; display: flex; align-items: center; justify-content: center; padding: 2px 3px 0 0; }
 .steps h3 { margin: 0 0 8px; font: 26px/1.1 "Bangers", "Arial Black", sans-serif; letter-spacing: 0.03em; }
 .steps p { margin: 0; font-size: 16px; }
 .steps ul { margin: 0; padding: 0 0 0 20px; font-size: 16px; list-style: square; }
@@ -113,7 +116,7 @@ footer a { color: var(--pop); }
       <div class="words">
         <p class="tag">Ink</p>
         <h2>Draw like on paper</h2>
-        <p>A pressure pen that swells and thins with your hand, or a fineliner that never wavers. Swap the round tip for a calligraphy nib held level, slanted or upright, a rake of five fine points at the same three angles, or a brush that scatters dots. Nine widths from a hair-thin 0.1 mm to 20 mm, 32 colours, and see-through ink that builds up where strokes cross.</p>
+        <p>A pressure pen that swells and thins with your hand, or a fineliner that never wavers. Swap the round tip for a calligraphy nib held level, slanted or upright, a rake of five fine points at the same three angles, or a brush that scatters dots. Nine widths from a hair-thin 0.1 mm to 20 mm, 32 colours, and see-through ink that builds up where strokes cross. Undo and redo take back a slip, stroke by stroke.</p>
       </div>
       <figure class="shot"><img src="shots/ink.png" alt="Screenshot: strokes of every width and brush: round pen, calligraphy nib, dots and rake" loading="lazy" width="1024" height="768"></figure>
     </section>
@@ -177,7 +180,7 @@ footer a { color: var(--pop); }
       <div class="words">
         <p class="tag">Perspective helpers</p>
         <h2>Draw rooms that hold together</h2>
-        <p>One, two and three point perspective with vanishing points you can drag anywhere, even off the page. A fisheye grid for dizzy angles, an isometric grid for views without a vanishing point, and a plain grid in millimetres. Hide or delete the helper layer when you are done and it is gone from the export.</p>
+        <p>One, two and three point perspective with vanishing points you can drag anywhere, even off the page. A fisheye grid for dizzy angles, an isometric grid for views without a vanishing point, and a plain grid in millimetres. Fine coloured lines across the whole page, there to draw along.</p>
       </div>
       <figure class="shot"><img src="shots/helper.png" alt="Screenshot: perspective helpers" loading="lazy" width="1024" height="768"></figure>
     </section>
@@ -251,14 +254,14 @@ footer a { color: var(--pop); }
   <div>
     <p class="howlead">The pen draws. Everything else is on the buttons, so your drawing hand never leaves the tablet.</p>
     <ol class="keys">
-      <li><strong>L1</strong> pen or eraser. <strong>L2</strong> its other style: pressure or fineliner, rub or whole strokes.</li>
-      <li><strong>R1</strong> undo. <strong>R2</strong> redo.</li>
-      <li><strong>Top buttons</strong> open colours and tones, and the layers.</li>
-      <li><strong>D-pad</strong> up and down for pen size, left and right for opacity.</li>
-      <li><strong>X</strong> lasso fill. <strong>Y</strong> select and transform. <strong>A</strong> yes. <strong>B</strong> back.</li>
-      <li><strong>Left stick</strong> pans. Press it to see the whole page.</li>
-      <li><strong>Right stick</strong> zooms.</li>
-      <li><strong>Menu</strong> quits. Everything is already saved.</li>
+      <li><span><strong>L1</strong> pen or eraser. <strong>L2</strong> its other style: pressure or fineliner, rub or whole strokes.</span></li>
+      <li><span><strong>R1</strong> undo. <strong>R2</strong> redo.</span></li>
+      <li><span><strong>Top buttons</strong> open colours and tones, and the layers.</span></li>
+      <li><span><strong>D-pad</strong> up and down for pen size, left and right for opacity.</span></li>
+      <li><span><strong>X</strong> lasso fill. <strong>Y</strong> select and transform. <strong>A</strong> yes. <strong>B</strong> back.</span></li>
+      <li><span><strong>Left stick</strong> pans. Press it to see the whole page.</span></li>
+      <li><span><strong>Right stick</strong> zooms.</span></li>
+      <li><span><strong>Menu</strong> quits. Everything is already saved.</span></li>
     </ol>
     <p class="hownote">In the library: <strong>A</strong> opens or adds, <strong>X</strong> twice deletes, <strong>R1</strong> exports a PDF.</p>
   </div>
