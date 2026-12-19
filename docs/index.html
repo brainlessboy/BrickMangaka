@@ -68,7 +68,7 @@ h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 /* install */
 #install { padding: 64px 0 30px; }
 .steps { counter-reset: step; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 54px 28px; }
-.steps > li { counter-increment: step; border: 4px solid var(--ink); padding: 54px 22px 22px; position: relative; box-shadow: 8px 8px 0 var(--ink); }
+.steps > li { counter-increment: step; border: 4px solid var(--ink); padding: 54px 22px 22px; position: relative; box-shadow: 8px 8px 0 var(--ink); background: var(--paper); }
 .steps > li::before { content: counter(step); position: absolute; top: -26px; left: 18px; width: 56px; height: 56px; border-radius: 50%;
                      background: var(--pop); border: 4px solid var(--ink); font: 34px/48px "Bangers", "Arial Black", sans-serif; text-align: center; }
 .steps h3 { margin: 0 0 8px; font: 26px/1.1 "Bangers", "Arial Black", sans-serif; letter-spacing: 0.03em; }
