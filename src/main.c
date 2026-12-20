@@ -6190,6 +6190,32 @@ static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b)
 }
 
 /* the library: one black row per book with its title, page count and first pages */
+/* the export window, over the library or over the pages of a book */
+static void ex_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 }, dark = { 20, 20, 20, 255 };
+    int in_book = (mode == MODE_BOOK);
+    const int pw = 620, step = 56, ph = 84 + EX_KINDS * step + 14, px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+    int page = in_book && sel_page < npages;
+    char row[EX_KINDS][64];
+    rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
+    rbox(px, py, pw, ph, 18, 0, 0, 0);
+    text(font_big, "Export", px + 30, py + 20, 0, white);
+    if (page) snprintf(row[EX_PDF], sizeof(row[0]), "PDF   PAGE %d", sel_page + 1);
+    else snprintf(row[EX_PDF], sizeof(row[0]), "PDF   THE WHOLE BOOK");
+    snprintf(row[EX_MINI], sizeof(row[0]), "MINI MANGA   8 PAGES ON ONE SHEET");
+    if (page) snprintf(row[EX_PNG], sizeof(row[0]), "PNG 300 DPI   PAGE %d", sel_page + 1);
+    else snprintf(row[EX_PNG], sizeof(row[0]), "PNG 300 DPI   EVERY PAGE");
+    for (int i = 0; i < EX_KINDS; i++) {
+        int ry = py + 78 + i * step;
+        if (i == ex_row) rbox(px + 21, ry - 3, pw - 42, step - 2, 13, 255, 170, 0);
+        if (i == ex_row) rbox(px + 24, ry, pw - 48, step - 8, 10, 235, 235, 235);
+        else rbox(px + 24, ry, pw - 48, step - 8, 10, 0x2b, 0x2b, 0x2b);
+        text(font_small, row[i], px + 44, ry + 9, 0, i == ex_row ? dark : white);
+    }
+    text(font_small, "Up / down choose    A export    B back", W / 2, H - 46, 1, grey);
+}
+
 static void lib_draw(void)
 {
     const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 };
@@ -6243,6 +6269,7 @@ static void lib_draw(void)
     if (nbooks == 0)
         text(font_small, "No books yet. Press A to make one.", ROW_X + 24, ROW_Y + ROW_H + 30, 0, grey);
 
+    if (ex_open) { ex_draw(); return; }
     const char *hint = "Up / down move    A open / add    Y title    X delete    R1 export    MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
     if (export_msg[0]) hint = export_msg;
@@ -6440,28 +6467,7 @@ static void ui_draw(void)
         text(font_small, in_book ? "This book has no pages yet. Press A to add one."
                                  : "No books yet. Press A to make one.", GRID_X + CELL_W + 17, GRID_Y + 100, 0, grey);
 
-    if (ex_open) { /* the export window */
-        const int pw = 620, step = 56, ph = 84 + EX_KINDS * step + 14, px = (W - pw) / 2, py = (H - 50 - ph) / 2;
-        int page = in_book && sel_page < npages;
-        char row[EX_KINDS][64];
-        rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
-        rbox(px, py, pw, ph, 18, 0, 0, 0);
-        text(font_big, "Export", px + 30, py + 20, 0, white);
-        if (page) snprintf(row[EX_PDF], sizeof(row[0]), "PDF   PAGE %d", sel_page + 1);
-        else snprintf(row[EX_PDF], sizeof(row[0]), "PDF   THE WHOLE BOOK");
-        snprintf(row[EX_MINI], sizeof(row[0]), "MINI MANGA   8 PAGES ON ONE SHEET");
-        if (page) snprintf(row[EX_PNG], sizeof(row[0]), "PNG 300 DPI   PAGE %d", sel_page + 1);
-        else snprintf(row[EX_PNG], sizeof(row[0]), "PNG 300 DPI   EVERY PAGE");
-        for (int i = 0; i < EX_KINDS; i++) {
-            int ry = py + 78 + i * step;
-            if (i == ex_row) rbox(px + 21, ry - 3, pw - 42, step - 2, 13, 255, 170, 0);
-            if (i == ex_row) rbox(px + 24, ry, pw - 48, step - 8, 10, 235, 235, 235);
-            else rbox(px + 24, ry, pw - 48, step - 8, 10, 0x2b, 0x2b, 0x2b);
-            text(font_small, row[i], px + 44, ry + 9, 0, i == ex_row ? dark : white);
-        }
-        text(font_small, "Up / down choose    A export    B back", W / 2, H - 46, 1, grey);
-        return;
-    }
+    if (ex_open) { ex_draw(); return; }
     if (in_book && pn_open) { /* the settings of the book, over the pages */
         const int pw = 620, step = 56, has = sel_page < npages, nrow = has ? 8 : 6;
         const int ph = 84 + nrow * step + (has ? 34 : 14), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
@@ -6491,7 +6497,7 @@ static void ui_draw(void)
         text(font_small, "Up / down choose    Left / right change    B done", W / 2, H - 46, 1, grey);
         return;
     }
-    const char *hint = in_book ? "Arrows move     A open / add     B back     X delete     Y move     L1 settings     MENU quit"
+    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 settings   R1 export   MENU quit"
                                : "Arrows move      A open / add      X delete      R1 export      MENU quit";
     if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
     if (moving) hint = "Arrows move the page.  A or Y puts it down.";
