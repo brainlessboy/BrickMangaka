@@ -9744,6 +9744,31 @@ static void draw_frame(float dt)
  * top), but it reports them the Xbox way, where those positions are called B
  * and Y. Swap them so that "A" in this program is the button labelled A.
  */
+static void button(int b);
+
+/* in the lists of books and of pages the left stick moves the choice like the arrows: once when it is pushed, and again
+   and again after a moment while it is held. Returns 1 if it did something */
+static int stick_nav(void)
+{
+    static int held = -1;
+    static Uint32 next;
+    static const int dirs[4] = { SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT,
+                                 SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN };
+    float lx = axis(SDL_CONTROLLER_AXIS_LEFTX, 0), ly = axis(SDL_CONTROLLER_AXIS_LEFTY, 1);
+    int dir = -1;
+    /* pushed more than half way, and let go below a third, so that it does not flutter at the edge */
+    float need = held >= 0 ? 0.3f : 0.5f;
+    if (fabsf(lx) >= fabsf(ly)) { if (fabsf(lx) > need) dir = lx < 0 ? 0 : 1; }
+    else if (fabsf(ly) > need) dir = ly < 0 ? 2 : 3;
+    Uint32 now = SDL_GetTicks();
+    if (dir < 0) { held = -1; return 0; }
+    if (dir == held && !SDL_TICKS_PASSED(now, next)) return 0;
+    next = now + (dir == held ? 130 : 380);
+    held = dir;
+    button(dirs[dir]);
+    return 1;
+}
+
 static int physical_button(int b)
 {
     switch (b) {
@@ -10392,6 +10417,7 @@ int main(int argc, char **argv)
         }
 
         /* library or book: nothing moves, so only redraw after a change */
+        if ((mode == MODE_LIBRARY || mode == MODE_BOOK) && stick_nav()) ui_dirty = 1;
         if (mode == MODE_BOOK && thumb_make_next()) ui_dirty = 1;
         if (mode == MODE_LIBRARY && lib_thumb_make_next()) ui_dirty = 1;
         if (mode == MODE_LINK && link_tick()) ui_dirty = 1;
