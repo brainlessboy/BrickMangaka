@@ -1618,9 +1618,26 @@ static int oseg_keep(const Seg *g)
     return 1;
 }
 
+/* set to a layer's number + 1 while an object is turned into ink: its pieces then become strokes of that layer */
+static int oseg_ink;
+static Stroke *stroke_begin(void);
+
 /* a line from a to b (page mm) whose half width goes from ra to rb (mm) */
 static void oseg_line(float ax, float ay, float ra, float bx, float by, float rb, uint32_t color, int sid)
 {
+    if (oseg_ink) { /* as a stroke: as wide as its thicker end, pressed less where it is thinner */
+        Stroke *st = stroke_begin();
+        float full = ra > rb ? ra : rb, pa, pb;
+        if (full < 0.01f) full = 0.01f;
+        pa = (ra / full - PRESSURE_MIN) / (1.0f - PRESSURE_MIN);
+        pb = (rb / full - PRESSURE_MIN) / (1.0f - PRESSURE_MIN);
+        st->layer = oseg_ink - 1;
+        st->color = color & 0xffffff;
+        st->width = 2 * full;
+        stroke_add(st, (Pt){ ax, ay, pa < 0 ? 0 : pa });
+        stroke_add(st, (Pt){ bx, by, pb < 0 ? 0 : pb });
+        return;
+    }
     Seg *g = oseg_new(color);
     float mn = min_radius_px > 0.3f ? min_radius_px : 0.3f;
     g->sid = sid;
@@ -1641,6 +1658,15 @@ static void oseg_line(float ax, float ay, float ra, float bx, float by, float rb
 static void oseg_poly(const float *p, int n, uint32_t color, int sid)
 {
     if (n < 3) return;
+    if (oseg_ink) { /* as a filled shape of ink */
+        Stroke *st = stroke_begin();
+        st->fill = 1;
+        st->layer = oseg_ink - 1;
+        st->color = color & 0xffffff;
+        st->width = 0.01f;
+        for (int i = 0; i < n; i++) stroke_add(st, (Pt){ p[2 * i], p[2 * i + 1], 1 });
+        return;
+    }
     if (npoly + (size_t)n * 2 > cappoly) {
         cappoly = (npoly + (size_t)n * 2) * 2;
         polybuf = realloc(polybuf, cappoly * sizeof(float));
@@ -7973,7 +7999,7 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 7 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 7 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : type == OT_3D ? 12 : type == OT_INK ? 1 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 7 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 7 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 6 : type == OT_GUIDE ? 4 : type == OT_3D ? 12 : type == OT_INK ? 1 : 0; }
 
 /* button k of the right column */
 static SDL_Rect lp_brect(int k)
@@ -8166,6 +8192,34 @@ static void layer_move(int z, int dir)
 }
 
 /* delete a layer and everything on it; this cannot be undone */
+/* an effect becomes ink: its lines and shapes are strokes from here on, on an ink layer in the same place of the stack,
+   to be rubbed out, cut and transformed like anything drawn. There is no way back. Returns 0 if it cannot be done */
+static int obj_to_ink(int id)
+{
+    if (lay_type[id] != OT_EFFECT) return 0;
+    if (ink_count() >= MAX_INK) { printf("to ink: no room for another ink layer\n"); return 0; }
+    stroke_finish();
+    sel_commit();
+    redo_clear();
+    gone_clear();
+    job_drain();
+    if (!layer_buffers(id)) { printf("to ink: no memory for another layer\n"); return 0; }
+    nohist = 0;
+    og = -1;
+    oseg_ink = id + 1;
+    effect_segs(&lay_obj[id]);
+    oseg_ink = 0;
+    lay_type[id] = OT_INK;
+    lay_active = id;
+    tool_set(0);
+    page_close();
+    page_rewrite(cur_book, cur_page);
+    page_open_append(cur_book, cur_page);
+    rerender_pending = 1;
+    need_present = 1;
+    return 1;
+}
+
 static void layer_delete(int z)
 {
     if (lay_n <= 1) return;
@@ -8938,6 +8992,13 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 2) { if (act) o->line = cyc(o->line, lw, 4); snprintf(buf, n, "WIDTH   %g mm", o->line); }
         if (k == 3) { if (act) o->gap = cyc(o->gap, gap, 4); snprintf(buf, n, "OPEN MIDDLE   %d %%", (int)lroundf(o->gap * 100)); }
         if (k == 4) { if (act) o->color = o->color ? 0 : 0xffffff; snprintf(buf, n, "COLOUR   %s", o->color ? "WHITE" : "BLACK"); }
+        if (k == 5) { /* asked for twice, as it cannot be taken back */
+            if (act) {
+                if (!lp_clear_was) lp_clear = 6;
+                else if (obj_to_ink(id)) { buf[0] = 0; return; } /* it is an ink layer now */
+            }
+            snprintf(buf, n, lp_clear ? "TAP AGAIN: IT STAYS INK" : ink_count() >= MAX_INK ? "(NO ROOM FOR MORE INK)" : "TURN INTO INK");
+        }
         break;
     case OT_GUIDE: {
         static const char *gk[6] = { "ONE POINT", "TWO POINT", "THREE POINT", "SPHERIC", "GRID", "ISOMETRIC" };
@@ -9216,7 +9277,7 @@ static void lpanel_draw(void)
         rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
         if (k < LP_ADD) snprintf(buf, sizeof(buf), "+ %s", obj_type_name[k]);
         else obj_setting(sel_id, k - LP_ADD, 0, buf, sizeof(buf));
-        text(font_small, buf, q.x + 16, q.y + q.h / 2 - 14, 0, lp_clear && k == LP_ADD ? (SDL_Color){ 255, 120, 120, 255 } : can ? white : grey);
+        text(font_small, buf, q.x + 16, q.y + q.h / 2 - 14, 0, lp_clear && k == LP_ADD + (lp_clear > 1 ? lp_clear - 1 : 0) ? (SDL_Color){ 255, 120, 120, 255 } : can ? white : grey);
         if (IS_TEXT(lay_type[sel_id]) && (k == LP_ADD + 1 || k == LP_ADD + 2)) { /* what the fill / the outline is now */
             const Obj *o = &lay_obj[sel_id];
             uint32_t c = k == LP_ADD + 1 ? o->color : o->ocolor;
