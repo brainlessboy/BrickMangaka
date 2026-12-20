@@ -20,8 +20,10 @@ body { margin: 0; color: var(--ink);
 h1, h2, .tag, .quote, .btn { font-family: "Bangers", "Arial Black", Impact, sans-serif; font-weight: normal; letter-spacing: 0.03em; }
 
 /* the top: the picture, the line under it, the way down */
-header { padding: 28px 0 0; }
-header img { display: block; width: 100%; height: auto; }
+header { padding: 0; }
+/* the picture runs from edge to edge; the frame drawn into it is cut away on all four sides */
+.hero { overflow: hidden; aspect-ratio: 1240 / 480; border-bottom: 4px solid var(--ink); }
+.hero img { display: block; width: 103.226%; max-width: none; height: auto; margin: -1.613% 0 0 -1.613%; }
 h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 .quote { margin: 34px auto 6px; max-width: 900px; text-align: center; font-size: clamp(30px, 5.2vw, 62px); line-height: 1.05;
           transform: rotate(-1.5deg); }
@@ -102,12 +104,14 @@ footer a { color: var(--pop); }
 </head>
 <body>
 
-<header class="wrap">
+<header>
   <h1>BrickMangaka</h1>
-  <img src="header.png" alt="A pen tablet with a pen on it, connected by a cable to a Trimui Brick Pro handheld showing a manga page" width="1920" height="780">
+  <div class="hero"><img src="header.png" alt="A pen tablet with a pen on it, connected by a cable to a Trimui Brick Pro handheld showing a manga page" width="1920" height="780"></div>
+  <div class="wrap">
   <p class="quote"><span>A full manga comic production in your pocket.</span></p>
   <p class="lead">Plug a small Wacom tablet into a Trimui Brick Pro and draw complete manga pages: ink, tones, panels, bubbles and all. Then send them off as PDFs without ever touching a computer.</p>
-  <p class="go"><a class="btn pop" href="#features">What it does</a><a class="btn" href="#controls">How it works</a><a class="btn" href="#install">Install it</a></p>
+  <p class="go"><a class="btn pop" href="#features">What it does</a><a class="btn pop" href="#controls">How it works</a><a class="btn pop" href="#install">Install it</a></p>
+  </div>
 </header>
 
 <div class="bar" id="features"><h2>What it does</h2></div>
@@ -188,7 +192,7 @@ footer a { color: var(--pop); }
     <section class="feature flip">
       <div class="words">
         <p class="tag">Perspective helpers</p>
-        <h2>Draw space</h2>
+        <h2>Draw real space</h2>
         <p>One, two and three point perspective with vanishing points you can drag anywhere, even off the page. A fisheye grid for dizzy angles, an isometric grid for views without a vanishing point, and a plain grid in millimetres. Fine coloured lines across the whole page, there to draw along.</p>
       </div>
       <figure class="shot"><img src="shots/helper.png" alt="Screenshot: perspective helpers" loading="lazy" width="1024" height="768"></figure>
@@ -207,7 +211,7 @@ footer a { color: var(--pop); }
     <section class="feature flip">
       <div class="words">
         <p class="tag">Mini manga</p>
-        <h2>A booklet from one sheet</h2>
+        <h2>Think big, start small</h2>
         <p>Eight pages of a book on a single sheet of paper, each one turned and placed where it belongs. Hairlines show where to cut and where to fold. Print it, one cut, a few folds, and you hold a tiny manga in your hand.</p>
       </div>
       <figure class="shot"><svg viewBox="0 0 1024 768" role="img" aria-label="A landscape sheet divided into eight parts by dotted fold lines, with a cut line in the middle"><g font-family="Bangers, Arial Black, sans-serif"><rect x="72" y="76" width="900" height="636" fill="#2e2e2e"/><rect x="62" y="66" width="900" height="636" fill="#fff"/><line x1="287" y1="66" x2="287" y2="702" stroke="#777" stroke-width="3" stroke-linecap="round" stroke-dasharray="0.1 9"/><line x1="512" y1="66" x2="512" y2="702" stroke="#777" stroke-width="3" stroke-linecap="round" stroke-dasharray="0.1 9"/><line x1="737" y1="66" x2="737" y2="702" stroke="#777" stroke-width="3" stroke-linecap="round" stroke-dasharray="0.1 9"/><line x1="62" y1="384" x2="287" y2="384" stroke="#777" stroke-width="3" stroke-linecap="round" stroke-dasharray="0.1 9"/><line x1="737" y1="384" x2="962" y2="384" stroke="#777" stroke-width="3" stroke-linecap="round" stroke-dasharray="0.1 9"/><line x1="287" y1="384" x2="737" y2="384" stroke="#111" stroke-width="2.5" stroke-dasharray="14 7"/><g transform="translate(285 384)" fill="#fff" stroke="#111" stroke-width="3"><line x1="6" y1="-7" x2="44" y2="5" /><line x1="6" y1="7" x2="44" y2="-5"/><circle cx="0" cy="-10" r="7"/><circle cx="0" cy="10" r="7"/></g></g></svg></figure>
