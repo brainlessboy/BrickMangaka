@@ -32,7 +32,9 @@ You need a **Trimui Brick Pro** (stock firmware) with an SD card, a
 2. On the Brick, start **Apps → USB Storage** and connect it to the computer.
    The SD card shows up as a drive.
 3. Copy the `Mangaka` folder into `Apps` on that drive, then eject the drive.
-4. In the Brick's settings, set **USB Mode** to **Dock Mode** and plug in the tablet.
+4. In the Brick's settings, make sure **USB Mode** is set to **Data Mode** and
+   plug in the tablet. In Dock or Host Mode the Brick takes too little from
+   the charger and the battery runs down while you draw.
 5. Start **MangaDraw** from the Brick's Apps menu.
 
 The [project page](https://brainlessboy.github.io/BrickMangaka/#install) has
