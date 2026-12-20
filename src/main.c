@@ -139,13 +139,14 @@ static void strokes_clear(void)
 #define MAX_RUNS 8                  /* pictures shared by object layers that follow each other in the stack */
 #define MAX_BUFS (MAX_LAYERS + MAX_RUNS)
 /* what a layer is: ink to draw on, or one object that is edited by its handles */
-enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE, OT_SOUND };
+enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE, OT_SOUND, OT_3D };
 /* a sound word is a text whose letters each have a size of their own */
 #define IS_TEXT(t) ((t) == OT_TEXT || (t) == OT_SOUND)
 #define OBJ_TEXT_MAX 160
-#define LETTER_FONTS 6              /* choices of lettering: two fonts, each regular, bold and italic */
-#define LETTER_FILES (LETTER_FONTS + 1) /* and one more font that is not a choice: */
-#define PN_FONT LETTER_FONTS        /* the typewriter font of the page numbers */
+#define LETTER_FAMILIES 4
+#define LETTER_FONTS (LETTER_FAMILIES * 3) /* choices of lettering: four fonts, each regular, bold and italic */
+#define LETTER_FILES LETTER_FONTS
+#define PN_FONT 10                  /* the typewriter font of the page numbers: the bold one */
 #define MAX_FRAMES 24
 /* what a piece of a panels layer's tape is, kept in its n: 2 = a straight strip (from x, y, to x, y, width). The two
    frames are tape laid in a ring: middle x, y, half its width and height (to the middle of the tape), the tape's width,
@@ -376,7 +377,7 @@ static void page_load(int book, int page)
                 if (fread(&o, 1, take, f) != take) break;
                 while (rest > 0 && fgetc(f) != EOF) rest--;
                 if (rest > 0) break;
-                if (h[0] < MAX_LAYERS && h[1] >= OT_PANELS && h[1] <= OT_SOUND) {
+                if (h[0] < MAX_LAYERS && h[1] >= OT_PANELS && h[1] <= OT_3D) {
                     float *fl[] = { &o.x0, &o.y0, &o.x1, &o.y1, &o.tx, &o.ty, &o.line, &o.size, &o.gap,
                                     &o.tail, &o.tdx, &o.tdy, &o.rot, &o.oline, &o.tone, &o.tdens, &o.otone, &o.otdens };
                     for (int i = 0; i < 18; i++)
@@ -405,6 +406,15 @@ static void page_load(int book, int page)
                         if (o.style < 0 || o.style > 5) o.style = 0;
                     }
                     if (o.align < 0 || o.align > 3) o.align = 0;
+                    if (h[1] == OT_3D) { /* its bodies are kept where panels keep their tape; the camera in style, font, rot, tail, tdx */
+                        if (o.style < 0 || o.style > 2) o.style = 0;
+                        if (o.font > 2) o.font = 1;
+                        o.tail = o.tail < -1.5f ? -1.5f : o.tail > 1.5f ? 1.5f : o.tail;
+                        o.tdx = o.tdx < 40 ? 40 : o.tdx > 3000 ? 3000 : o.tdx;
+                        if (o.nfr > MAX_FRAMES - 1) o.nfr = MAX_FRAMES - 1; /* the last place holds more of the camera */
+                        for (int k = 0; k < 16; k++)
+                            if (!isfinite(o.fr[MAX_FRAMES - 1].xy[k])) o.fr[MAX_FRAMES - 1].xy[k] = 0;
+                    }
                     if (h[1] == OT_SOUND) o.nfr = 0; /* its letters' sizes are kept where panels keep their tape */
                     if (h[1] == OT_PANELS) {
                         int tape = o.nfr > 0;
@@ -1428,6 +1438,9 @@ static void piece_seg(Seg *g, const Piece *p)
     g->y1 = (int)ceilf((g->ay > g->by ? g->ay : g->by) + rmax) + 1;
 }
 
+/* set while a whole line is laid down again piece by piece: the pieces are only noted, and live_flush() paints them all at once */
+static int live_defer;
+
 /* draw one new piece of the stroke being drawn, straight into the shown picture; b is the line's point number k */
 static void draw_piece(Pt a, Pt b, const Stroke *st, int k)
 {
@@ -1452,7 +1465,7 @@ static void draw_piece(Pt a, Pt b, const Stroke *st, int k)
         }
         if (pc[i].quad) poly_cov(cur_cov, 0, pc[i].q, 4, x0, y0, x1, y1);
         else seg_cov(cur_cov, 0, &g, cx0, cy0, cx1, cy1);
-        for (int y = y0; y < y1; y++) {
+        for (int y = y0; y < y1 && !live_defer; y++) {
             size_t o = (size_t)y * CW;
             for (int x = x0; x < x1; x++) {
                 int c = cur_cov[o + x];
@@ -1468,8 +1481,29 @@ static void draw_piece(Pt a, Pt b, const Stroke *st, int k)
         if (y0 < cc_y0) cc_y0 = y0;
         if (x1 > cc_x1) cc_x1 = x1;
         if (y1 > cc_y1) cc_y1 = y1;
-        dirty_add(x0, y0, x1, y1);
+        if (!live_defer) dirty_add(x0, y0, x1, y1);
     }
+}
+
+/* paint what was noted of the stroke being drawn: every pixel once, however many pieces lie on it */
+static void live_flush(const Stroke *st)
+{
+    Seg g;
+    uint32_t *layer = layers[st->layer];
+    if (!layer || !lay_vis[st->layer] || !base_valid || st->n < 1 || cc_x1 <= cc_x0 || cc_y1 <= cc_y0) return;
+    rv = shown;
+    seg_make(&g, st->pts[0], st->pts[st->n - 1], st);
+    for (int y = cc_y0; y < cc_y1; y++) {
+        size_t o = (size_t)y * CW;
+        for (int x = cc_x0; x < cc_x1; x++) {
+            int c = cur_cov[o + x];
+            if (!c) continue;
+            if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
+            layer[o + x] = g.erase ? px_erase(layer_base[o + x], c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
+            canvas[o + x] = compose_px(o + x);
+        }
+    }
+    dirty_add(cc_x0, cc_y0, cc_x1, cc_y1);
 }
 
 /* the same for the piece that ends in the line's last point */
@@ -1543,13 +1577,24 @@ static void seg_push(Pt a, Pt b, const Stroke *st, int sid, int k)
  * layers that follow each other in the stack share one picture.
  */
 static char font_path[256];
-/* the lettering of bubbles and texts: two fonts, each regular, bold and italic. A choice is font * 3 + style */
+/* the lettering of bubbles and texts: four fonts, each regular, bold and italic. A choice is font * 3 + style */
 static char letter_font[LETTER_FILES][256];
 /* the files they come from. Where a font has no file for a style, the style is made from the regular one */
 static const char *letter_file[LETTER_FILES] = { "BubbleSans.otf", "BubbleSans.otf", "BubbleSans.otf",
-                                                 "Bangers.ttf", "Bangers.ttf", "Bangers.ttf", "CourierPrime-Bold.ttf" };
-/* is the slant of this choice still to be made (1), or does its file have it (0)? */
-static int letter_lean(int style) { return style % 3 == 2 && style >= 0 && style < LETTER_FONTS && !strstr(letter_file[style], "_ital"); }
+                                                 "Bangers.ttf", "Bangers.ttf", "Bangers.ttf",
+                                                 "LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf", "LiberationSans-Italic.ttf",
+                                                 "CourierPrime-Regular.ttf", "CourierPrime-Bold.ttf", "CourierPrime-Italic.ttf" };
+/* is the style of this choice still to be made from the regular letters (1), or does its file have it (0)? */
+static int letter_made(int style)
+{
+    return style >= 0 && style < LETTER_FONTS && style % 3 && !strcmp(letter_file[style], letter_file[style / 3 * 3]);
+}
+static int letter_lean(int style) { return style % 3 == 2 && letter_made(style); }
+/* how much the letters are fattened to make them bold, for a text of this height */
+static float letter_fat(int style, float size)
+{
+    return style % 3 == 1 && letter_made(style) ? size * (style >= 3 ? 0.015f : 0.035f) : 0; /* the second font is heavy as it is */
+}
 static int osid;           /* numbers the pieces that are laid down as one */
 
 static Seg *oseg_new(uint32_t color)
@@ -1671,7 +1716,7 @@ static TTF_Font *font_at(int style, int px)
     }
     if (c[k].f) TTF_CloseFont(c[k].f);
     c[k].f = TTF_OpenFont(path, px / 8);
-    if (c[k].f) TTF_SetFontStyle(c[k].f, style % 3 == 1 ? TTF_STYLE_BOLD : letter_lean(style) ? TTF_STYLE_ITALIC : TTF_STYLE_NORMAL);
+    if (c[k].f) TTF_SetFontStyle(c[k].f, style % 3 == 1 && letter_made(style) ? TTF_STYLE_BOLD : letter_lean(style) ? TTF_STYLE_ITALIC : TTF_STYLE_NORMAL);
     c[k].px = px;
     c[k].used = ++tick;
     return c[k].f;
@@ -1922,7 +1967,7 @@ static float oseg_text(const char *t, float cx, float cy, float maxw, float size
     float co = turned ? cosf(rot) : 1.0f, si = turned ? sinf(rot) : 0.0f;
     if (ow > 0 && ow * rv.zoom < 1) ow = 1 / rv.zoom; /* an outline is at least a pixel */
     int lean = letter_lean(style);
-    float bw = style % 3 == 1 ? size * (style >= 3 ? 0.015f : 0.035f) : 0; /* the second font is heavy as it is */ /* the font has one weight; bold is made by fattening it */
+    float bw = letter_fat(style, size); /* where the font has one weight, bold is made by fattening it */
     /* laid down one over the other: the outline, white under a tone, then the letters themselves */
     struct { int line; uint32_t color; int toned; } pass[4];
     int npass = 0;
@@ -2076,7 +2121,7 @@ static float oseg_sound(const Obj *o, float cx, float cy)
     int lean = letter_lean(o->font);
     float wco = cosf(o->rot), wsi = sinf(o->rot);
     if (ow > 0 && ow * rv.zoom < 1) ow = 1 / rv.zoom;
-    float bw0 = o->font % 3 == 1 ? size * (o->font >= 3 ? 0.015f : 0.035f) : 0;
+    float bw0 = letter_fat(o->font, size);
     struct { int line; uint32_t color; int toned; } pass[4];
     int npass = 0;
     if (ow > 0 && o->otone > 0) { pass[npass].line = 1; pass[npass].color = 0xffffff; pass[npass++].toned = 0; }
@@ -2159,6 +2204,19 @@ static int bubble_outline(const Obj *o, float *p)
     float from = tail ? ta + half : 0, span = 6.2831853f - (tail ? 2 * half : 0);
     int last = tail ? N : N - 1;
     orng = o->seed | 1;
+    /* a cloud: bumps of different widths round it, the wide ones standing out farther; each bubble has its own */
+    enum { BUMPS = 9 };
+    float bump_end[BUMPS], bump_amp[BUMPS], bump0 = 0;
+    if (o->style == 3) {
+        float sum = 0;
+        for (int k = 0; k < BUMPS; k++) { bump_end[k] = 0.55f + 0.9f * ornd(); sum += bump_end[k]; }
+        for (int k = 0; k < BUMPS; k++) {
+            float w = bump_end[k] / sum * BUMPS; /* 1 = as wide as they are on average */
+            bump_amp[k] = (0.10f + 0.05f * ornd()) * (0.55f + 0.45f * w);
+            bump_end[k] = (k ? bump_end[k - 1] : 0) + w * 6.2831853f / BUMPS;
+        }
+        bump0 = ornd() * 6.2831853f;
+    }
     for (int i = 0; i <= last; i++) {
         float th = from + span * i / N, c = cosf(th), s = sinf(th), f = 1.0f;
         if (o->style == 1) { /* a box with round corners */
@@ -2168,7 +2226,13 @@ static int bubble_outline(const Obj *o, float *p)
             f = (i & 1) ? 0.70f : 1.0f - 0.12f * ornd();
             if (tail && (i == 0 || i == last)) f = 0.72f;
         } else if (o->style == 3) { /* a thought: a cloud */
-            f = 0.86f + 0.14f * fabsf(sinf(th * 5.0f));
+            float u = fmodf(th - bump0, 6.2831853f);
+            if (u < 0) u += 6.2831853f;
+            int k = 0;
+            while (k < BUMPS - 1 && u >= bump_end[k]) k++;
+            float lo = k ? bump_end[k - 1] : 0;
+            u = (u - lo) / (bump_end[k] - lo);
+            f = 0.81f + bump_amp[k] * sqrtf(fabsf(sinf(u * 3.14159265f)));
         }
         p[2 * n] = cx + a * c * f;
         p[2 * n + 1] = cy + b * s * f;
@@ -2496,6 +2560,733 @@ static void guide_segs(const Obj *o)
     }
 }
 
+
+/*
+ * 3D helpers: a small scene of simple bodies, seen through a camera and drawn
+ * as lines to draw along. The scene is measured in mm, y upwards; the camera
+ * looks at its middle from a distance (tdx), turned round it (rot) and raised
+ * above it (tail).
+ *   style 0  perspective   1  isometric (no vanishing points)   2  spheric (a fisheye)
+ *   font     the lens: 0 wide, 1 normal, 2 long
+ * The bodies are kept in fr[]: n is the kind, xy = where the middle of its
+ * base is (x, y, z), its width, height and depth, how far it is turned about
+ * its upright axis (as the first build kept it), and then how it is turned in
+ * space, as a quaternion (w, x, y, z; all 0 = only the turn before counts).
+ * The last place of fr[] holds more of the camera: the point it looks at
+ * (x, y, z), how far it is tilted to the side, and the view shown: 0 the
+ * camera's, or one without perspective to build the scene in: 1 from the
+ * top, 2 from the front, 3 from the left; and then whether bodies hide what
+ * lies behind them (1) or all lines show (0).
+ * All lines end at the box.
+ */
+#define H3_X(o) ((o)->fr[MAX_FRAMES - 1].xy)
+static int h3_viewof(const Obj *o) { int v = (int)H3_X(o)[4]; return v >= 1 && v <= 3 ? v : 0; }
+typedef struct { int kind; float cx, cy, f, D, C[3], R[3], U[3], F[3]; } H3Cam;
+
+static void h3_cam(const Obj *o, H3Cam *c)
+{
+    static const float lens[3] = { 0.7f, 1.2f, 2.4f };
+    float sy = sinf(o->rot), cy = cosf(o->rot), sp = sinf(o->tail), cp = cosf(o->tail);
+    c->kind = o->style;
+    c->cx = (o->x0 + o->x1) * 0.5f;
+    c->cy = (o->y0 + o->y1) * 0.5f;
+    c->f = fabsf(o->x1 - o->x0) * 0.5f * lens[o->font >= 0 && o->font < 3 ? o->font : 1];
+    c->D = o->tdx < 40 ? 40 : o->tdx;
+    c->F[0] = -cp * sy; c->F[1] = -sp; c->F[2] = -cp * cy;
+    c->R[0] = cy; c->R[1] = 0; c->R[2] = -sy;
+    c->U[0] = -sy * sp; c->U[1] = cp; c->U[2] = -cy * sp;
+    int view = h3_viewof(o);
+    if (view) { /* straight from the top, the front or the left, and flat */
+        static const float ax[3][9] = { { 0, -1, 0,  1, 0, 0,  0, 0, -1 }, { 0, 0, -1,  1, 0, 0,  0, 1, 0 }, { 1, 0, 0,  0, 0, 1,  0, 1, 0 } };
+        for (int k = 0; k < 3; k++) { c->F[k] = ax[view - 1][k]; c->R[k] = ax[view - 1][3 + k]; c->U[k] = ax[view - 1][6 + k]; }
+        c->kind = 1;
+    } else if (H3_X(o)[3] != 0) { /* tilted to the side */
+        float cr = cosf(H3_X(o)[3]), sr = sinf(H3_X(o)[3]);
+        for (int k = 0; k < 3; k++) {
+            float r = c->R[k], u = c->U[k];
+            c->R[k] = r * cr + u * sr;
+            c->U[k] = -r * sr + u * cr;
+        }
+    }
+    for (int k = 0; k < 3; k++) c->C[k] = H3_X(o)[k] - c->D * c->F[k];
+}
+
+/* a point of the scene as the camera has it: to the right, upwards, ahead */
+static void h3_view(const H3Cam *c, const float *p, float *v)
+{
+    float d[3] = { p[0] - c->C[0], p[1] - c->C[1], p[2] - c->C[2] };
+    v[0] = d[0] * c->R[0] + d[1] * c->R[1] + d[2] * c->R[2];
+    v[1] = d[0] * c->U[0] + d[1] * c->U[1] + d[2] * c->U[2];
+    v[2] = d[0] * c->F[0] + d[1] * c->F[1] + d[2] * c->F[2];
+}
+
+/* where on the page the camera sees it; 0 if it does not */
+static int h3_proj(const H3Cam *c, const float *v, float *x, float *y)
+{
+    if (c->kind == 1) {
+        float s = c->f / c->D;
+        *x = c->cx + v[0] * s; *y = c->cy - v[1] * s;
+        return 1;
+    }
+    if (c->kind == 2) { /* as far from the middle as the angle to the point is wide */
+        float r = sqrtf(v[0] * v[0] + v[1] * v[1]), th = atan2f(r, v[2]);
+        if (th > 2.7f) return 0;
+        float k = r > 1e-6f ? c->f * th / r : 0;
+        *x = c->cx + v[0] * k; *y = c->cy - v[1] * k;
+        return 1;
+    }
+    if (v[2] < 1.0f) return 0;
+    *x = c->cx + c->f * v[0] / v[2]; *y = c->cy - c->f * v[1] / v[2];
+    return 1;
+}
+
+static int h3_page(const H3Cam *c, const float *p, float *x, float *y)
+{
+    float v[3];
+    h3_view(c, p, v);
+    return h3_proj(c, v, x, y);
+}
+
+/* the line of sight through a place on the page: where it starts and where it goes */
+static void h3_ray(const H3Cam *c, float px, float py, float *O, float *d)
+{
+    float u = px - c->cx, w = -(py - c->cy), a = 0, b = 0, e = 1;
+    for (int k = 0; k < 3; k++) O[k] = c->C[k];
+    if (c->kind == 1) {
+        float s = c->D / c->f;
+        for (int k = 0; k < 3; k++) O[k] += c->R[k] * u * s + c->U[k] * w * s;
+    } else if (c->kind == 2) {
+        float r = sqrtf(u * u + w * w), th = r / c->f;
+        if (th > 2.7f) th = 2.7f;
+        if (r > 1e-6f) { a = sinf(th) * u / r; b = sinf(th) * w / r; }
+        e = cosf(th);
+    } else { a = u / c->f; b = w / c->f; }
+    for (int k = 0; k < 3; k++) d[k] = c->R[k] * a + c->U[k] * b + c->F[k] * e;
+}
+
+/* how a body is turned, as a quaternion */
+static void h3_quat(const float *t, float *q)
+{
+    float n = t[7] * t[7] + t[8] * t[8] + t[9] * t[9] + t[10] * t[10];
+    if (n < 0.25f) { q[0] = cosf(t[6] * 0.5f); q[1] = 0; q[2] = sinf(t[6] * 0.5f); q[3] = 0; return; }
+    n = 1.0f / sqrtf(n);
+    for (int k = 0; k < 4; k++) q[k] = t[7 + k] * n;
+}
+
+/* the same as three rows of three: m times a place of the body gives its direction in the scene */
+static void h3_mat(const float *t, float *m)
+{
+    float q[4];
+    h3_quat(t, q);
+    float w = q[0], x = q[1], y = q[2], z = q[3];
+    m[0] = 1 - 2 * (y * y + z * z); m[1] = 2 * (x * y - w * z);     m[2] = 2 * (x * z + w * y);
+    m[3] = 2 * (x * y + w * z);     m[4] = 1 - 2 * (x * x + z * z); m[5] = 2 * (y * z - w * x);
+    m[6] = 2 * (x * z - w * y);     m[7] = 2 * (y * z + w * x);     m[8] = 1 - 2 * (x * x + y * y);
+}
+
+/* a place of a body, given from the middle of its base, in the scene */
+static void h3_world(const float *t, float lx, float ly, float lz, float *p)
+{
+    float m[9];
+    h3_mat(t, m);
+    for (int k = 0; k < 3; k++) p[k] = t[k] + m[3 * k] * lx + m[3 * k + 1] * ly + m[3 * k + 2] * lz;
+}
+
+/* a body's handles: 0 the middle of its base, 1 its top, 2 and 3 its width and depth */
+static void h3_handle(const float *t, int v, float *p)
+{
+    h3_world(t, v == 2 ? t[3] * 0.5f : 0, v == 1 ? t[4] : 0, v == 3 ? t[5] * 0.5f : 0, p);
+}
+
+/* the middle of a body: what it is turned about */
+static void h3_pivot(const float *t, float *p) { h3_world(t, 0, t[4] * 0.5f, 0, p); }
+
+/* where the grip of the handle that turns a body lies on the page: at the end of an arm from the body's middle,
+   to the right while it rests, towards the pen while it is held */
+#define H3_ARM_PX 78.0f
+static int h3_turn_grip(const H3Cam *c, const float *t, int held, float penx, float peny, float z, float *mx, float *my, float *x, float *y)
+{
+    float p[3], dx = 1, dy = 0;
+    h3_pivot(t, p);
+    if (!h3_page(c, p, mx, my)) return 0;
+    if (held) {
+        float l = sqrtf((penx - *mx) * (penx - *mx) + (peny - *my) * (peny - *my));
+        if (l > 1e-4f) { dx = (penx - *mx) / l; dy = (peny - *my) / l; }
+    }
+    *x = *mx + dx * H3_ARM_PX / z;
+    *y = *my + dy * H3_ARM_PX / z;
+    return 1;
+}
+
+/*
+ * Hiding what lies behind: the bodies as things that block the view. A box,
+ * a cylinder or a ball (each may be squashed), with its middle, how it is
+ * turned, and half its sizes.
+ */
+typedef struct { int kind; float c[3], m[9], s[3], r; } H3Occ;
+#define H3_OCC_MAX (MAX_FRAMES * 8)
+static H3Occ h3_occ[H3_OCC_MAX];
+static int h3_nocc, h3_hide, h3_fresh;
+
+/* is the place p of the scene hidden from the camera by one of them? */
+static int h3_hidden(const H3Cam *c, const float *p)
+{
+    float O[3], d[3];
+    for (int k = 0; k < 3; k++) {
+        O[k] = c->kind == 1 ? p[k] - c->F[k] * 6000.0f : c->C[k];
+        d[k] = p[k] - O[k];
+    }
+    float dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if (dd < 1e-6f) return 0;
+    for (int i = 0; i < h3_nocc; i++) {
+        const H3Occ *q = &h3_occ[i];
+        float w[3] = { O[0] - q->c[0], O[1] - q->c[1], O[2] - q->c[2] };
+        /* far from the line of sight: not this one */
+        float wd = w[0] * d[0] + w[1] * d[1] + w[2] * d[2], ww = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+        if (ww - wd * wd / dd > q->r * q->r) continue;
+        float o[3], e[3], t0 = 0, t1 = 0.996f;
+        for (int k = 0; k < 3; k++) { /* the line of sight as the body has it, the body made one unit big */
+            o[k] = (q->m[k] * w[0] + q->m[3 + k] * w[1] + q->m[6 + k] * w[2]) / q->s[k];
+            e[k] = (q->m[k] * d[0] + q->m[3 + k] * d[1] + q->m[6 + k] * d[2]) / q->s[k];
+        }
+        int miss = 0;
+        for (int k = 0; k < 3 && !miss; k++) { /* between two sides: all three ways for a box, upright only for a cylinder */
+            if (q->kind == 2 || (q->kind == 1 && k != 1)) continue;
+            if (fabsf(e[k]) < 1e-9f) { miss = fabsf(o[k]) > 1; continue; }
+            float a = (-1 - o[k]) / e[k], b = (1 - o[k]) / e[k];
+            if (a > b) { float t = a; a = b; b = t; }
+            if (a > t0) t0 = a;
+            if (b < t1) t1 = b;
+        }
+        if (miss) continue;
+        if (q->kind) { /* within the round of a cylinder, or of a ball */
+            float A = e[0] * e[0] + e[2] * e[2], B = o[0] * e[0] + o[2] * e[2], Cq = o[0] * o[0] + o[2] * o[2] - 1;
+            if (q->kind == 2) { A += e[1] * e[1]; B += o[1] * e[1]; Cq += o[1] * o[1]; }
+            if (A < 1e-12f) { if (Cq > 0) continue; }
+            else {
+                float disc = B * B - A * Cq;
+                if (disc <= 0) continue;
+                disc = sqrtf(disc);
+                float a = (-B - disc) / A, b = (-B + disc) / A;
+                if (a > t0) t0 = a;
+                if (b < t1) t1 = b;
+            }
+        }
+        if (t1 - t0 > 0.002f) return 1;
+    }
+    return 0;
+}
+
+static void h3_occ_add(int kind, const float *t)
+{
+    if (h3_nocc >= H3_OCC_MAX) return;
+    H3Occ *q = &h3_occ[h3_nocc++];
+    q->kind = kind;
+    h3_mat(t, q->m);
+    q->s[0] = t[3] * 0.5f; q->s[1] = t[4] * 0.5f; q->s[2] = t[5] * 0.5f;
+    for (int k = 0; k < 3; k++) {
+        if (q->s[k] < 0.02f) q->s[k] = 0.02f; /* a floor has no height */
+        q->c[k] = t[k] + q->m[3 * k + 1] * t[4] * 0.5f;
+    }
+    q->r = sqrtf(q->s[0] * q->s[0] + q->s[1] * q->s[1] + q->s[2] * q->s[2]);
+}
+
+/* a short straight piece of the scene, laid on the page */
+static void h3_emit(const Obj *o, const H3Cam *c, const float *a, const float *b, float hw, uint32_t color, int sid)
+{
+    float va[3], vb[3], x0, y0, x1, y1;
+    h3_view(c, a, va);
+    h3_view(c, b, vb);
+    if (c->kind == 0) { /* what lies behind the camera is cut off */
+        if (va[2] < 1.0f && vb[2] < 1.0f) return;
+        if (va[2] < 1.0f || vb[2] < 1.0f) {
+            float *in = va[2] < 1.0f ? vb : va, *out = va[2] < 1.0f ? va : vb, u = (in[2] - 1.0f) / (in[2] - out[2]);
+            for (int k = 0; k < 3; k++) out[k] = in[k] + (out[k] - in[k]) * u;
+        }
+    }
+    if (!h3_proj(c, va, &x0, &y0) || !h3_proj(c, vb, &x1, &y1)) return;
+    float dx = x1 - x0, dy = y1 - y0, l = sqrtf(dx * dx + dy * dy), t0 = 0, t1 = l;
+    if (l < 1e-4f || l > 1e5f) return;
+    dx /= l; dy /= l;
+    if (!box_clip(x0, y0, dx, dy, o, &t0, &t1)) return;
+    oseg_line(x0 + dx * t0, y0 + dy * t0, hw, x0 + dx * t1, y0 + dy * t1, hw, color, sid);
+}
+
+/* a straight edge of the scene, laid on the page in n pieces (a fisheye bends it). Where bodies hide what lies
+   behind them, only the parts of it that are seen: looked at in `look` places, the ends of a part found by halving */
+static void h3_line(const Obj *o, const H3Cam *c, const float *A, const float *B, int n, float hw, uint32_t color, int sid)
+{
+    if (h3_hide && h3_nocc > 0) {
+        int look = n >= 4 ? n : n * 12, was = 0;
+        if (n == 0) { look = 1; n = 1; } /* a piece of a curve: short already */
+        float from[3] = { 0, 0, 0 }, prev[3] = { 0, 0, 0 };
+        for (int i = 0; i <= look; i++) {
+            float p[3];
+            for (int k = 0; k < 3; k++) p[k] = A[k] + (B[k] - A[k]) * i / look;
+            /* pieces of a curve follow each other: where one ends, the next begins, and need not be looked at again */
+            static float seen[3];
+            static int seen_vis = -1;
+            if (h3_fresh) { seen_vis = -1; h3_fresh = 0; }
+            int vis = (seen_vis >= 0 && !memcmp(seen, p, sizeof(seen))) ? seen_vis : !h3_hidden(c, p);
+            memcpy(seen, p, sizeof(seen));
+            seen_vis = vis;
+            if (i && vis != was) { /* between the last place and this one it changes: where? */
+                float lo[3], hi[3], mid[3];
+                memcpy(lo, was ? prev : p, sizeof(lo)); /* lo is seen, hi is not */
+                memcpy(hi, was ? p : prev, sizeof(hi));
+                for (int it = 0; it < 5; it++) {
+                    for (int k = 0; k < 3; k++) mid[k] = (lo[k] + hi[k]) * 0.5f;
+                    if (h3_hidden(c, mid)) memcpy(hi, mid, sizeof(hi)); else memcpy(lo, mid, sizeof(lo));
+                }
+                if (was) h3_emit(o, c, from, lo, hw, color, sid);
+                else memcpy(from, lo, sizeof(from));
+            } else if (vis && !i) memcpy(from, p, sizeof(from));
+            if (vis && i && was && (c->kind == 2 || i == look)) { /* a fisheye bends it: laid piece by piece */
+                h3_emit(o, c, from, p, hw, color, sid);
+                memcpy(from, p, sizeof(from));
+            }
+            was = vis;
+            memcpy(prev, p, sizeof(prev));
+        }
+        return;
+    }
+    if (n == 0) n = 1;
+    for (int i = 0; i < n; i++) {
+        float a[3], b[3];
+        for (int k = 0; k < 3; k++) {
+            a[k] = A[k] + (B[k] - A[k]) * i / n;
+            b[k] = A[k] + (B[k] - A[k]) * (i + 1) / n;
+        }
+        h3_emit(o, c, a, b, hw, color, sid);
+    }
+}
+
+/* an oval of a body: its middle and its two half axes, given from the middle of the base */
+static void h3_oval(const Obj *o, const H3Cam *c, const float *t, const float *m, const float *u, const float *v, float hw, uint32_t color, int sid)
+{
+    enum { N = 48 };
+    float prev[3] = { 0, 0, 0 };
+    for (int i = 0; i <= N; i++) {
+        float co = cosf(i * 6.2831853f / N), si = sinf(i * 6.2831853f / N), p[3];
+        h3_world(t, m[0] + u[0] * co + v[0] * si, m[1] + u[1] * co + v[1] * si, m[2] + u[2] * co + v[2] * si, p);
+        if (i) h3_line(o, c, prev, p, 0, hw, color, sid);
+        memcpy(prev, p, sizeof(p));
+    }
+}
+
+/* where the camera is, as a body has it: from the middle of the body, the body made one unit big. Without
+   perspective, the direction it lies in. */
+static void h3_eye(const H3Cam *c, const float *t, float *e)
+{
+    float m[9], w[3], s[3] = { t[3] * 0.5f, t[4] * 0.5f, t[5] * 0.5f };
+    h3_mat(t, m);
+    for (int k = 0; k < 3; k++) w[k] = c->kind == 1 ? -c->F[k] : c->C[k] - (t[k] + m[3 * k + 1] * s[1]);
+    for (int k = 0; k < 3; k++) e[k] = (m[k] * w[0] + m[3 + k] * w[1] + m[6 + k] * w[2]) / (s[k] > 0.01f ? s[k] : 0.01f);
+}
+
+/* the parts of a figure: a ball or a box each; where its middle is across, from where to where it reaches upwards,
+   half its width and half its depth, in parts of the figure's width, height and depth */
+static const float h3_fig[7][6] = {
+    { 1,  0.00f, 0.870f, 1.000f, 0.17f, 0.42f },   /* head */
+    { 0,  0.00f, 0.600f, 0.845f, 0.42f, 0.40f },   /* chest */
+    { 0,  0.00f, 0.470f, 0.590f, 0.36f, 0.38f },   /* hips */
+    { 0, -0.19f, 0.000f, 0.470f, 0.15f, 0.30f },   /* legs */
+    { 0,  0.19f, 0.000f, 0.470f, 0.15f, 0.30f },
+    { 0, -0.56f, 0.450f, 0.830f, 0.10f, 0.22f },   /* arms */
+    { 0,  0.56f, 0.450f, 0.830f, 0.10f, 0.22f } };
+enum { H3_FLOOR = 1, H3_CUBE, H3_CYL, H3_BALL, H3_FIGURE, H3_TEXT };
+
+/* part i of a figure, as a body of its own */
+static void h3_fig_part(const float *t, int i, float *out)
+{
+    const float *f = h3_fig[i];
+    memcpy(out, t, 16 * sizeof(float));
+    h3_world(t, f[1] * t[3], f[2] * t[4], 0, out);
+    out[3] = 2 * f[4] * t[3];
+    out[4] = (f[3] - f[2]) * t[4];
+    out[5] = 2 * f[5] * t[5];
+}
+
+/* the lines of one body. plain: a box without the circles in its sides */
+static void h3_body(const Obj *o, const H3Cam *c, int kind, const float *t, int plain, float hw, const uint32_t *col)
+{
+    float a = t[3] * 0.5f, h = t[4], b = t[5] * 0.5f, p[3], q[3];
+    int n = c->kind == 2 ? 16 : 1, sid = ++osid;
+    if (kind == H3_FLOOR) { /* a square with eight fields each way */
+        for (int i = 0; i <= 8; i++) {
+            float u = -1.0f + i * 0.25f, w = i == 0 || i == 8 ? hw * 1.8f : hw;
+            h3_world(t, a * u, 0, -b, p); h3_world(t, a * u, 0, b, q);
+            h3_line(o, c, p, q, n * 4, w, col[0], sid);
+            h3_world(t, -a, 0, b * u, p); h3_world(t, a, 0, b * u, q);
+            h3_line(o, c, p, q, n * 4, w, col[0], sid);
+        }
+    } else if (kind == H3_CUBE) {
+        for (int e = 0; e < 12; e++) { /* four edges along each direction */
+            int d = e / 4, i = e & 1, j = (e >> 1) & 1;
+            float l0[3], l1[3], s[3] = { a, h * 0.5f, b };
+            l0[d] = -s[d]; l1[d] = s[d];
+            l0[(d + 1) % 3] = l1[(d + 1) % 3] = i ? s[(d + 1) % 3] : -s[(d + 1) % 3];
+            l0[(d + 2) % 3] = l1[(d + 2) % 3] = j ? s[(d + 2) % 3] : -s[(d + 2) % 3];
+            h3_world(t, l0[0], l0[1] + h * 0.5f, l0[2], p); h3_world(t, l1[0], l1[1] + h * 0.5f, l1[2], q);
+            h3_line(o, c, p, q, n, hw * 1.8f, col[plain ? 5 : 1], sid);
+        }
+        if (plain) return;
+        sid = ++osid;
+        for (int d = 0; d < 3; d++) /* a circle in each of its six sides */
+            for (int k = -1; k <= 1; k += 2) {
+                float s[3] = { a, h * 0.5f, b }, m[3] = { 0, h * 0.5f, 0 }, u[3] = { 0, 0, 0 }, v[3] = { 0, 0, 0 };
+                m[d] += k * s[d];
+                u[(d + 1) % 3] = s[(d + 1) % 3];
+                v[(d + 2) % 3] = s[(d + 2) % 3];
+                h3_oval(o, c, t, m, u, v, hw, col[2], sid);
+            }
+    } else if (kind == H3_CYL) {
+        float u[3] = { a, 0, 0 }, v[3] = { 0, 0, b }, m0[3] = { 0, 0, 0 }, m1[3] = { 0, h, 0 }, e[3], off = 1.5707963f;
+        h3_oval(o, c, t, m0, u, v, hw * 1.8f, col[3], sid);
+        h3_oval(o, c, t, m1, u, v, hw * 1.8f, col[3], sid);
+        /* its two sides, where the camera's sight just touches it */
+        h3_eye(c, t, e);
+        float d = sqrtf(e[0] * e[0] + e[2] * e[2]);
+        if (c->kind != 1) off = d > 1.001f ? acosf(1.0f / d) : -1;
+        if (off > 0 && d > 1e-5f)
+            for (int k = -1; k <= 1; k += 2) {
+                float th = atan2f(e[2], e[0]) + k * off;
+                h3_world(t, a * cosf(th), 0, b * sinf(th), p); h3_world(t, a * cosf(th), h, b * sinf(th), q);
+                h3_line(o, c, p, q, n, hw * 1.8f, col[3], sid);
+            }
+        h3_world(t, 0, 0, 0, p); h3_world(t, 0, h, 0, q); /* and its axis */
+        h3_line(o, c, p, q, n, hw, col[0], ++osid);
+    } else if (kind == H3_BALL) {
+        uint32_t cc = col[plain ? 5 : 4];
+        float s[3] = { a, h * 0.5f, b }, mid[3] = { 0, h * 0.5f, 0 }, e[3];
+        for (int d = 0; d < 3; d++) { /* three rings round it */
+            float u[3] = { 0, 0, 0 }, v[3] = { 0, 0, 0 };
+            u[(d + 1) % 3] = s[(d + 1) % 3];
+            v[(d + 2) % 3] = s[(d + 2) % 3];
+            h3_oval(o, c, t, mid, u, v, hw, cc, sid);
+        }
+        /* and its edge as the camera sees it: the ring where the lines of sight just touch it */
+        h3_eye(c, t, e);
+        float d = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]), k = 0, r = 1;
+        if (d < 1e-5f || (c->kind != 1 && d <= 1.001f)) return;
+        if (c->kind != 1) { k = 1.0f / (d * d); r = sqrtf(1.0f - 1.0f / (d * d)); }
+        float nrm[3] = { e[0] / d, e[1] / d, e[2] / d }, ux[3], vx[3], m[3], u[3], v[3];
+        int least = fabsf(nrm[0]) < fabsf(nrm[1]) ? (fabsf(nrm[0]) < fabsf(nrm[2]) ? 0 : 2) : (fabsf(nrm[1]) < fabsf(nrm[2]) ? 1 : 2);
+        float ref[3] = { 0, 0, 0 };
+        ref[least] = 1;
+        ux[0] = nrm[1] * ref[2] - nrm[2] * ref[1]; ux[1] = nrm[2] * ref[0] - nrm[0] * ref[2]; ux[2] = nrm[0] * ref[1] - nrm[1] * ref[0];
+        float ul = sqrtf(ux[0] * ux[0] + ux[1] * ux[1] + ux[2] * ux[2]);
+        for (int i = 0; i < 3; i++) ux[i] /= ul;
+        vx[0] = nrm[1] * ux[2] - nrm[2] * ux[1]; vx[1] = nrm[2] * ux[0] - nrm[0] * ux[2]; vx[2] = nrm[0] * ux[1] - nrm[1] * ux[0];
+        for (int i = 0; i < 3; i++) { m[i] = mid[i] + e[i] * k * s[i]; u[i] = ux[i] * r * s[i]; v[i] = vx[i] * r * s[i]; }
+        h3_oval(o, c, t, m, u, v, hw * 1.8f, cc, ++osid);
+    } else if (kind == H3_FIGURE) {
+        for (int i = 0; i < 7; i++) {
+            float part[16];
+            h3_fig_part(t, i, part);
+            h3_body(o, c, h3_fig[i][0] ? H3_BALL : H3_CUBE, part, 1, hw, col);
+        }
+    }
+}
+
+/*
+ * Letters as bodies: a line of text standing upright on its base, as wide
+ * as the body, its capitals as high, and as deep. The words are the layer's
+ * text: the first body of this kind shows its first line, the second its
+ * second line, and so on.
+ */
+#define H3_TEXT_FONT 3
+/* the font of a text body: kept with it as its number + 1, so that one without a choice has the comic font */
+static int h3_font(const Obj *o, int f)
+{
+    int v = f >= 0 && f < o->nfr ? (int)o->fr[f].xy[11] : 0;
+    return v >= 1 && v <= LETTER_FONTS ? v - 1 : H3_TEXT_FONT;
+}
+static void h3_text_of(const Obj *o, int f, char *out)
+{
+    int line = 0;
+    for (int i = 0; i < f && i < o->nfr; i++) line += o->fr[i].n == H3_TEXT;
+    const char *p = o->text;
+    while (line > 0 && *p) { if (*p == '\n') line--; p++; }
+    int n = 0;
+    while (line == 0 && p[n] && p[n] != '\n' && n < OBJ_TEXT_MAX - 1) { out[n] = p[n]; n++; }
+    out[n] = 0;
+    for (int i = 0; out[i]; i++) if (out[i] != ' ') return;
+    snprintf(out, OBJ_TEXT_MAX, "TEXT"); /* nothing written for it yet */
+}
+
+/* how high the font's capitals are, in heights of the text */
+static float h3_text_cap(VFont *vf)
+{
+    const stbtt_vertex *v;
+    int nv, adv, top = 0;
+    vglyph(vf, 'H', &adv, &v, &nv);
+    for (int i = 0; i < nv; i++) if (v[i].y > top) top = v[i].y;
+    return top > 0 ? top * vf->em : 0.7f;
+}
+
+/* a text body as wide as its words are at the height it has */
+static void h3_text_fit(Obj *o, int f)
+{
+    VFont *vf = vfont_get(h3_font(o, f));
+    char line[OBJ_TEXT_MAX];
+    if (!vf || f < 0 || f >= o->nfr || o->fr[f].n != H3_TEXT) return;
+    h3_text_of(o, f, line);
+    float w = vtext_width(vf, line) / h3_text_cap(vf) * o->fr[f].xy[4];
+    o->fr[f].xy[3] = w < 2 ? 2 : w > 2000 ? 2000 : w;
+}
+
+/* one outline of a letter: front and back, and an edge through the letter at every corner */
+static void h3_text_loop(const Obj *o, const H3Cam *c, const float *t, float (*pt)[2], const unsigned char *mark, int n, float hw, uint32_t color, int sid)
+{
+    float b = t[5] * 0.5f, p[3], q[3];
+    int bend = c->kind == 2 ? 6 : 1;
+    while (n > 1 && pt[n - 1][0] == pt[0][0] && pt[n - 1][1] == pt[0][1]) n--; /* it ends where it began */
+    if (n < 2) return;
+    for (int i = 0; i < n; i++) {
+        const float *a = pt[i], *e = pt[(i + 1) % n], *w = pt[(i + n - 1) % n];
+        float dx = e[0] - a[0], dy = e[1] - a[1], l = sqrtf(dx * dx + dy * dy);
+        if (l < 1e-5f) continue;
+        for (int k = -1; k <= 1; k += 2) {
+            h3_world(t, a[0], a[1], k * b, p); h3_world(t, e[0], e[1], k * b, q);
+            h3_line(o, c, p, q, l > t[4] * 0.3f ? bend : 0, hw * (k > 0 ? 1.8f : 1.0f), color, sid);
+        }
+        if (!mark[i]) continue;
+        float ux = a[0] - w[0], uy = a[1] - w[1], ul = sqrtf(ux * ux + uy * uy);
+        if (ul < 1e-5f || (ux * dx + uy * dy) / (ul * l) > 0.9f) continue; /* no corner here */
+        h3_world(t, a[0], a[1], -b, p); h3_world(t, a[0], a[1], b, q);
+        h3_line(o, c, p, q, bend, hw, color, sid);
+    }
+}
+
+static void h3_text_body(const Obj *o, const H3Cam *c, int f, const float *t, float hw, uint32_t color)
+{
+    enum { MAXP = 400 };
+    static float pt[MAXP][2];
+    static unsigned char mark[MAXP];
+    VFont *vf = vfont_get(h3_font(o, f));
+    float lean = letter_lean(h3_font(o, f)) ? 0.21f : 0; /* italic, where the font has no file for it */
+    char line[OBJ_TEXT_MAX];
+    if (!vf) return;
+    h3_text_of(o, f, line);
+    float wn = vtext_width(vf, line) / vf->em; /* in the font's own units */
+    if (wn < 1) return;
+    float sx = t[3] / wn, sy = t[4] / (h3_text_cap(vf) / vf->em), x = -wn * 0.5f;
+    const char *p = line;
+    int prev = 0, cp, adv, sid = ++osid;
+    while ((cp = u8next(&p)) != 0) {
+        const stbtt_vertex *v;
+        int nv, g = vglyph(vf, cp, &adv, &v, &nv), n = 0;
+        float lx = 0, ly = 0;
+        if (prev) x += stbtt_GetGlyphKernAdvance(&vf->info, prev, g);
+        for (int i = 0; i <= nv; i++) {
+            if (i == nv || v[i].type == STBTT_vmove) { /* an outline is complete */
+                if (n > 1) h3_text_loop(o, c, t, pt, mark, n, hw, color, sid);
+                n = 0;
+                if (i == nv) break;
+            }
+            float vx = v[i].x, vy = v[i].y;
+            int steps = 1, cubic = v[i].type == STBTT_vcubic;
+            if (v[i].type == STBTT_vcurve || cubic) steps = 5;
+            for (int k = 1; k <= steps && n < MAXP; k++) {
+                float u = (float)k / steps, m = 1 - u, px = vx, py = vy;
+                if (steps > 1 && cubic) {
+                    px = m * m * m * lx + 3 * m * m * u * v[i].cx + 3 * m * u * u * v[i].cx1 + u * u * u * vx;
+                    py = m * m * m * ly + 3 * m * m * u * v[i].cy + 3 * m * u * u * v[i].cy1 + u * u * u * vy;
+                } else if (steps > 1) {
+                    px = m * m * lx + 2 * m * u * v[i].cx + u * u * vx;
+                    py = m * m * ly + 2 * m * u * v[i].cy + u * u * vy;
+                }
+                pt[n][0] = (x + px + lean * py) * sx;
+                pt[n][1] = py * sy;
+                mark[n] = k == steps;
+                n++;
+            }
+            lx = vx; ly = vy;
+        }
+        x += adv;
+        prev = g;
+    }
+}
+
+static void h3_segs(const Obj *o)
+{
+    /* floor, a cube's edges, its circles, cylinder, ball, figure, horizon */
+    static const uint32_t cols[3][8] = { { 0x808080, 0x2f7fff, 0x2fa84f, 0xe0403a, 0xe08a00, 0x9040c0, 0x404040, 0x0c8c94 },
+                                         { 0x2f7fff, 0x2f7fff, 0x2f7fff, 0x2f7fff, 0x2f7fff, 0x2f7fff, 0x2f7fff, 0x2f7fff },
+                                         { 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000 } };
+    const uint32_t *col = cols[o->look >= 0 && o->look < 3 ? o->look : 0];
+    H3Cam c;
+    float hw = o->line * 0.5f;
+    h3_cam(o, &c);
+    h3_nocc = 0;
+    h3_hide = H3_X(o)[5] != 0;
+    h3_fresh = 1;
+    if (c.kind != 1) { /* the horizon: where level lines that run away from the camera end */
+        enum { N = 180 };
+        float prev[3] = { 0, 0, 0 };
+        int sid = ++osid;
+        for (int i = 0; i <= N; i++) {
+            float th = i * 6.2831853f / N, p[3] = { c.C[0] + cosf(th) * 1e5f, c.C[1], c.C[2] + sinf(th) * 1e5f };
+            if (i) h3_line(o, &c, prev, p, 0, hw * 1.8f, col[6], sid);
+            memcpy(prev, p, sizeof(p));
+        }
+    }
+    if (h3_hide)
+        for (int f = 0; f < o->nfr; f++) {
+            const float *t = o->fr[f].xy;
+            int kind = o->fr[f].n;
+            if (kind == H3_FIGURE)
+                for (int i = 0; i < 7; i++) {
+                    float part[16];
+                    h3_fig_part(t, i, part);
+                    h3_occ_add(h3_fig[i][0] ? 2 : 0, part);
+                }
+            else if (kind >= H3_FLOOR && kind <= H3_BALL) h3_occ_add(kind == H3_CYL ? 1 : kind == H3_BALL ? 2 : 0, t);
+        }
+    for (int f = 0; f < o->nfr; f++) {
+        if (o->fr[f].n == H3_TEXT) h3_text_body(o, &c, f, o->fr[f].xy, hw, col[7]);
+        else h3_body(o, &c, o->fr[f].n, o->fr[f].xy, 0, hw, col);
+    }
+    h3_nocc = 0;
+    h3_hide = 0;
+}
+
+/* a new body in the middle of the scene; returns its place in the list, or -1 */
+static int h3_add(Obj *o, int kind)
+{
+    if (o->nfr >= MAX_FRAMES - 1) return -1;
+    float *t = o->fr[o->nfr].xy;
+    memset(&o->fr[o->nfr], 0, sizeof(o->fr[0]));
+    o->fr[o->nfr].n = kind;
+    t[3] = t[5] = kind == H3_FLOOR ? 300 : 60;
+    t[4] = kind == H3_FLOOR ? 0 : 60;
+    if (kind == H3_FIGURE) { t[3] = 45; t[4] = 170; t[5] = 25; } /* a grown person, in cm if the cube is a 60 cm box */
+    if (kind == H3_TEXT) { t[3] = 120; t[4] = 50; t[5] = 16; }
+    return o->nfr++;
+}
+
+/* where the line of sight through a place on the page meets the level y; 0 if it does not */
+static int h3_on_level(const H3Cam *c, float px, float py, float y, float *hit)
+{
+    float O[3], d[3];
+    h3_ray(c, px, py, O, d);
+    if (fabsf(d[1]) < 1e-4f) return 0;
+    float u = (y - O[1]) / d[1];
+    if (u <= 0 && c->kind != 1) return 0;
+    if (fabsf(u) > 20000) return 0;
+    for (int k = 0; k < 3; k++) hit[k] = O[k] + d[k] * u;
+    return 1;
+}
+
+/* the pen drags something of a 3D helper: the view (9), or handle v of body f (600 + f * 8 + v) */
+static void h3_drag(Obj *o, const Obj *o0, int g, float px, float py, float dx, float dy, float px0, float py0, float z)
+{
+    H3Cam c;
+    h3_cam(o0, &c);
+    int view = h3_viewof(o0);
+    if (g == 9) { /* the camera goes round the scene, and over it */
+        if (view) return;
+        o->rot = o0->rot - dx * z * 0.008f;
+        o->tail = o0->tail + dy * z * 0.008f;
+        o->tail = o->tail < -1.5f ? -1.5f : o->tail > 1.5f ? 1.5f : o->tail;
+        return;
+    }
+    if (g < 600) return;
+    int f = (g - 600) / 8, v = (g - 600) % 8;
+    if (f >= o->nfr) return;
+    float *t = o->fr[f].xy, a[3], b[3];
+    const float *t0 = o0->fr[f].xy;
+    if (v == 4) { /* turned about the line of sight through its middle, as far as the pen goes round it */
+        float piv[3], mx, my, ax[3], l = 0;
+        h3_pivot(t0, piv);
+        if (!h3_page(&c, piv, &mx, &my)) return;
+        if ((px - mx) * (px - mx) + (py - my) * (py - my) < 1e-4f) return;
+        float ang = atan2f(py - my, px - mx) - atan2f(py0 - my, px0 - mx), q = roundf(ang / 0.7853982f) * 0.7853982f;
+        if (fabsf(ang - q) < 0.04f) ang = q; /* near an eighth of a turn it snaps */
+        for (int k = 0; k < 3; k++) { ax[k] = c.kind == 1 ? c.F[k] : piv[k] - c.C[k]; l += ax[k] * ax[k]; }
+        if (l < 1e-8f) return;
+        l = sinf(ang * 0.5f) / sqrtf(l);
+        float d[4] = { cosf(ang * 0.5f), ax[0] * l, ax[1] * l, ax[2] * l }, q0[4], m[9], tmp[16];
+        h3_quat(t0, q0);
+        t[7]  = d[0] * q0[0] - d[1] * q0[1] - d[2] * q0[2] - d[3] * q0[3];
+        t[8]  = d[0] * q0[1] + d[1] * q0[0] + d[2] * q0[3] - d[3] * q0[2];
+        t[9]  = d[0] * q0[2] - d[1] * q0[3] + d[2] * q0[0] + d[3] * q0[1];
+        t[10] = d[0] * q0[3] + d[1] * q0[2] - d[2] * q0[1] + d[3] * q0[0];
+        t[6] = 0;
+        /* its middle stays where it is: the base goes round it */
+        memset(tmp, 0, sizeof(tmp));
+        memcpy(tmp + 7, t + 7, 4 * sizeof(float));
+        h3_mat(tmp, m);
+        for (int k = 0; k < 3; k++) t[k] = piv[k] - m[3 * k + 1] * t0[4] * 0.5f;
+        return;
+    }
+    if (v == 0 && view >= 2) { /* seen from the side, it moves over the upright plane of the picture */
+        float s = c.D / c.f;
+        for (int k = 0; k < 3; k++) t[k] = t0[k] + (c.R[k] * dx - c.U[k] * dy) * s;
+        return;
+    }
+    if (v == 0) { /* it slides over the level it stands on */
+        if (!h3_on_level(&c, px0, py0, t0[1], a) || !h3_on_level(&c, px, py, t0[1], b)) return;
+        t[0] = t0[0] + b[0] - a[0];
+        t[2] = t0[2] + b[2] - a[2];
+        return;
+    }
+    /* its height, width or depth: how far along that edge of the body the pen is, where the line of sight passes it nearest */
+    float m[9], O[3], d[3], e[3], w[3], B = 0, Cc = 0, D = 0, E = 0;
+    int col = v == 1 ? 1 : v == 2 ? 0 : 2;
+    h3_mat(t0, m);
+    h3_ray(&c, px, py, O, d);
+    for (int k = 0; k < 3; k++) {
+        e[k] = m[3 * k + col];
+        w[k] = t0[k] - O[k];
+        B += e[k] * d[k]; Cc += d[k] * d[k]; D += e[k] * w[k]; E += d[k] * w[k];
+    }
+    float den = Cc - B * B;
+    if (den < 1e-3f * Cc) return; /* seen end on: nothing to pull */
+    float len = (B * E - Cc * D) / den;
+    if (v == 1) t[4] = len < 1 ? 1 : len > 2000 ? 2000 : len;
+    else { len = 2 * fabsf(len); t[v == 2 ? 3 : 5] = len < 2 ? 2 : len > 2000 ? 2000 : len; }
+}
+
+/* the camera's buttons, in a row along the bottom of the screen while a 3D helper is worked on */
+#define H3_BUTTONS 8
+static const char *h3_blabel[H3_BUTTONS] = { "LEFT", "RIGHT", "UP", "DOWN", "FORWARD", "BACK", "TILT L", "TILT R" };
+static SDL_Rect h3_brect(int k)
+{
+    SDL_Rect q = { W / 2 - (H3_BUTTONS * 124 - 6) / 2 + k * 124, H - 62, 118, 48 };
+    return q;
+}
+static int h3_button_at(float x, float y)
+{
+    for (int k = 0; k < H3_BUTTONS; k++) {
+        SDL_Rect q = h3_brect(k);
+        if (x >= q.x - 4 && x < q.x + q.w + 4 && y >= q.y - 6 && y < q.y + q.h + 6) return k;
+    }
+    return -1;
+}
+/* one step of the camera: sideways, up or down (what it looks at goes along), nearer or farther, or tilted */
+static void h3_button(Obj *o, int k)
+{
+    H3Cam c;
+    float *x = H3_X(o);
+    h3_cam(o, &c);
+    float step = c.D * 0.06f;
+    if (k < 4) {
+        const float *ax = k < 2 ? c.R : c.U;
+        float sg = (k == 1 || k == 2) ? 1.0f : -1.0f;
+        for (int i = 0; i < 3; i++) { x[i] += ax[i] * sg * step; x[i] = x[i] < -3000 ? -3000 : x[i] > 3000 ? 3000 : x[i]; }
+    } else if (k < 6) {
+        float d = o->tdx * (k == 4 ? 1.0f / 1.15f : 1.15f);
+        o->tdx = d < 40 ? 40 : d > 3000 ? 3000 : d;
+    } else if (!h3_viewof(o)) {
+        x[3] += k == 6 ? 0.0872665f : -0.0872665f; /* five degrees */
+        if (fabsf(x[3]) < 0.01f) x[3] = 0;
+        if (x[3] > 3.1415927f) x[3] -= 6.2831853f;
+        if (x[3] < -3.1415927f) x[3] += 6.2831853f;
+    }
+}
+
 /* the pieces of one object layer */
 static void obj_segs(int id)
 {
@@ -2546,6 +3337,7 @@ static void obj_segs(int id)
         break;
     case OT_EFFECT: effect_segs(o); break;
     case OT_GUIDE: guide_segs(o); break;
+    case OT_3D: h3_segs(o); break;
     default: break;
     }
 }
@@ -2974,10 +3766,58 @@ static void redo_clear(void)
 static void whole_end(void);
 
 /* the stroke in progress is complete: save it */
+static int line_mode;
+static void line_follow(void);
+static int pen_smooth;   /* 1 = corrected: a line is cleaned of its jitter when the pen is lifted */
+#define SMOOTH_PX 10.0f  /* how far along the line the cleaning looks, in pixels of the screen */
+
+/*
+ * The corrected line: every point becomes the weighted middle of the line
+ * around it (a bell curve along its length), and so does its pressure. Near
+ * an end the bell narrows, so the line still starts and ends where the pen
+ * did. What a hand cannot hold still is gone; the shape that was meant stays.
+ */
+static void stroke_smooth(Stroke *s)
+{
+    int n = s->n;
+    if (n < 4 || s->erase_r > 0 || s->fill) return;
+    float *len = malloc((size_t)n * sizeof(float));
+    Pt *out = malloc((size_t)n * sizeof(Pt));
+    if (!len || !out) { free(len); free(out); return; }
+    len[0] = 0;
+    for (int i = 1; i < n; i++) len[i] = len[i - 1] + hypotf(s->pts[i].x - s->pts[i - 1].x, s->pts[i].y - s->pts[i - 1].y);
+    float full = SMOOTH_PX / zoom;
+    for (int i = 0; i < n; i++) {
+        float ends = len[i] < len[n - 1] - len[i] ? len[i] : len[n - 1] - len[i];
+        float sg = ends * 0.5f < full ? ends * 0.5f : full;
+        if (sg < 1e-4f) { out[i] = s->pts[i]; continue; }
+        float sx = 0, sy = 0, sp = 0, sw = 0, reach = 3 * sg;
+        int a = i, b = i;
+        while (a > 0 && len[i] - len[a] < reach) a--;
+        while (b < n - 1 && len[b] - len[i] < reach) b++;
+        for (int j = a; j <= b; j++) { /* each point stands for the piece of line around it */
+            float piece = (len[j < n - 1 ? j + 1 : j] - len[j > 0 ? j - 1 : j]) * 0.5f, d = (len[j] - len[i]) / sg;
+            float w = expf(-0.5f * d * d) * (piece + 1e-6f);
+            sx += s->pts[j].x * w; sy += s->pts[j].y * w; sp += s->pts[j].p * w; sw += w;
+        }
+        out[i].x = sx / sw; out[i].y = sy / sw; out[i].p = sp / sw;
+    }
+    memcpy(s->pts, out, (size_t)n * sizeof(Pt));
+    free(len);
+    free(out);
+}
+
 static void stroke_finish(void)
 {
     whole_end(); /* lines taken away with the eraser are now gone from the file too */
+    line_follow(); /* where the pen last was */
+    int was_line = line_mode; /* a straight line or a curve is clean as it is */
+    line_mode = 0;
     if (cur) {
+        if (pen_smooth && !was_line && cur->erase_r <= 0 && !cur->fill && cur->n >= 4) {
+            stroke_smooth(cur);
+            rerender_pending = 1; /* what was drawn while the pen moved is not the line any more */
+        }
         page_append(cur);
         live_commit();
         redo_clear();
@@ -3135,15 +3975,200 @@ static void lpanel_tap(float x, float y);
 #define PANEL_PAD 22
 
 #define PANEL_BRUSH (PAL_N + TONES) /* the entries of the panel after the colours and tones: the brushes */
+
+/*
+ * Colours of one's own: a row of swatches between the colours and the tones,
+ * filled from the mixer. The mixer is a small pad at the side of the panel:
+ * paint on it with the colours, smear them into each other, take a colour up
+ * from it, and add that to the swatches. Paint mixes there as pigments do
+ * (yellow and blue give green): the pad keeps, for each dot, the logarithm of
+ * how much red, green and blue it gives back, and mixing is done on those.
+ * Swatches and pad are kept in the file mixer.bin with the books.
+ */
+#define CUSTOM_N PAL_COLS
+#define MIX_N 300
+static uint32_t custom_col[CUSTOM_N];
+static int custom_n, custom_next;   /* how many are filled; which is filled next once all are */
+static int mixer_on;                /* the pad is shown: tapping a colour takes it up and leaves the panel open */
+static int mix_tool;                /* 0 paint, 1 smear, 2 take a colour up */
+static float *mix_log;              /* MIX_N * MIX_N * 3 */
+static uint32_t *mix_px;            /* the same as a picture */
+static int mix_loaded, mix_changed, mix_fresh, mix_down;
+static float mix_brush[3], mix_at[2];
+static int panel_obj;
+
+static void mix_show(int x0, int y0, int x1, int y1)
+{
+    x0 = x0 < 0 ? 0 : x0; y0 = y0 < 0 ? 0 : y0; x1 = x1 > MIX_N ? MIX_N : x1; y1 = y1 > MIX_N ? MIX_N : y1;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) {
+            const float *l = &mix_log[(y * MIX_N + x) * 3];
+            int c[3];
+            for (int k = 0; k < 3; k++) { c[k] = (int)lroundf(expf(l[k]) * 255.0f); c[k] = c[k] < 0 ? 0 : c[k] > 255 ? 255 : c[k]; }
+            mix_px[y * MIX_N + x] = 0xff000000u | ((uint32_t)c[0] << 16) | ((uint32_t)c[1] << 8) | (uint32_t)c[2];
+        }
+    mix_fresh = 1;
+}
+
+static float mix_ln(int v) { return logf(v < 5 ? 5.0f / 255.0f : v / 255.0f); } /* black still gives a little back, as paint does */
+
+static void mix_path(char *out, size_t n) { snprintf(out, n, "%s/mixer.bin", data_dir); }
+
+static void mix_load(void)
+{
+    if (mix_loaded) return;
+    mix_loaded = 1;
+    mix_log = calloc((size_t)MIX_N * MIX_N * 3, sizeof(float)); /* log 1 = 0: white */
+    mix_px = malloc((size_t)MIX_N * MIX_N * sizeof(uint32_t));
+    if (!mix_log || !mix_px) { fprintf(stderr, "out of memory\n"); exit(1); }
+    char path[600];
+    mix_path(path, sizeof(path));
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        uint32_t h[3 + CUSTOM_N];
+        unsigned char *b = malloc((size_t)MIX_N * MIX_N * 3);
+        if (b && fread(h, 4, 3 + CUSTOM_N, f) == 3 + CUSTOM_N && h[0] == 0x3152584du && h[1] <= CUSTOM_N) {
+            custom_n = (int)h[1];
+            custom_next = (int)(h[2] % CUSTOM_N);
+            for (int k = 0; k < CUSTOM_N; k++) custom_col[k] = h[3 + k] & 0xffffff;
+            if (fread(b, 3, (size_t)MIX_N * MIX_N, f) == (size_t)MIX_N * MIX_N)
+                for (int k = 0; k < MIX_N * MIX_N * 3; k++) mix_log[k] = mix_ln(b[k]);
+        }
+        free(b);
+        fclose(f);
+    }
+    mix_show(0, 0, MIX_N, MIX_N);
+}
+
+static void mix_save(void)
+{
+    if (!mix_loaded || !mix_changed) return;
+    char path[600];
+    mix_path(path, sizeof(path));
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    uint32_t h[3 + CUSTOM_N] = { 0x3152584du, (uint32_t)custom_n, (uint32_t)custom_next };
+    for (int k = 0; k < CUSTOM_N; k++) h[3 + k] = custom_col[k];
+    fwrite(h, 4, 3 + CUSTOM_N, f);
+    for (int k = 0; k < MIX_N * MIX_N; k++) {
+        unsigned char b[3] = { (unsigned char)(mix_px[k] >> 16), (unsigned char)(mix_px[k] >> 8), (unsigned char)mix_px[k] };
+        fwrite(b, 1, 3, f);
+    }
+    fclose(f);
+    mix_changed = 0;
+}
+
+/* the colour of the pad round a place, as its three logarithms */
+static void mix_under(float x, float y, int r, float *out)
+{
+    int n = 0;
+    out[0] = out[1] = out[2] = 0;
+    for (int yy = (int)y - r; yy <= (int)y + r; yy++)
+        for (int xx = (int)x - r; xx <= (int)x + r; xx++) {
+            if (xx < 0 || yy < 0 || xx >= MIX_N || yy >= MIX_N) continue;
+            for (int k = 0; k < 3; k++) out[k] += mix_log[(yy * MIX_N + xx) * 3 + k];
+            n++;
+        }
+    if (n) for (int k = 0; k < 3; k++) out[k] /= n;
+}
+
+static uint32_t pen_color_get(void);
+static void pen_color_set(uint32_t c);
+
+/* the brush touches the pad at a place: paint is laid down, or what lies there is pushed along; the brush takes some
+   of what it passes over with it */
+static void mix_dab(float x, float y, float p)
+{
+    float under[3], R = mix_tool == 0 ? 7.0f + 11.0f * p : 15.0f;
+    if (mix_tool == 2) { /* taken up: this is the pen's colour now */
+        mix_under(x, y, 1, under);
+        uint32_t c = 0;
+        for (int k = 0; k < 3; k++) { int v = (int)lroundf(expf(under[k]) * 255.0f); c = (c << 8) | (uint32_t)(v < 6 ? 0 : v > 255 ? 255 : v); }
+        pen_color_set(c);
+        return;
+    }
+    mix_under(x, y, (int)(R * 0.5f), under);
+    for (int k = 0; k < 3; k++) mix_brush[k] += (under[k] - mix_brush[k]) * (mix_tool == 0 ? 0.06f : 0.30f);
+    float flow = mix_tool == 0 ? 0.20f + 0.35f * p : 0.55f;
+    int x0 = (int)(x - R) - 1, y0 = (int)(y - R) - 1, x1 = (int)(x + R) + 2, y1 = (int)(y + R) + 2;
+    for (int yy = y0; yy < y1; yy++)
+        for (int xx = x0; xx < x1; xx++) {
+            if (xx < 0 || yy < 0 || xx >= MIX_N || yy >= MIX_N) continue;
+            float d = sqrtf((xx + 0.5f - x) * (xx + 0.5f - x) + (yy + 0.5f - y) * (yy + 0.5f - y)) / R;
+            if (d >= 1) continue;
+            float a = flow * (1 - d * d) * (1 - d * d), *l = &mix_log[(yy * MIX_N + xx) * 3];
+            for (int k = 0; k < 3; k++) l[k] += (mix_brush[k] - l[k]) * a;
+        }
+    mix_show(x0, y0, x1, y1);
+    mix_changed = 1;
+}
+
+/* the pen is put down on the pad at a place (in dots of the pad), or drawn on to one */
+static void mix_pen(float x, float y, float p, int first)
+{
+    if (first) {
+        uint32_t c = pen_color_get();
+        if (mix_tool == 1) mix_under(x, y, 4, mix_brush); /* a clean finger: it starts with what lies there */
+        else for (int k = 0; k < 3; k++) mix_brush[k] = mix_ln((int)(c >> (16 - 8 * k)) & 0xff);
+        mix_dab(x, y, p);
+    } else {
+        float dx = x - mix_at[0], dy = y - mix_at[1], l = sqrtf(dx * dx + dy * dy);
+        int n = (int)(l / 3.0f);
+        if (n < 1) return; /* not far enough yet */
+        for (int i = 1; i <= n; i++) mix_dab(mix_at[0] + dx * i / n, mix_at[1] + dy * i / n, p);
+    }
+    mix_at[0] = x; mix_at[1] = y;
+}
+
+/* the pen's colour goes into the next swatch; once all are filled, the oldest gives way */
+static void custom_add(uint32_t c)
+{
+    for (int k = 0; k < custom_n; k++)
+        if (custom_col[k] == c) return; /* it is there already */
+    int at = custom_n < CUSTOM_N ? custom_n++ : custom_next;
+    custom_col[at] = c;
+    custom_next = (at + 1) % CUSTOM_N;
+    mix_changed = 1;
+    mix_save();
+}
+
+static int panel_left(void)
+{
+    int pw = PAL_COLS * SW_STEP - (SW_STEP - SW);
+    return mixer_on && !panel_obj ? (W - (pw + 34 + MIX_N)) / 2 : (W - pw) / 2;
+}
+#define PANEL_H ((PANEL_ROWS + 2) * SW_STEP - (SW_STEP - SW) + 36)
+
 static SDL_Rect swatch_rect(int i)
 {
-    /* from the top: a row of brushes, the colours, and the tones; each of the three stands a little apart */
-    int pw = PAL_COLS * SW_STEP - (SW_STEP - SW), ph = (PANEL_ROWS + 1) * SW_STEP - (SW_STEP - SW) + 28;
-    int row = i >= PANEL_BRUSH ? 0 : 1 + i / PAL_COLS, col = i >= PANEL_BRUSH ? i - PANEL_BRUSH : i % PAL_COLS;
-    int gap = i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 28 : 14;
-    SDL_Rect q = { (W - pw) / 2 + col * SW_STEP, (H - ph) / 2 + row * SW_STEP + gap, SW, SW };
+    /* from the top: a row of brushes, the colours, a row of one's own colours, and the tones; each stands a little apart */
+    int row = i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 2 + i / PAL_COLS : 1 + i / PAL_COLS, col = i >= PANEL_BRUSH ? i - PANEL_BRUSH : i % PAL_COLS;
+    int gap = i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 36 : 14;
+    SDL_Rect q = { panel_left() + col * SW_STEP, (H - PANEL_H) / 2 + row * SW_STEP + gap, SW, SW };
     return q;
 }
+
+static SDL_Rect custom_rect(int j)
+{
+    SDL_Rect q = { panel_left() + j * SW_STEP, (H - PANEL_H) / 2 + (1 + PAL_ROWS) * SW_STEP + 25, SW, SW };
+    return q;
+}
+
+/* the mixer: 0 the button that shows it (in the row of brushes), 1 the pad, 2..4 paint, smear, take up, 5 the pen's
+   colour, 6 add it to the swatches, 7 wipe the pad */
+static SDL_Rect mixer_rect(int k)
+{
+    int x = panel_left() + PAL_COLS * SW_STEP - (SW_STEP - SW) + 34, y = (H - PANEL_H) / 2;
+    if (k == 0) { SDL_Rect q = { panel_left() + 6 * SW_STEP, y, SW_STEP + SW, SW }; return q; }
+    if (k == 1) { SDL_Rect q = { x, y, MIX_N, MIX_N }; return q; }
+    if (k <= 4) { SDL_Rect q = { x + (k - 2) * 102, y + MIX_N + 14, 96, 46 }; return q; }
+    if (k == 5) { SDL_Rect q = { x, y + MIX_N + 74, 96, 58 }; return q; }
+    if (k == 6) { SDL_Rect q = { x + 102, y + MIX_N + 74, 198, 58 }; return q; }
+    if (k == 7) { SDL_Rect q = { x, y + MIX_N + 146, MIX_N, 46 }; return q; }
+    SDL_Rect q = { x, y + MIX_N + 206, MIX_N, PANEL_H - MIX_N - 206 }; /* 8: the pen's colour once more, as a large surface */
+    return q;
+}
+static int in_rect(SDL_Rect q, float x, float y) { return x >= q.x && x < q.x + q.w && y >= q.y && y < q.y + q.h; }
 
 /*
  * The panel usually sets the pen. Opened from a text's FILL or OUTLINE
@@ -3172,11 +4197,16 @@ static int panel_tone(void)
     return 0;
 }
 
+static uint32_t pen_color_get(void) { return pen_color; }
+static void pen_color_set(uint32_t c) { pen_color = c; }
+
 static void panel_toggle(void)
 {
     stroke_finish();
     panel_open = !panel_open;
+    mix_down = 0;
     if (panel_open) {
+        mix_load();
         panel_obj = 0;
         panel_sel = 0;
         for (int i = 0; i < PAL_ROWS * PAL_COLS; i++)
@@ -3196,6 +4226,8 @@ static void panel_open_obj(int id, int part)
     lpanel_open = 0;
     panel_obj = id + 1;
     panel_part = part;
+    mix_load();
+    mix_down = 0;
     panel_sel = 0;
     for (int i = 0; i < PAL_ROWS * PAL_COLS; i++)
         if (palette[i] == panel_color()) panel_sel = i;
@@ -3218,7 +4250,10 @@ static void panel_pick(int i)
     }
     if (i >= PANEL_BRUSH) pen_brush = panel_brush_id(i - PANEL_BRUSH);
     else if (i >= PAL_N) pen_tone = i - PAL_N;
-    else pen_color = palette[i];
+    else {
+        pen_color = palette[i];
+        if (mixer_on) { pen_block = pen.touching; return; } /* taken up for the pad: the panel stays */
+    }
     panel_open = 0;
     pen_block = pen.touching; /* the tap that picked the colour must not draw */
 }
@@ -3226,6 +4261,42 @@ static void panel_pick(int i)
 /* the pen touched the screen while the panel is open */
 static void panel_tap(float x, float y)
 {
+    for (int j = 0; j < custom_n; j++) { /* a colour of one's own */
+        SDL_Rect q = custom_rect(j);
+        if (!(x >= q.x - 5 && x < q.x + q.w + 5 && y >= q.y - 5 && y < q.y + q.h + 5)) continue;
+        if (panel_obj) {
+            Obj *o = &lay_obj[panel_obj - 1];
+            if (panel_part == 1) o->color = custom_col[j]; else o->ocolor = custom_col[j];
+            if (panel_part == 2 && o->oline <= 0) o->oline = 0.7f;
+            obj_save(panel_obj - 1);
+        } else {
+            pen_color = custom_col[j];
+            if (!mixer_on) panel_open = 0;
+        }
+        pen_block = pen.touching;
+        return;
+    }
+    if (!panel_obj) {
+        if (in_rect(mixer_rect(0), x, y)) { mixer_on = !mixer_on; pen_block = pen.touching; return; }
+        if (mixer_on) {
+            SDL_Rect pad = mixer_rect(1);
+            if (in_rect(pad, x, y)) { /* the pen is on the pad: it paints until it is lifted */
+                mix_down = 1;
+                mix_pen(x - pad.x, y - pad.y, pen.p > 0 ? pen.p : 0.5f, 1);
+                return;
+            }
+            for (int k = 2; k <= 4; k++)
+                if (in_rect(mixer_rect(k), x, y)) { mix_tool = k - 2; pen_block = pen.touching; return; }
+            if (in_rect(mixer_rect(6), x, y)) { custom_add(pen_color); pen_block = pen.touching; return; }
+            if (in_rect(mixer_rect(7), x, y)) {
+                memset(mix_log, 0, (size_t)MIX_N * MIX_N * 3 * sizeof(float));
+                mix_show(0, 0, MIX_N, MIX_N);
+                mix_changed = 1;
+                pen_block = pen.touching;
+                return;
+            }
+        }
+    }
     for (int i = 0; i < PANEL_BRUSH + (panel_obj ? 0 : PANEL_BRUSHES); i++) { /* a text has no brush */
         SDL_Rect q = swatch_rect(i);
         if (x >= q.x - 5 && x < q.x + q.w + 5 && y >= q.y - 5 && y < q.y + q.h + 5) { panel_pick(i); return; }
@@ -3766,6 +4837,44 @@ static void whole_end(void)
     page_resave();
 }
 
+/* all the ink of a layer goes, as one step that undo brings back */
+static void layer_clear(int id)
+{
+    stroke_finish();
+    sel_commit();
+    lasso_cancel();
+    whole_end();
+    for (int i = nstrokes - 1; i >= 0; i--) {
+        Stroke *s = &strokes[i];
+        if (s->layer != id) continue; /* what the eraser rubbed out of it goes along */
+        job_drain();
+        s = &strokes[i];
+        if (!gone_open) {
+            redo_clear();
+            if (ngone == GONE_STEPS) {
+                gone_free(&gone[0]);
+                memmove(gone, gone + 1, (GONE_STEPS - 1) * sizeof(GoneStep));
+                ngone--;
+            }
+            memset(&gone[ngone++], 0, sizeof(GoneStep));
+            gone_open = 1;
+        }
+        GoneStep *st = &gone[ngone - 1];
+        if (st->n == st->cap) {
+            st->cap = st->cap ? st->cap * 2 : 16;
+            st->g = realloc(st->g, (size_t)st->cap * sizeof(Gone));
+            if (!st->g) { fprintf(stderr, "out of memory\n"); exit(1); }
+        }
+        st->g[st->n].idx = i;
+        st->g[st->n++].s = *s;
+        memmove(s, s + 1, (size_t)(nstrokes - 1 - i) * sizeof(Stroke));
+        nstrokes--;
+        rerender_pending = 1;
+        need_present = 1;
+    }
+    whole_end();
+}
+
 /* undo: if taking lines away was the last thing done, they come back where they were. Returns 0 if it was not */
 static int whole_undo(void)
 {
@@ -3823,9 +4932,166 @@ static float pen_floor(float width, float p)
     return m + (1.0f - m) * p;
 }
 
+/*
+ * The straight line: a pen that is held still at the end of a stroke turns
+ * what was drawn into a straight line from where the stroke began to where
+ * the pen is. As long as the pen stays down, the end follows it.
+ */
+#define LINE_HOLD_MS 600   /* how long the pen must rest */
+#define LINE_HOLD_PX 6.0f  /* how far it may wander while it rests */
+static int line_mode;      /* the stroke being drawn has become a straight line (1), or a curve whose middle the pen moves (2) */
+static float line_pm;      /* how heavy the stroke was in its middle */
+static Pt line_a, line_b;  /* the curve: where it begins and ends ... */
+static float line_gx, line_gy, line_mx, line_my; /* ... where the pen took its middle (page), and where the middle is */
+static float line_ax, line_ay; /* where the pen came to rest (screen) */
+static Uint32 line_t;      /* since when it rests there */
+
+/* the stroke being drawn is taken out of the picture again */
+static void live_erase(void)
+{
+    if (!cur) return;
+    uint32_t *layer = layers[cur->layer];
+    if (!layer || !base_valid || base_layer != cur->layer) { live_reset(); rerender_pending = 1; return; }
+    for (int y = cc_y0; y < cc_y1; y++) {
+        size_t o = (size_t)y * CW;
+        for (int x = cc_x0; x < cc_x1; x++) {
+            if (!cur_cov[o + x]) continue;
+            cur_cov[o + x] = 0;
+            layer[o + x] = layer_base[o + x];
+            canvas[o + x] = compose_px(o + x);
+        }
+    }
+    if (cc_x1 > cc_x0 && cc_y1 > cc_y0) dirty_add(cc_x0, cc_y0, cc_x1, cc_y1);
+    cc_x0 = CW; cc_y0 = CH; cc_x1 = 0; cc_y1 = 0;
+}
+
+/* the straight line ends at this place of the page */
+static void line_to(float x, float y)
+{
+    if (!cur || cur->n < 2) return;
+    live_erase();
+    cur->n = 2;
+    cur->pts[1].x = x;
+    cur->pts[1].y = y;
+    cur->minx = cur->miny = 1e9f;
+    cur->maxx = cur->maxy = -1e9f;
+    stroke_grow_bbox(cur, cur->pts[0]);
+    stroke_grow_bbox(cur, cur->pts[1]);
+    draw_segment(cur->pts[0], cur->pts[1], cur);
+    need_present = 1;
+}
+
+/* the stroke being drawn becomes a straight line: as heavy all along as the stroke was on average */
+static void line_begin(float x, float y)
+{
+    if (!cur || cur->n < 2 || line_mode) return;
+    /* it starts as heavy as the stroke began and ends as heavy as it ended: each the average of a tenth of its length */
+    float len = 0, at = 0, p0 = 0, w0 = 0, p1 = 0, w1 = 0;
+    int n = cur->n;
+    for (int i = 1; i < n; i++) len += hypotf(cur->pts[i].x - cur->pts[i - 1].x, cur->pts[i].y - cur->pts[i - 1].y);
+    float pm = 0, wm = 0;
+    for (int i = 0; i < n; i++) {
+        float step = i ? hypotf(cur->pts[i].x - cur->pts[i - 1].x, cur->pts[i].y - cur->pts[i - 1].y) : 0;
+        at += step;
+        if (at >= len * 0.45f && at <= len * 0.55f) { pm += cur->pts[i].p * (step + 1e-4f); wm += step + 1e-4f; }
+        if (at <= len * 0.1f) { p0 += cur->pts[i].p * (step + 1e-4f); w0 += step + 1e-4f; }
+        if (at >= len * 0.9f) { p1 += cur->pts[i].p * (step + 1e-4f); w1 += step + 1e-4f; }
+    }
+    line_mode = 1;
+    cur->pts[0].p = w0 > 0 ? p0 / w0 : cur->pts[0].p;
+    cur->pts[1].p = w1 > 0 ? p1 / w1 : cur->pts[n - 1].p;
+    line_pm = wm > 0 ? pm / wm : cur->pts[n / 2].p;
+    line_to(x, y);
+    line_ax = pen.sx; line_ay = pen.sy; line_t = SDL_GetTicks(); /* the wait for the curve begins */
+}
+
+/* the straight line's end is where it is now: from here on the pen moves the middle, and the line bends */
+static void curve_begin(float x, float y)
+{
+    if (!cur || cur->n != 2 || line_mode != 1) return;
+    line_mode = 2;
+    line_a = cur->pts[0];
+    line_b = cur->pts[1];
+    line_gx = x; line_gy = y;
+    line_mx = (line_a.x + line_b.x) * 0.5f;
+    line_my = (line_a.y + line_b.y) * 0.5f;
+    need_present = 1;
+}
+
+/* the pen is at this place of the page: the middle has gone as far as the pen has since it took it */
+static void curve_to(float x, float y)
+{
+    if (!cur || line_mode != 2) return;
+    line_mx = (line_a.x + line_b.x) * 0.5f + x - line_gx;
+    line_my = (line_a.y + line_b.y) * 0.5f + y - line_gy;
+    /* the curve through the three: its pull point lies twice as far out as the middle */
+    float cx = 2 * line_mx - (line_a.x + line_b.x) * 0.5f, cy = 2 * line_my - (line_a.y + line_b.y) * 0.5f;
+    float lpx = (hypotf(line_mx - line_a.x, line_my - line_a.y) + hypotf(line_b.x - line_mx, line_b.y - line_my)) * zoom;
+    int n = (int)(lpx / 5);
+    n = n < 16 ? 16 : n > 160 ? 160 : n;
+    live_erase();
+    cur->n = 0;
+    cur->minx = cur->miny = 1e9f;
+    cur->maxx = cur->maxy = -1e9f;
+    live_defer = 1; /* the pieces of a wide line lie many deep: they are painted in one go */
+    for (int i = 0; i <= n; i++) {
+        float t = (float)i / n, m = 1 - t;
+        Pt pt = { m * m * line_a.x + 2 * m * t * cx + t * t * line_b.x, m * m * line_a.y + 2 * m * t * cy + t * t * line_b.y,
+                  t < 0.5f ? line_a.p + (line_pm - line_a.p) * t * 2 : line_pm + (line_b.p - line_pm) * (t * 2 - 1) };
+        stroke_add(cur, pt);
+        draw_segment(cur->pts[i ? i - 1 : 0], pt, cur);
+    }
+    live_defer = 0;
+    live_flush(cur);
+    need_present = 1;
+}
+
+/* the pen has moved a straight line's end or a curve's middle: the line is made again once per picture, not per pen report */
+static int line_due;
+static float line_dx, line_dy;
+static void line_follow(void)
+{
+    if (!line_due) return;
+    line_due = 0;
+    if (line_mode == 1) line_to(line_dx, line_dy);
+    else if (line_mode == 2) curve_to(line_dx, line_dy);
+}
+
+/* has the pen rested long enough at the end of a stroke? Looked at with every pen report and every frame */
+static void line_hold_check(void)
+{
+    if (!cur || line_mode == 2 || tool_erase || cur->erase_r > 0 || cur->fill || !pen.touching || mode != MODE_DRAW) return;
+    if (SDL_GetTicks() - line_t < LINE_HOLD_MS) return;
+    if (line_mode == 1) { line_follow(); curve_begin(sx_to_page(pen.sx), sy_to_page(pen.sy)); return; } /* rested a second time */
+    float dx = pen.sx - page_to_sx(cur->pts[0].x), dy = pen.sy - page_to_sy(cur->pts[0].y);
+    if (dx * dx + dy * dy < 20.0f * 20.0f) return; /* a dot that is held stays a dot */
+    line_begin(sx_to_page(pen.sx), sy_to_page(pen.sy));
+}
+
+/* undo and redo are two icons in the lower corners of the picture, tapped with the pen: 0 = undo (left), 1 = redo (right) */
+#define ICON_N 52
+static SDL_Rect undo_rect(int k)
+{
+    int up = lay_type[lay_active] == OT_3D ? 60 : 0; /* a 3D helper has the camera's buttons along the bottom */
+    SDL_Rect q = { k ? W - 10 - ICON_N : 10, H - 10 - ICON_N - up, ICON_N, ICON_N };
+    return q;
+}
+static void undo_tap(int k)
+{
+    if (mode != MODE_DRAW || panel_open || lpanel_open || overview) return;
+    if (k == 0) {
+        if (lasso_n > 0) lasso_back(); /* an outline in progress loses its last piece first */
+        else undo();
+    } else if (!sel_active) redo();
+    need_present = 1;
+}
+
 /* called once per pen report */
 static void pen_sample(void)
 {
+    static int pen_was;
+    int fresh = pen.touching && !pen_was; /* the pen was just put down */
+    pen_was = pen.touching;
     if (mode != MODE_DRAW) {
         /* outside the drawing the pen only taps the keys of the title keyboard */
         static int was_down;
@@ -3839,11 +5105,24 @@ static void pen_sample(void)
         lasso_down = 0; /* an outline in progress is kept */
         return;
     }
+    if (fresh && !cur && !panel_open && !lpanel_open && !overview)
+        for (int k = 0; k < 2; k++) {
+            SDL_Rect q = undo_rect(k);
+            if (pen.sx < q.x - 4 || pen.sx >= q.x + q.w + 4 || pen.sy < q.y - 4 || pen.sy >= q.y + q.h + 4) continue;
+            undo_tap(k);
+            pen_block = 1; /* this tap must not draw as well */
+            return;
+        }
     if (panel_open || lpanel_open) {
         static int was_down;
         if (pen.touching && !was_down) {
             if (panel_open) panel_tap(pen.sx, pen.sy);
             else lpanel_tap(pen.sx, pen.sy);
+            if (pen_block) { was_down = 0; return; } /* a button was tapped: nothing more until the pen is lifted */
+        } else if (panel_open && mix_down) { /* painting on the mixer's pad */
+            SDL_Rect pad = mixer_rect(1);
+            if (pen.touching) { mix_pen(pen.sx - pad.x, pen.sy - pad.y, pen.p > 0 ? pen.p : 0.5f, 0); need_present = 1; }
+            else mix_down = 0;
         } else if (lpanel_open && lp_drag >= 0) { /* an opacity slider follows the pen until it is lifted */
             if (pen.touching) lpanel_drag(pen.sx);
             else lpanel_drag_end();
@@ -3925,8 +5204,27 @@ static void pen_sample(void)
             }
             stroke_add(cur, pt);
             draw_segment(pt, pt, cur);
+            line_mode = 0;
+            line_ax = pen.sx; line_ay = pen.sy; line_t = SDL_GetTicks();
         } else {
             float dx = pen.sx - last_sx, dy = pen.sy - last_sy;
+            if (line_mode == 2) { /* a curve: its middle goes as the pen goes */
+                if (dx * dx + dy * dy >= 0.25f) { line_dx = pt.x; line_dy = pt.y; line_due = 1; last_sx = pen.sx; last_sy = pen.sy; }
+                return;
+            }
+            if (line_mode && (pen.sx - line_ax) * (pen.sx - line_ax) + (pen.sy - line_ay) * (pen.sy - line_ay) > LINE_HOLD_PX * LINE_HOLD_PX) {
+                line_ax = pen.sx; line_ay = pen.sy; line_t = SDL_GetTicks();
+            }
+            if (line_mode) { /* a straight line: its end goes where the pen goes, until the pen rests again */
+                line_hold_check();
+                if (line_mode == 1 && dx * dx + dy * dy >= 0.25f) { line_dx = pt.x; line_dy = pt.y; line_due = 1; last_sx = pen.sx; last_sy = pen.sy; }
+                return;
+            }
+            if ((pen.sx - line_ax) * (pen.sx - line_ax) + (pen.sy - line_ay) * (pen.sy - line_ay) > LINE_HOLD_PX * LINE_HOLD_PX) {
+                line_ax = pen.sx; line_ay = pen.sy; line_t = SDL_GetTicks(); /* it moves on: the wait begins again */
+            }
+            line_hold_check();
+            if (line_mode) { last_sx = pen.sx; last_sy = pen.sy; return; }
             if (dx * dx + dy * dy < 0.25f) { /* moved less than half a pixel: keep the heaviest pressure */
                 Pt *lp = &cur->pts[cur->n - 1];
                 if (pt.p > lp->p) {
@@ -4604,10 +5902,14 @@ static const float ed_sizes[] = { 2, 2.5f, 3, 3.5f, 4, 5, 6, 8, 10, 12, 16, 20, 
 #define ED_SIZES ((int)(sizeof(ed_sizes) / sizeof(ed_sizes[0])))
 static const char *ed_font_name[3] = { "REGULAR", "BOLD", "ITALIC" };
 static const char *letter_font_name[LETTER_FONTS] = { "BUBBLE SANS", "BUBBLE SANS BOLD", "BUBBLE SANS ITALIC",
-                                                      "BANGERS", "BANGERS BOLD", "BANGERS ITALIC" };
+                                                      "BANGERS", "BANGERS BOLD", "BANGERS ITALIC",
+                                                      "LIBERATION", "LIBERATION BOLD", "LIBERATION ITALIC",
+                                                      "COURIER", "COURIER BOLD", "COURIER ITALIC" };
+static const char *ed_family_name[LETTER_FAMILIES] = { "BUBBLE SANS", "BANGERS", "LIBERATION", "COURIER" };
 
-static SDL_Rect ed_rect(int i) /* 0 smaller, 1 the size, 2 larger, 3..5 the styles */
+static SDL_Rect ed_rect(int i) /* 0 smaller, 1 the size, 2 larger, 3..5 the styles, 6..9 the fonts */
 {
+    if (i >= 6) { SDL_Rect f = { 212 + (i - 6) * 190, 34, 184, 46 }; return f; }
     SDL_Rect q = { 52 + i * 153 + (i >= 3 ? 8 : 0), 242, i >= 3 ? 146 : 147, 46 };
     return q;
 }
@@ -4660,6 +5962,7 @@ static void title_open_layer(int id)
 }
 
 /* the same keyboard, for the text of a bubble or a text object; here Shift stays on until it is pressed again */
+static int pan_sel;
 static void title_open_obj(int id)
 {
     snprintf(title_buf, sizeof(title_buf), "%s", lay_obj[id].text);
@@ -4668,6 +5971,12 @@ static void title_open_obj(int id)
     kb_shift = 1; /* lettering is mostly capitals */
     ed_size = lay_obj[id].size;
     ed_font = lay_obj[id].font;
+    if (lay_type[id] == OT_3D) { /* the font of the chosen text body, or else of the first one */
+        const Obj *o = &lay_obj[id];
+        int f = pan_sel >= 0 && pan_sel < o->nfr && o->fr[pan_sel].n == H3_TEXT ? pan_sel : 0;
+        while (f < o->nfr && o->fr[f].n != H3_TEXT) f++;
+        ed_font = h3_font(o, f);
+    }
     title_layer = id;
     title_obj = 1;
     mode = MODE_TITLE;
@@ -4737,11 +6046,12 @@ static void kb_press(int r, int c)
 /* the pen touched the screen at x, y */
 static void kb_tap(float x, float y)
 {
-    for (int i = 0; title_obj && i < 6; i++) {
+    for (int i = 0; title_obj && i < 6 + LETTER_FAMILIES; i++) {
         SDL_Rect q = ed_rect(i);
         if (x < q.x || x >= q.x + q.w || y < q.y || y >= q.y + q.h) continue;
         if (i == 0) ed_size_step(-1);
         else if (i == 2) ed_size_step(1);
+        else if (i >= 6) ed_font = (i - 6) * 3 + ed_font % 3; /* the font, in the style that is set */
         else if (i >= 3) ed_font = ed_font / 3 * 3 + (i - 3); /* the style, in the font it is in */
         ui_dirty = 1;
         return;
@@ -4778,7 +6088,7 @@ static void title_button(int b)
     case SDL_CONTROLLER_BUTTON_B: if (n > 0) title_buf[n - 1] = 0; break;
     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: if (title_obj) ed_size_step(-1); break;
     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: if (title_obj) ed_size_step(1); break;
-    case SDL_CONTROLLER_BUTTON_X: if (title_obj) ed_font = (ed_font + 1) % LETTER_FONTS; break; /* through both fonts and their styles */
+    case SDL_CONTROLLER_BUTTON_X: if (title_obj) ed_font = (ed_font + 1) % LETTER_FONTS; break; /* through all fonts and their styles */
     case SDL_CONTROLLER_BUTTON_Y:
     case SDL_CONTROLLER_BUTTON_START: title_done(); break;
     default: break;
@@ -6307,11 +7617,12 @@ static void title_draw(void)
             if (tl[0]) text(pf, tl, KB_X + 28, y, 0, white);
             if (k == ns - 1) box(KB_X + 28 + (tl[0] ? text_w(pf, tl) : 0) + 3, y, 3, 28, 255, 170, 0);
         }
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 6 + LETTER_FAMILIES; i++) {
             SDL_Rect q = ed_rect(i);
-            int on = (i >= 3 && ed_font % 3 == i - 3);
+            int on = i >= 6 ? ed_font / 3 == i - 6 : (i >= 3 && ed_font % 3 == i - 3);
             char lb[24];
-            if (i == 0) snprintf(lb, sizeof(lb), "SMALLER");
+            if (i >= 6) snprintf(lb, sizeof(lb), "%s", ed_family_name[i - 6]);
+            else if (i == 0) snprintf(lb, sizeof(lb), "SMALLER");
             else if (i == 1) snprintf(lb, sizeof(lb), "%g mm", ed_size);
             else if (i == 2) snprintf(lb, sizeof(lb), "LARGER");
             else snprintf(lb, sizeof(lb), "%s", ed_font_name[i - 3]);
@@ -6372,7 +7683,7 @@ static void link_draw(void)
         rbox(tx + 40, 312, 380, 84, 14, 0, 0, 0);
         text(font_big, link_code, tx + 230, 334, 1, gold);
         text(font_small, "3.  Choose your Google account and allow.", tx, 430, 0, white);
-        text(font_small, "MangaDraw can then only reach the files", tx, 490, 0, grey);
+        text(font_small, "Mangaka can then only reach the files", tx, 490, 0, grey);
         text(font_small, "it has sent itself, nothing else in your Drive.", tx, 522, 0, grey);
         text(font_small, "Waiting for you to finish on the phone ...          B  not now", W / 2, H - 46, 1, grey);
     } else {
@@ -6625,6 +7936,7 @@ static void icons_make(void)
 static int need_present = 1;
 static int lpanel_sel; /* row under the cursor: "new layer" first (while there is room), then the layers from the top one down */
 static int lpanel_del; /* X was pressed once on this row */
+static int lp_clear, lp_clear_was; /* "clear this layer" was chosen once: the second time does it */
 #define LP_X 52
 #define LP_Y 46
 #define LP_W 920
@@ -6635,11 +7947,11 @@ static int lpanel_del; /* X was pressed once on this row */
 #define LP_VIS 7          /* rows of the list on screen */
 #define LP_RX (LP_X + 22 + LP_LIST_W + 26) /* the column of buttons at the right */
 #define LP_RW 372
-#define LP_ADD 7          /* "add" buttons: one per kind of layer */
+#define LP_ADD 8          /* "add" buttons: one per kind of layer */
 static int lp_focus;      /* 0: the list of layers, 1: the buttons at the right */
 static int lp_item;       /* which button: first the "add" ones, then the settings of the layer under the cursor */
 static int lp_scroll;
-static const char *obj_type_name[] = { "INK", "PANELS", "BUBBLE", "TEXT", "EFFECT", "HELPER", "SOUND" };
+static const char *obj_type_name[] = { "INK", "PANELS", "BUBBLE", "TEXT", "EFFECT", "HELPER", "SOUND", "3D HELPER" };
 
 static int lp_row_z(int row) { return lay_n - 1 - row; }
 static int lp_z_row(int z) { return lay_n - 1 - z; }
@@ -6661,7 +7973,7 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 7 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 7 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 7 : type == OT_BUBBLE ? 8 : type == OT_TEXT ? 7 : type == OT_SOUND ? 7 : type == OT_EFFECT ? 5 : type == OT_GUIDE ? 4 : type == OT_3D ? 12 : type == OT_INK ? 1 : 0; }
 
 /* button k of the right column */
 static SDL_Rect lp_brect(int k)
@@ -6671,6 +7983,11 @@ static SDL_Rect lp_brect(int k)
         return q;
     }
     int nset = obj_nset(lay_type[lay_order[lp_row_z(lpanel_sel)]]); /* many settings stand closer together */
+    if (lay_type[lay_order[lp_row_z(lpanel_sel)]] == OT_3D && k >= LP_ADD + 2) { /* a 3D helper has so many that they stand two in a row */
+        int i = k - LP_ADD - 2;
+        SDL_Rect q = { LP_RX + (i % 2) * 190, LP_Y + 274 + (2 + i / 2) * 42, 182, 36 };
+        return q;
+    }
     int step = nset <= 5 ? 58 : nset <= 6 ? 54 : 42;
     SDL_Rect q = { LP_RX, LP_Y + 274 + (k - LP_ADD) * step, LP_RW, step - (nset <= 6 ? 8 : 6) };
     return q;
@@ -6790,6 +8107,11 @@ static void obj_default(int id, int type)
         o->tx = cx; o->ty = cy;
         o->line = 0.6f;
         if (type == OT_GUIDE) { o->line = 0.2f; o->count = 32; o->size = 10; }
+        if (type == OT_3D) { /* a floor, seen from the front and a little from above */
+            o->line = 0.2f; o->tx = o->ty = 0;
+            o->rot = 0.6f; o->tail = 0.45f; o->tdx = 300; o->font = 1;
+            h3_add(o, H3_FLOOR);
+        }
         break;
     }
     o->x0 = cx - w * 0.5f; o->x1 = cx + w * 0.5f;
@@ -7059,6 +8381,34 @@ static int obj_hit(float sx, float sy)
         if (type == OT_BUBBLE && near_px(x, y, sx, sy)) return 6;
         if (type == OT_BUBBLE && obj_tail_knob(o, &x, &y) && near_px(x, y, sx, sy)) return 7;
     }
+    if (type == OT_3D) { /* a body's handles: those of the chosen one first, then the middle of every base */
+        H3Cam c;
+        float p[3], x, y;
+        h3_cam(o, &c);
+        if (pan_sel >= 0 && pan_sel < o->nfr) { /* of handles that lie close together, the nearest */
+            float best = OBJ_HIT_PX * OBJ_HIT_PX;
+            int hit = -1;
+            for (int v = 0; v <= 4; v++) {
+                float mx, my;
+                if (v == 1 && o->fr[pan_sel].n == H3_FLOOR) continue;
+                if (v == 4) { if (!h3_turn_grip(&c, o->fr[pan_sel].xy, 0, 0, 0, zoom, &mx, &my, &x, &y)) continue; }
+                else {
+                    h3_handle(o->fr[pan_sel].xy, v, p);
+                    if (!h3_page(&c, p, &x, &y)) continue;
+                }
+                float ex = page_to_sx(x) - sx, ey = page_to_sy(y) - sy;
+                if (ex * ex + ey * ey < best) { best = ex * ex + ey * ey; hit = v; }
+            }
+            if (hit >= 0) return 600 + pan_sel * 8 + hit;
+        }
+        for (int pass = 0; pass < 2; pass++)
+            for (int f = o->nfr - 1; f >= 0; f--) {
+                if ((pass == 0) != (f == pan_sel)) continue;
+                h3_handle(o->fr[f].xy, 0, p);
+                if (h3_page(&c, p, &x, &y) && obj_in_box(o, x, y) && near_px(x, y, sx, sy)) return 600 + f * 8;
+            }
+        if (near_px((o->x0 + o->x1) * 0.5f, o->y0 < o->y1 ? o->y0 : o->y1, sx, sy)) return 12; /* the handle that moves the box */
+    }
     for (int i = 0; i < 4; i++) {
         float x, y;
         obj_corner(o, i, &x, &y);
@@ -7151,6 +8501,16 @@ static void obj_pen(void)
         return;
     }
     if (og == -1) { /* the pen was just put down: what did it take hold of? */
+        if (type == OT_3D && lay_vis[id]) { /* one of the camera's buttons */
+            int k = h3_button_at(pen.sx, pen.sy);
+            if (k >= 0) {
+                ohist_push(id);
+                h3_button(o, k);
+                obj_save(id);
+                og = -2;
+                return;
+            }
+        }
         og = obj_hit(pen.sx, pen.sy);
         if (og == -2 && type != OT_PANELS) {
             /* not this object: another one under the pen is picked instead, the top one first */
@@ -7166,6 +8526,7 @@ static void obj_pen(void)
             }
         }
         if (og >= 100 && og < 300 && og != 200) pan_sel = (og - 100) / 8;
+        if (og >= 600) pan_sel = (og - 600) / 8;
         if (og >= 0) {
             ohist_push(id);
             og_o0 = *o;
@@ -7182,7 +8543,12 @@ static void obj_pen(void)
     og_moved = 1;
     need_present = 1;
     if (og == 200) return; /* a cut: only its line is shown until the pen is lifted */
-    if (og >= 300) { /* a letter of a sound word, by its knob (300 +) or by itself (500 +) */
+    if (lay_type[o - lay_obj] == OT_3D && (og == 9 || og >= 600)) {
+        h3_drag(o, &og_o0, og, px, py, dx, dy, og_pen0[0], og_pen0[1], zoom);
+    } else if (og == 12) { /* a 3D helper's box, by the handle on its top edge */
+        o->x0 = og_o0.x0 + dx; o->x1 = og_o0.x1 + dx;
+        o->y0 = og_o0.y0 + dy; o->y1 = og_o0.y1 + dy;
+    } else if (og >= 300) { /* a letter of a sound word, by its knob (300 +) or by itself (500 +) */
         SLetter L[OBJ_TEXT_MAX];
         float w, h;
         int idx = og >= 500 ? og - 500 : og - 300, n = sound_layout(&og_o0, L, &w, &h);
@@ -7366,6 +8732,53 @@ static void obj_overlay(void)
                 guide_vp(o, i, &x, &y);
                 handle_draw(x, y, 1);
             }
+        if (type == OT_3D) { /* the handle of the box, the middle of every base, and the chosen body's size handles */
+            H3Cam c;
+            float p[3], x, y;
+            h3_cam(o, &c);
+            handle_draw((o->x0 + o->x1) * 0.5f, o->y0 < o->y1 ? o->y0 : o->y1, 1);
+            for (int f = 0; f < o->nfr; f++) {
+                if (f == pan_sel) { /* the handle that turns it: a black arm from its middle, with a black grip */
+                    float mx, my;
+                    int held = og == 600 + f * 8 + 4;
+                    if (h3_turn_grip(&c, o->fr[f].xy, held, sx_to_page(pen.sx), sy_to_page(pen.sy), zoom, &mx, &my, &x, &y)) {
+                        int ax = (int)lroundf(page_to_sx(mx)), ay = (int)lroundf(page_to_sy(my));
+                        int ix = (int)lroundf(page_to_sx(x)), iy = (int)lroundf(page_to_sy(y));
+                        SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+                        oline(ax, ay, ix, iy);
+                        oline(ax + 1, ay + 1, ix + 1, iy + 1);
+                        rbox(ax - 5, ay - 5, 11, 11, 5, 0, 0, 0);
+                        rbox(ix - 14, iy - 14, 29, 29, 14, 255, 255, 255);
+                        rbox(ix - 11, iy - 11, 23, 23, 11, 0, 0, 0);
+                    }
+                }
+                for (int v = (f == pan_sel ? 3 : 0); v >= 0; v--) {
+                    if (v == 1 && o->fr[f].n == H3_FLOOR) continue;
+                    h3_handle(o->fr[f].xy, v, p);
+                    if (!h3_page(&c, p, &x, &y) || !obj_in_box(o, x, y)) continue;
+                    if (v == 0) handle_draw(x, y, f == pan_sel ? 2 : 1);
+                    else {
+                        int ix = (int)lroundf(page_to_sx(x)), iy = (int)lroundf(page_to_sy(y));
+                        box(ix - 11, iy - 11, 23, 23, 255, 255, 255);
+                        box(ix - 7, iy - 7, 15, 15, 255, 140, 0);
+                    }
+                }
+            }
+        }
+        if (type == OT_3D) { /* the camera's buttons; the view shown stands over them */
+            static const char *vn[4] = { "", "TOP VIEW", "FRONT VIEW", "LEFT VIEW" };
+            int view = h3_viewof(o);
+            for (int k = 0; k < H3_BUTTONS; k++) {
+                SDL_Rect q = h3_brect(k);
+                int off = view && k >= 6;
+                rbox(q.x, q.y, q.w, q.h, 10, 0, 0, 0);
+                text(font_small, h3_blabel[k], q.x + q.w / 2, q.y + q.h / 2 - 14, 1, off ? (SDL_Color){ 110, 110, 110, 255 } : (SDL_Color){ 235, 235, 235, 255 });
+            }
+            if (view) {
+                rbox(W / 2 - 90, H - 108, 180, 38, 10, 255, 140, 0);
+                text(font_small, vn[view], W / 2, H - 103, 1, (SDL_Color){ 0, 0, 0, 255 });
+            }
+        }
         if (type == OT_SOUND) { /* a small knob over every letter; the one held is orange */
             SLetter L[OBJ_TEXT_MAX];
             float w, h;
@@ -7390,15 +8803,15 @@ static void obj_overlay(void)
             if (type != OT_SOUND) handle_draw(mx, my, 2); /* the middle of the text (a sound word's letters stay free) */
             if (type == OT_BUBBLE && obj_tail_knob(o, &kx, &ky)) handle_draw(kx, ky, 1);
         }
-        hint = type == OT_BUBBLE ? "BUBBLE  blue: move, size, tail and its width   orange: text place and turn   A text   R1 undo"
-             : type == OT_TEXT   ? "TEXT: drag it, corners for the line width, orange knob to turn it      A text      R1 undo"
-             : type == OT_SOUND  ? "SOUND  drag a letter: move it   its knob: size and turn   orange: turn the word   A text   R1 undo"
-             : type == OT_GUIDE  ? "" /* no words: they would only cover the lines */
-             : o->style == 1     ? "SPEED LINES: drag the box or its corners, the knob sets the direction      R1 undo"
-                                 : "EFFECT: drag the box or its corners, the knob is the centre      R1 undo";
+        hint = type == OT_BUBBLE ? "BUBBLE  blue: move, size, tail and its width   orange: text place and turn   A text"
+             : type == OT_TEXT   ? "TEXT: drag it, corners for the line width, orange knob to turn it      A text"
+             : type == OT_SOUND  ? "SOUND  drag a letter: move it   its knob: size and turn   orange: turn the word   A text"
+             : type == OT_GUIDE || type == OT_3D ? "" /* no words: they would only cover the lines */
+             : o->style == 1     ? "SPEED LINES: drag the box or its corners, the knob sets the direction"
+                                 : "EFFECT: drag the box or its corners, the knob is the centre";
     }
     if (!hint[0]) return; /* the panels need no words */
-    rbox(W / 2 - 480, H - 58, 960, 44, 12, 0, 0, 0);
+    rbox(W / 2 - 440, H - 58, 880, 44, 12, 0, 0, 0); /* between the two icons in the corners */
     text(font_small, hint, W / 2, H - 50, 1, (SDL_Color){ 235, 235, 235, 255 });
 }
 
@@ -7415,7 +8828,11 @@ static float cyc(float v, const float *l, int n)
 
 static void obj_text_edit(int id)
 {
-    if (lay_type[id] != OT_BUBBLE && !IS_TEXT(lay_type[id])) return;
+    if (lay_type[id] == OT_3D) { /* a 3D helper: only if it holds letters */
+        int any = 0;
+        for (int f = 0; f < lay_obj[id].nfr; f++) any |= lay_obj[id].fr[f].n == H3_TEXT;
+        if (!any) return;
+    } else if (lay_type[id] != OT_BUBBLE && !IS_TEXT(lay_type[id])) return;
     stroke_finish();
     title_open_obj(id);
 }
@@ -7426,6 +8843,16 @@ static void obj_text_done(int id, const char *t, float size, int font)
     if (!lay_type[id]) return;
     ohist_push(id);
     snprintf(lay_obj[id].text, OBJ_TEXT_MAX, "%s", t);
+    if (lay_type[id] == OT_3D) { /* its letters as bodies: each as wide as its line now is (the layer's size and font are the camera's) */
+        Obj *o = &lay_obj[id];
+        int one = pan_sel >= 0 && pan_sel < o->nfr && o->fr[pan_sel].n == H3_TEXT ? pan_sel : -1;
+        for (int f = 0; f < o->nfr; f++) { /* the font goes to the chosen text body, or to all if none is chosen */
+            if (o->fr[f].n == H3_TEXT && font >= 0 && font < LETTER_FONTS && (one < 0 || f == one)) o->fr[f].xy[11] = font + 1;
+            h3_text_fit(o, f);
+        }
+        obj_save(id);
+        return;
+    }
     lay_obj[id].size = size;
     lay_obj[id].font = font;
     obj_save(id);
@@ -7444,6 +8871,13 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
     static const float oln[] = { 0, 0.2f, 0.4f, 0.7f, 1.0f, 1.5f, 2.0f, 3.0f };
     int type = lay_type[id], text_key = (type == OT_BUBBLE && k == 6) || (IS_TEXT(type) && k == 4);
     buf[0] = 0;
+    if (type == OT_INK) { /* an ink layer has one button: all its ink away, asked for twice */
+        if (k == 0 && act) {
+            if (lp_clear_was) layer_clear(id); else lp_clear = 1;
+        }
+        if (k == 0) snprintf(buf, n, lp_clear ? "TAP AGAIN TO CLEAR" : "CLEAR THIS LAYER");
+        return;
+    }
     if (act && text_key) { obj_text_edit(id); return; }
     if (act && IS_TEXT(type) && (k == 1 || k == 2)) { panel_open_obj(id, k); return; } /* the chooser of colours and tones */
     if (act) ohist_push(id);
@@ -7518,6 +8952,45 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 3) { if (act) o->look = (o->look + 1) % 3; snprintf(buf, n, "COLOUR   %s", gc[o->look % 3]); }
         break;
     }
+    case OT_3D: {
+        static const char *ck[3] = { "PERSPECTIVE", "ISOMETRIC", "SPHERIC" }, *lens[3] = { "WIDE", "NORMAL", "LONG" };
+        static const char *gc[3] = { "COLOURED", "BLUE", "BLACK" };
+        int sel = pan_sel >= 0 && pan_sel < o->nfr ? pan_sel : -1;
+        if (k == 0) {
+            if (act) {
+                o->style = (o->style + 1) % 3;
+                if (o->style == 1) { o->rot = 0.7853982f; o->tail = 0.6154797f; } /* the true isometric view to start from */
+            }
+            snprintf(buf, n, "CAMERA   %s", ck[o->style % 3]);
+        }
+        if (k == 1) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FOCUS   %s", lens[o->font >= 0 && o->font < 3 ? o->font : 1]); }
+        if (k >= 2 && k <= 7) {
+            static const char *add[6] = { "+ FLOOR", "+ CUBE", "+ CYLINDER", "+ BALL", "+ FIGURE", "+ TEXT" };
+            if (act) { int at = h3_add(o, H3_FLOOR + k - 2); if (at >= 0) { pan_sel = at; h3_text_fit(o, at); } }
+            snprintf(buf, n, "%s", add[k - 2]);
+        }
+        if (k == 8) { /* one more of the chosen body, a little to the side */
+            if (act && sel >= 0 && o->nfr < MAX_FRAMES - 1) {
+                o->fr[o->nfr] = o->fr[sel];
+                o->fr[o->nfr].xy[0] += o->fr[sel].xy[3] * 0.6f;
+                o->fr[o->nfr].xy[2] += o->fr[sel].xy[5] * 0.6f;
+                pan_sel = o->nfr++;
+                h3_text_fit(o, pan_sel);
+            }
+            snprintf(buf, n, sel >= 0 ? "DUPLICATE" : "(tap a dot)");
+        }
+        if (k == 9) {
+            if (act && sel >= 0) {
+                for (int i = sel; i < o->nfr - 1; i++) o->fr[i] = o->fr[i + 1];
+                o->nfr--;
+                pan_sel = -1;
+            }
+            snprintf(buf, n, sel >= 0 ? "REMOVE" : "(tap a dot)");
+        }
+        if (k == 10) { if (act) H3_X(o)[5] = H3_X(o)[5] != 0 ? 0 : 1; snprintf(buf, n, "%s", H3_X(o)[5] != 0 ? "SOLID" : "ALL LINES"); }
+        if (k == 11) { if (act) o->look = (o->look + 1) % 3; snprintf(buf, n, "%s", gc[o->look % 3]); }
+        break;
+    }
     default: break;
     }
     if (act) obj_save(id);
@@ -7533,6 +9006,7 @@ static void lpanel_toggle(void)
     panel_open = 0;
     panel_obj = 0;
     lpanel_del = 0;
+    lp_clear = 0;
     lp_focus = 0;
     og = -1;
     if (lpanel_open) {
@@ -7614,6 +9088,8 @@ static void lpanel_opacity_step(void)
 static void lpanel_tap(float x, float y)
 {
     lpanel_del = 0;
+    lp_clear_was = lp_clear; /* anything but choosing it again takes the question back */
+    lp_clear = 0;
     for (int row = lp_scroll; row < lay_n && row < lp_scroll + LP_VIS; row++) {
         SDL_Rect q = lp_rect(row);
         int x0, x1;
@@ -7650,6 +9126,8 @@ static void lpanel_button(int b)
     int was = lpanel_del, z = lp_row_z(lpanel_sel), id = lay_order[z];
     int nitem = LP_ADD + obj_nset(lay_type[id]);
     lpanel_del = 0;
+    lp_clear_was = lp_clear;
+    lp_clear = 0;
     switch (b) {
     case SDL_CONTROLLER_BUTTON_DPAD_UP:
         if (lp_focus) { if (lp_item > 0) lp_item -= (lp_item < LP_ADD && lp_item >= 2) ? 2 : 1; }
@@ -7738,7 +9216,7 @@ static void lpanel_draw(void)
         rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
         if (k < LP_ADD) snprintf(buf, sizeof(buf), "+ %s", obj_type_name[k]);
         else obj_setting(sel_id, k - LP_ADD, 0, buf, sizeof(buf));
-        text(font_small, buf, q.x + 16, q.y + q.h / 2 - 14, 0, can ? white : grey);
+        text(font_small, buf, q.x + 16, q.y + q.h / 2 - 14, 0, lp_clear && k == LP_ADD ? (SDL_Color){ 255, 120, 120, 255 } : can ? white : grey);
         if (IS_TEXT(lay_type[sel_id]) && (k == LP_ADD + 1 || k == LP_ADD + 2)) { /* what the fill / the outline is now */
             const Obj *o = &lay_obj[sel_id];
             uint32_t c = k == LP_ADD + 1 ? o->color : o->ocolor;
@@ -7754,7 +9232,7 @@ static void lpanel_draw(void)
         }
     }
     layer_label(sel_id, buf, sizeof(buf));
-    text(font_small, nset ? buf : "An ink layer: draw on it with the pen", LP_RX, LP_Y + 238, 0, grey);
+    text(font_small, lay_type[sel_id] ? buf : "An ink layer: draw on it with the pen", LP_RX, LP_Y + 238, 0, grey);
     text(font_small, "A work on it    Y name    L1 show / hide    L2 opacity    X delete    B close", LP_X + LP_W / 2, LP_Y + LP_H - 74, 1, grey);
     text(font_small, "R1 / R2: move it up / down    Arrow right: the buttons    Pen: tap, drag a slider", LP_X + LP_W / 2, LP_Y + LP_H - 42, 1, grey);
 }
@@ -7852,10 +9330,38 @@ static void num_icon(int slot, int x, const char *label, int w)
     }
 }
 
+/* the battery: how full it is in percent (-1 = not known) and whether it is being charged; asked every few seconds */
+static int batt_level = -1, batt_charging;
+static void batt_poll(void)
+{
+    static Uint32 next;
+    Uint32 now = SDL_GetTicks();
+    if (next && !SDL_TICKS_PASSED(now, next)) return;
+    next = now + 5000;
+    int level = -1, charging = 0;
+    const char *fake = getenv("MANGADRAW_BATT"); /* for trying it out on a computer: "level charging" */
+    if (fake) sscanf(fake, "%d %d", &level, &charging);
+    else {
+        char st[32] = "";
+        FILE *f = fopen("/sys/class/power_supply/axp2202-battery/capacity", "r");
+        if (f) { if (fscanf(f, "%d", &level) != 1) level = -1; fclose(f); }
+        f = fopen("/sys/class/power_supply/axp2202-battery/status", "r");
+        if (f) { if (fscanf(f, "%31s", st) != 1) st[0] = 0; fclose(f); }
+        charging = !strcmp(st, "Charging") || !strcmp(st, "Full");
+    }
+    if (level > 100) level = 100;
+    if (level != batt_level || charging != batt_charging) need_present = 1;
+    batt_level = level;
+    batt_charging = charging;
+}
+
 static void draw_frame(float dt)
 {
+    batt_poll();
     if (sticks_update(dt)) need_present = 1;
     pen_poll();
+    line_follow();
+    line_hold_check(); /* a pen that rests sends nothing: the wait is watched here */
     if (sel_dirty) { /* the box moved: move the ink with it (once per frame) and have the picture made afresh */
         sel_apply_points();
         sel_dirty = 0;
@@ -7902,10 +9408,52 @@ static void draw_frame(float dt)
         SDL_RenderCopyF(ren, tex, NULL, &dst);
     }
     static int panel_was;
-    if (panel_open != panel_was) { panel_was = panel_open; need_present = 1; }
+    if (panel_open != panel_was) { panel_was = panel_open; need_present = 1; if (!panel_open) mix_save(); }
     if (panel_open) {
         SDL_Rect f = swatch_rect(panel_obj ? 0 : PANEL_BRUSH), l = swatch_rect(PAL_N + TONES - 1);
-        rbox(f.x - PANEL_PAD, f.y - PANEL_PAD, l.x + l.w - f.x + 2 * PANEL_PAD, l.y + l.h - f.y + 2 * PANEL_PAD, 18, 0, 0, 0);
+        int mix = mixer_on && !panel_obj;
+        rbox(f.x - PANEL_PAD, f.y - PANEL_PAD, l.x + l.w - f.x + 2 * PANEL_PAD + (mix ? 34 + MIX_N : 0), l.y + l.h - f.y + 2 * PANEL_PAD, 18, 0, 0, 0);
+        for (int j = 0; j < CUSTOM_N; j++) { /* the colours of one's own; a place not filled yet is an empty frame */
+            SDL_Rect q = custom_rect(j);
+            uint32_t c = custom_col[j];
+            if (j < custom_n && c == panel_color()) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 235, 235, 235);
+            rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
+            if (j < custom_n) rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+            else rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, 8, 0, 0, 0);
+        }
+        if (!panel_obj) { /* the button that shows the mixer, and the mixer */
+            const SDL_Color white = { 235, 235, 235, 255 }, black = { 0, 0, 0, 255 };
+            static const char *tl[3] = { "PAINT", "SMEAR", "PICK" };
+            SDL_Rect q = mixer_rect(0);
+            if (mixer_on) rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, "MIXER", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, mixer_on ? black : white);
+            if (mixer_on) {
+                static SDL_Texture *mt;
+                uint32_t c = pen_color;
+                if (!mt) { mt = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, MIX_N, MIX_N); mix_fresh = 1; }
+                if (mt && mix_fresh) { SDL_UpdateTexture(mt, NULL, mix_px, MIX_N * 4); mix_fresh = 0; }
+                q = mixer_rect(1);
+                rbox(q.x - 2, q.y - 2, q.w + 4, q.h + 4, 4, 70, 70, 70);
+                if (mt) SDL_RenderCopy(ren, mt, NULL, &q);
+                for (int k = 2; k <= 4; k++) {
+                    q = mixer_rect(k);
+                    if (mix_tool == k - 2) rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+                    text(font_small, tl[k - 2], q.x + q.w / 2, q.y + q.h / 2 - 14, 1, mix_tool == k - 2 ? black : white);
+                }
+                q = mixer_rect(5); /* the pen's colour as it is now */
+                rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
+                rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+                q = mixer_rect(6);
+                rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+                text(font_small, "+ TO SWATCHES", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+                q = mixer_rect(7);
+                rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+                text(font_small, "WIPE THE PAD", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+                q = mixer_rect(8);
+                rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
+                rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+            }
+        }
         if (panel_obj) { /* what is being set, and how to get back */
             int pw = l.x + l.w - f.x + 2 * PANEL_PAD;
             rbox(f.x - PANEL_PAD, f.y - PANEL_PAD - 58, pw, 48, 14, 0, 0, 0);
@@ -8009,6 +9557,11 @@ static void draw_frame(float dt)
     static int lpanel_was;
     if (lpanel_open != lpanel_was) { lpanel_was = lpanel_open; need_present = 1; }
     if (lpanel_open) lpanel_draw();
+    if (line_mode == 2 && cur) { /* the curve being bent: a dot at its middle, which the pen moves */
+        int mx = (int)page_to_sx(line_mx), my = (int)page_to_sy(line_my);
+        rbox(mx - 8, my - 8, 17, 17, 8, 255, 255, 255);
+        rbox(mx - 6, my - 6, 13, 13, 6, 255, 140, 0);
+    }
     if (pen.in_range) {
         /* cursor: a circle the size of the brush at full pressure, plus
            four cross lines from the circle's edge to the screen borders,
@@ -8034,6 +9587,31 @@ static void draw_frame(float dt)
         if (iy + in < H - 1) SDL_RenderDrawLine(ren, ix, iy + in, ix, H - 1);
     }
     if (!icon_tex[0]) icons_make();
+    if (batt_level >= 0) { /* the battery, top left: one colour, black, or red when it is nearly empty; a flash beside it while it charges */
+        int x = 12, y = 14, w = 40, h = 22, low = batt_level <= 15;
+        int r = low ? 220 : 0, g = low ? 30 : 0, bl = low ? 30 : 0;
+        int fill = (w - 8) * batt_level / 100;
+        rbox(x, y, w, h, 5, r, g, bl);
+        rbox(x + w, y + 6, 4, h - 12, 2, r, g, bl);         /* its cap */
+        rbox(x + 2, y + 2, w - 4, h - 4, 3, 255, 255, 255);
+        if (fill < 2) fill = 2;
+        box(x + 4, y + 4, fill, h - 8, r, g, bl);
+        if (batt_charging) {
+            int fx = x + w + 14;
+            for (int i = 0; i <= 9; i++) { /* two slanted strokes that meet in the middle */
+                box(fx + 3 - i * 6 / 9, y + 1 + i, 4, 2, r, g, bl);
+                box(fx - 3 - i * 6 / 9 + 6, y + 10 + i, 4, 2, r, g, bl);
+            }
+            box(fx - 3, y + 9, 13, 3, r, g, bl);
+        }
+    }
+    for (int k = 0; k < 2 && icon_tex[2] && !panel_open && !lpanel_open && !overview; k++) { /* undo and redo: an arrow to the left, one to the right */
+        SDL_Rect q = undo_rect(k);
+        int cx = q.x + q.w / 2, cy = q.y + q.h / 2, d = k ? 1 : -1;
+        SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
+        box(cx - 11, cy - 2, 23, 5, 0, 0, 0);                      /* the shaft */
+        for (int i = 0; i <= 11; i++) box(cx + d * (13 - i), cy - i, 1, 2 * i + 1, 0, 0, 0); /* the head */
+    }
     int icon = (tool_select || lay_type[lay_active]) ? 5 : tool_lasso ? 4 : tool_erase ? (erase_whole ? 6 : 1) : pen_fine ? 3 : 0;
     char lname[48]; /* the layer being drawn on, by name; its icon is as wide as the name needs */
     layer_label(lay_active, lname, sizeof(lname));
@@ -8060,6 +9638,13 @@ static void draw_frame(float dt)
     } else if (icon_tex[icon]) {
         SDL_Rect q = { ix0, 10, ICON_N, ICON_N };
         SDL_RenderCopy(ren, icon_tex[icon], NULL, &q);
+    }
+    if ((icon == 0 || icon == 3) && pen_smooth) { /* a corrected line: marked with a small wave made smooth */
+        int bx = ix0 + ICON_N - 21, by = 10 + ICON_N - 13;
+        for (int i = 0; i < 14; i++) {
+            int y = by + (int)lroundf(2.5f * sinf(i * 6.2831853f / 13.0f));
+            box(bx + i, y, 2, 2, 0, 0, 0);
+        }
     }
     if (icon_tex[2]) { /* the pen size in mm and the opacity in percent, as numbers */
         char label[16];
@@ -8125,11 +9710,18 @@ static void button(int b)
     if (mode == MODE_DRAW && panel_open) { panel_button(b); need_present = 1; return; }
     if (mode == MODE_DRAW && lpanel_open) { lpanel_button(b); need_present = 1; return; }
     if (mode == MODE_DRAW && lay_type[lay_active] && b != SDL_CONTROLLER_BUTTON_LEFTSTICK &&
-        b != SDL_CONTROLLER_BUTTON_RIGHTSHOULDER && b != SDL_CONTROLLER_BUTTON_B) {
+        b != SDL_CONTROLLER_BUTTON_B) {
         /* an object layer: the drawing tools rest; A opens the keyboard for a bubble's or a text's words */
         if (b == SDL_CONTROLLER_BUTTON_A) obj_text_edit(lay_active);
         else if (lay_type[lay_active] == OT_PANELS && b == SDL_CONTROLLER_BUTTON_DPAD_UP) tape_width_step(1);
         else if (lay_type[lay_active] == OT_PANELS && b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) tape_width_step(-1);
+        else if (lay_type[lay_active] == OT_3D && (b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN ||
+                                                  b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) {
+            /* a 3D helper: the flat views to build in: from the top, the front, the left; right is the camera again */
+            Obj *o = &lay_obj[lay_active];
+            float v = b == SDL_CONTROLLER_BUTTON_DPAD_UP ? 1 : b == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 2 : b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? 3 : 0;
+            if (v != H3_X(o)[4]) { ohist_push(lay_active); H3_X(o)[4] = v; obj_save(lay_active); }
+        }
         need_present = 1;
         return;
     }
@@ -8152,10 +9744,6 @@ static void button(int b)
             need_present = 1;
         } else if (b == SDL_CONTROLLER_BUTTON_X) { /* lasso fill on / off */
             lasso_toggle();
-            need_present = 1;
-        } else if (b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) { /* undo (redo is the trigger below it) */
-            if (lasso_n > 0) lasso_back(); /* an outline in progress loses its last piece first */
-            else undo();
             need_present = 1;
         } else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { /* pen <-> eraser */
             tool_toggle();
@@ -8195,13 +9783,18 @@ static void top_button(int which)
 static void redo_button(void)
 {
     if (mode != MODE_DRAW) return;
-    if (lpanel_open) { lpanel_move(-1); need_present = 1; return; } /* in the layers panel: the layer one step down */
-    if (panel_open || overview || sel_active) return;
-    redo();
-    need_present = 1;
+    if (lpanel_open) { lpanel_move(-1); need_present = 1; } /* in the layers panel: the layer one step down. It does nothing else */
 }
 
-/* pressure-sensitive pen <-> fineliner; the line being drawn is finished first */
+/* the four ways the pen draws: with pressure, as a fineliner, and each of them again with its line corrected */
+static void pen_variant_next(void)
+{
+    int v = ((pen_fine ? 1 : 0) + (pen_smooth ? 2 : 0) + 1) % 4;
+    pen_fine = v & 1;
+    pen_smooth = v >> 1;
+}
+
+/* the next way the pen draws; the line being drawn is finished first */
 static void fineliner_toggle(void)
 {
     if (mode != MODE_DRAW) return;
@@ -8226,11 +9819,11 @@ static void fineliner_toggle(void)
         /* the flat nib and the rake have six variants: level, slanted and upright, each with pressure and then as a fineliner */
         static const int flat[3] = { BR_LEVEL, BR_SLANT, BR_UPRIGHT }, rake[3] = { BR_RAKE_LEVEL, BR_RAKE, BR_RAKE_UPRIGHT };
         int h = (brush_hold(pen_brush) + 1) % 3;
-        if (h == 0) pen_fine = !pen_fine;
+        if (h == 0) pen_variant_next();
         if (brush_flat(pen_brush)) pen_brush = pen_flat = flat[h];
         else pen_brush = pen_rake = rake[h];
-    } else pen_fine = !pen_fine;
-    printf("pen: %s\n", pen_fine ? "fineliner" : "pressure sensitive");
+    } else pen_variant_next();
+    printf("pen: %s%s\n", pen_fine ? "fineliner" : "pressure sensitive", pen_smooth ? ", corrected" : "");
     fflush(stdout);
     need_present = 1;
 }
@@ -8253,7 +9846,101 @@ static void script_step(void)
     case 'G': top_button(1); break;
     case '1': case '2': case '3': case '4': if (mode == MODE_DRAW) layer_new(c - '0'); break; /* a new object layer */
     case 'g': if (mode == MODE_DRAW) layer_new(OT_GUIDE); break;
+    case '#': if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) obj_text_done(lay_active, lay_obj[lay_active].text, 4, 11); break; /* a 3D helper's chosen letters in the typewriter font, italic */
+    case '!': /* the text of the layer in the next font, and bold or italic in turn */
+        if (mode == MODE_DRAW && (IS_TEXT(lay_type[lay_active]) || lay_type[lay_active] == OT_BUBBLE)) {
+            static int st;
+            Obj *o = &lay_obj[lay_active];
+            obj_text_done(lay_active, o->text, o->size, (o->font / 3 * 3 + 3 + (st = (st + 1) % 3)) % LETTER_FONTS);
+        }
+        break;
+    case '@': if (mode == MODE_TITLE) { SDL_Rect q = ed_rect(9); kb_tap(q.x + 20, q.y + 20); } break; /* the pen taps the last font of the text editor */
     case 'n': if (mode == MODE_DRAW) layer_new(OT_SOUND); break;
+    case 'H': if (mode == MODE_DRAW) layer_new(OT_3D); break;
+    case 'o': /* the pen turns a 3D helper's view: 70 pixels to the right, 30 down */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) {
+            const Obj *o = &lay_obj[lay_active];
+            pen.sx = page_to_sx(o->x0 + (o->x1 - o->x0) * 0.1f); pen.sy = page_to_sy(o->y0 + (o->y1 - o->y0) * 0.9f); pen.touching = 1;
+            obj_pen();
+            pen.sx += 70; pen.sy += 30;
+            obj_pen();
+            pen.touching = 0;
+            obj_pen();
+        }
+        break;
+    case 'I': /* the mixer: shown, three colours painted across each other, smeared, one taken up and kept */
+        if (mode == MODE_DRAW && panel_open && !panel_obj) {
+            static const int col[3] = { 10, 13, 8 }; /* yellow, blue, red */
+            mixer_on = 1;
+            for (int k = 0; k < 3; k++) {
+                panel_pick(col[k]);
+                for (int i = 0; i <= 40; i++) mix_pen(40 + (k == 2 ? 110 : i * 5.5f), k == 0 ? 90 : k == 1 ? 130 + (i - 20) * 2.0f : 20 + i * 6.5f, 0.8f, i == 0);
+            }
+            mix_tool = 1;
+            for (int i = 0; i <= 60; i++) mix_pen(60 + i * 3.0f, 110 + 30 * sinf(i * 0.5f), 0.8f, i == 0);
+            mix_tool = 2;
+            mix_pen(100, 105, 0.8f, 1);
+            custom_add(pen_color);
+            mix_pen(220, 110, 0.8f, 1);
+            custom_add(pen_color);
+            mix_tool = 0;
+            pen_block = 0;
+            printf("mixer: pen colour %06x, %d swatches\n", pen_color, custom_n);
+        }
+        break;
+    case '0': if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) obj_text_done(lay_active, "BOOM\nZAP!", 4, -1); break; /* words for a 3D helper's letters */
+    case 'M': case 'Q': case 'J': /* a 3D helper: letters (J); one more of the chosen body (M); solid or see-through (Q) */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) { char sb[64]; obj_setting(lay_active, c == 'M' ? 8 : c == 'Q' ? 10 : 7, 1, sb, sizeof(sb)); }
+        break;
+    case 'p': case 'y': /* the pen taps camera buttons of a 3D helper: tilt and right (p), up and near (y) */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) {
+            for (int n = 0; n < 2; n++) {
+                SDL_Rect q = h3_brect(c == 'p' ? (n ? 1 : 6) : (n ? 4 : 2));
+                pen.sx = q.x + q.w / 2; pen.sy = q.y + q.h / 2; pen.touching = 1;
+                obj_pen();
+                pen.touching = 0;
+                obj_pen();
+            }
+        }
+        break;
+    case 'x': /* the pen turns the last body of a 3D helper by its handle */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D && lay_obj[lay_active].nfr > 0) {
+            const Obj *o = &lay_obj[lay_active];
+            H3Cam cam;
+            float x, y, mx, my;
+            h3_cam(o, &cam);
+            if (h3_turn_grip(&cam, o->fr[o->nfr - 1].xy, 0, 0, 0, zoom, &mx, &my, &x, &y)) {
+                pen.sx = page_to_sx(x); pen.sy = page_to_sy(y); pen.touching = 1;
+                obj_pen();
+                printf("3d: took %d\n", og);
+                pen.sx -= 30; pen.sy += 52; /* about a sixth of a turn, clockwise */
+                obj_pen();
+                { const float *t = lay_obj[lay_active].fr[lay_obj[lay_active].nfr - 1].xy; printf("3d: turned to %.3f %.3f %.3f %.3f\n", t[7], t[8], t[9], t[10]); }
+                pen.touching = 0;
+                obj_pen();
+            }
+        }
+        break;
+    case 'a': case 'i': /* the pen takes the last body of a 3D helper by the middle of its base (a), or by its handles (i) */
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D && lay_obj[lay_active].nfr > 0) {
+            static const float mv[4][2] = { { 90, -20 }, { 0, -60 }, { 40, 0 }, { -10, 30 } };
+            for (int v = (c == 'a' ? 0 : 1); v <= (c == 'a' ? 0 : 3); v++) {
+                const Obj *o = &lay_obj[lay_active];
+                H3Cam cam;
+                float p[3], x, y;
+                h3_cam(o, &cam);
+                h3_handle(o->fr[o->nfr - 1].xy, v, p);
+                if (!h3_page(&cam, p, &x, &y)) continue;
+                pen.sx = page_to_sx(x); pen.sy = page_to_sy(y); pen.touching = 1;
+                obj_pen();
+                printf("3d: took %d\n", og);
+                pen.sx += mv[v][0]; pen.sy += mv[v][1];
+                obj_pen();
+                pen.touching = 0;
+                obj_pen();
+            }
+        }
+        break;
     case 'V': /* the pen takes the knob of a sound word's second letter and pulls it 60 pixels up */
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_SOUND) {
             SLetter L[OBJ_TEXT_MAX];
@@ -8370,8 +10057,53 @@ static void script_step(void)
         }
         break;
     case 'z': if (mode == MODE_DRAW) { zoom *= 3; view_cx = 110; view_cy = 150; view_clamp(); } break;
-    case 'u': button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER); break;
-    case 'r': redo_button(); break;
+    case 'u': undo_tap(0); break; /* the pen taps the undo / the redo icon */
+    case 'r': undo_tap(1); break;
+    case '$': if (mode == MODE_DRAW) { stroke_finish(); pen_variant_next(); } break; /* the next way the pen draws */
+    case '%': /* a shaky hand: a slanted line and a quarter circle with jitter, lower each time */
+        if (mode == MODE_DRAW) {
+            static int sk;
+            unsigned rs = 12345;
+            cur = stroke_begin();
+            cur->layer = lay_active;
+            cur->width = pen_sizes[pen_size_i];
+            cur->opacity = 1;
+            cur->color = pen_color;
+            cur->brush = pen_brush;
+            for (int i = 0; i <= 160; i++) {
+                float t = i / 160.0f, jx, jy;
+                rs = rs * 1664525u + 1013904223u; jx = ((rs >> 16) & 255) / 255.0f - 0.5f;
+                rs = rs * 1664525u + 1013904223u; jy = ((rs >> 16) & 255) / 255.0f - 0.5f;
+                Pt pt = { 40 + 130 * t + jx * 1.6f, 60 + 70 * sk + (t < 0.5f ? 30 * t : 15 + 40 * sinf((t - 0.5f) * 3.14159f)) + jy * 1.6f,
+                          pen_fine ? 1 : 0.5f + 0.4f * sinf(t * 3.14159f) + jx * 0.3f };
+                stroke_add(cur, pt);
+                draw_segment(cur->pts[i ? i - 1 : 0], pt, cur);
+            }
+            stroke_finish();
+            sk++;
+        }
+        break;
+    case '^': /* a curve that the pen then holds: it turns into a straight line, and its end is moved further */
+        if (mode == MODE_DRAW) {
+            static int lk;
+            cur = stroke_begin();
+            cur->layer = lay_active;
+            cur->width = pen_sizes[pen_size_i];
+            cur->opacity = 1;
+            cur->color = pen_color;
+            cur->brush = pen_brush;
+            for (int i = 0; i <= 80; i++) {
+                float t = i / 80.0f;
+                Pt pt = { 40 + 100 * t, 200 + 20 * lk + 25 * sinf(t * 6.28f), 0.3f + 0.6f * t };
+                stroke_add(cur, pt);
+                draw_segment(cur->pts[i ? i - 1 : 0], pt, cur);
+            }
+            if (lk) { line_begin(140, 200 + 20 * lk); line_to(165, 235 + 20 * lk); }
+            if (lk > 1) { curve_begin(165, 235 + 20 * lk); curve_to(175, 195 + 20 * lk); }
+            stroke_finish();
+            lk++;
+        }
+        break;
     case 'P': /* a line that crosses itself and the other test lines */
         if (mode == MODE_DRAW) {
             static int pk;
@@ -8455,6 +10187,24 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) return bench();
+    if (argc == 2 && strcmp(argv[1], "--bench3d") == 0) { /* how long the lines of a full 3D helper take, see-through and solid */
+        static Obj o;
+        o.x0 = 20; o.x1 = 190; o.y0 = 40; o.y1 = 250; o.line = 0.2f; o.rot = 0.6f; o.tail = 0.45f; o.tdx = 500; o.font = 1;
+        h3_add(&o, H3_FLOOR);
+        for (int i = 0; i < 12; i++) {
+            int at = h3_add(&o, i < 4 ? H3_CUBE : i < 6 ? H3_CYL : i < 8 ? H3_BALL : H3_FIGURE);
+            o.fr[at].xy[0] = -120 + (i % 4) * 80; o.fr[at].xy[2] = -100 + (i / 4) * 90;
+        }
+        for (int st = 0; st < 3; st++)
+            for (int hide = 0; hide < 2; hide++) {
+                o.style = st; H3_X(&o)[5] = (float)hide;
+                Uint64 t0 = SDL_GetPerformanceCounter();
+                for (int r = 0; r < 20; r++) { nsegs = 0; h3_segs(&o); }
+                printf("camera %d %s: %.2f ms, %d pieces\n", st, hide ? "solid" : "see-through",
+                       (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency() / 20, nsegs);
+            }
+        return 0;
+    }
 
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -8537,7 +10287,7 @@ int main(int argc, char **argv)
                 else if (l2_down && e.caxis.value < 8000) l2_down = 0;
             }
             if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
-                static int r2_down; /* R2: redo */
+                static int r2_down; /* R2: in the layers panel, the layer one step down */
                 if (!r2_down && e.caxis.value > 16000) { r2_down = 1; redo_button(); }
                 else if (r2_down && e.caxis.value < 8000) r2_down = 0;
             }
