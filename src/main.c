@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #ifdef __ANDROID__ /* what the program reports goes to Android's log */
@@ -8652,6 +8653,95 @@ static void export_png(int book, const int *pages, int n, int first_no)
     if (failed) { size_t l = strlen(export_msg); snprintf(export_msg + l, sizeof(export_msg) - l, "  (%d not written)", failed); }
 }
 
+/*
+ * The about window, opened with B in the library: which version this is, and how much room the books take. The
+ * version is the one of the release this source goes out with: raise it with every release.
+ */
+#define APP_VERSION "0.3.1"
+static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
+static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
+static int ab_open;
+static int ab_books, ab_pages;
+static double ab_used, ab_free; /* bytes; ab_free below 0: not known */
+
+static void about_open(void)
+{
+    ab_books = ab_pages = 0;
+    ab_used = 0;
+    ab_free = -1;
+    DIR *d = opendir(data_dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            char dir[768];
+            if (strncmp(e->d_name, "book_", 5) != 0) continue;
+            snprintf(dir, sizeof(dir), "%s/%s", data_dir, e->d_name);
+            DIR *b = opendir(dir);
+            if (!b) continue;
+            ab_books++;
+            struct dirent *f;
+            while ((f = readdir(b))) { /* everything the book keeps: its pages, its title, its settings */
+                char path[1100];
+                struct stat st;
+                size_t l = strlen(f->d_name);
+                if (f->d_name[0] == '.') continue;
+                snprintf(path, sizeof(path), "%s/%s", dir, f->d_name);
+                if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                ab_used += (double)st.st_size;
+                if (strncmp(f->d_name, "page_", 5) == 0 && l > 4 && strcmp(f->d_name + l - 4, ".mdp") == 0) ab_pages++;
+            }
+            closedir(b);
+        }
+        closedir(d);
+    }
+    struct statvfs v;
+    if (statvfs(data_dir, &v) == 0) ab_free = (double)v.f_bavail * (double)v.f_frsize;
+    ab_open = 1;
+}
+
+/* a size as people say it */
+static void size_words(char *out, size_t n, double bytes)
+{
+    if (bytes < 1024.0) snprintf(out, n, "%d bytes", (int)bytes);
+    else if (bytes < 1024.0 * 1024.0) snprintf(out, n, "%.0f KB", bytes / 1024.0);
+    else if (bytes < 1024.0 * 1024.0 * 1024.0) snprintf(out, n, "%.1f MB", bytes / (1024.0 * 1024.0));
+    else snprintf(out, n, "%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+}
+
+static void ab_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 };
+    const int pw = 620, step = 44, ph = 84 + 7 * step + 20, px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+    char v[96], sz[32];
+    int y = py + 84;
+    rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
+    rbox(px, py, pw, ph, 18, 0, 0, 0);
+    text(font_big, "Mangaka", px + 30, py + 20, 0, white);
+#ifdef __ANDROID__
+    const char *made_for = "Android";
+#else
+    const char *made_for = "Trimui Brick Pro";
+#endif
+    text(font_small, "VERSION", px + 30, y, 0, grey);
+    snprintf(v, sizeof(v), "%s   %s", APP_VERSION, made_for);
+    text(font_small, v, px + 250, y, 0, white); y += step;
+    text(font_small, "BOOKS", px + 30, y, 0, grey);
+    snprintf(v, sizeof(v), "%d", ab_books);
+    text(font_small, v, px + 250, y, 0, white); y += step;
+    text(font_small, "PAGES", px + 30, y, 0, grey);
+    snprintf(v, sizeof(v), "%d", ab_pages);
+    text(font_small, v, px + 250, y, 0, white); y += step;
+    text(font_small, "SPACE USED", px + 30, y, 0, grey);
+    size_words(sz, sizeof(sz), ab_used);
+    text(font_small, sz, px + 250, y, 0, white); y += step;
+    text(font_small, "SPACE FREE", px + 30, y, 0, grey);
+    if (ab_free >= 0) size_words(sz, sizeof(sz), ab_free); else snprintf(sz, sizeof(sz), "not known");
+    text(font_small, sz, px + 250, y, 0, white); y += step + 14;
+    text(font_small, "brainlessboy.github.io/BrickMangaka", px + 30, y, 0, white); y += step;
+    text(font_small, "Free software under the MIT licence", px + 30, y, 0, grey);
+    if (!bar_w) text(font_small, "Any button closes", W / 2, H - 46, 1, grey);
+}
+
 /* the export window, opened with R1: as what the page or the book is to leave */
 enum { EX_PDF, EX_MINI, EX_PNG, EX_KINDS };
 static int ex_open, ex_row;
@@ -8690,6 +8780,7 @@ static void ex_button(int b)
 
 static void ui_button(int b)
 {
+    if (ab_open) { ab_open = 0; ui_dirty = 1; return; } /* any button closes the about window */
     if (ex_open) { ex_button(b); return; }
     if (moving) { ui_dirty = 1; move_button(b); return; }
     if (mode == MODE_BOOK && pn_open) { pn_button(b); return; }
@@ -8751,7 +8842,7 @@ static void ui_button(int b)
             for (int i = 0; i < nbooks; i++)
                 if (book_ids[i] == cur_book) sel_book = i;
             mode = MODE_LIBRARY;
-        }
+        } else about_open(); /* in the library there is nowhere to go back to: B shows what this program is */
         break;
     case SDL_CONTROLLER_BUTTON_X:
         if (*sel >= count) break; /* the "+ new" tile cannot be deleted */
@@ -8927,7 +9018,8 @@ static void lib_draw(void)
         text(font_small, "No books yet. Press A to make one.", ROW_X + 24, ROW_Y + ROW_H + 30, 0, grey);
 
     if (ex_open) { ex_draw(); return; }
-    const char *hint = "Up / down move    A open / add    Y title    X delete    R1 export    MENU quit";
+    if (ab_open) { ab_draw(); return; }
+    const char *hint = "Up / down move    A open / add    Y title    X delete    R1 export    B about    MENU quit";
     if (bar_w) hint = ""; /* a tablet: no words about buttons, only what has to be said */
     if (del_armed) hint = bar_w ? "Tap delete again to delete." : "Press X again to delete.  Any other button cancels.";
     if (export_msg[0]) hint = export_msg;
@@ -9205,6 +9297,7 @@ static void list_open(int i)
 /* a second tap on the same one right after opens it, as A does */
 static void list_tap(float x, float y)
 {
+    if (ab_open) { ab_open = 0; ui_dirty = 1; return; } /* a tap anywhere closes the about window */
     if (pn_open && mode == MODE_BOOK && !ex_open) { /* the book's settings: a tap chooses a row, a tap on the chosen row changes it */
         const int pw = 620, step = 56, has = sel_page < npages, nrow = has ? 8 : 6;
         const int ph = 84 + nrow * step + (has ? 34 : 14), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
