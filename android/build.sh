@@ -33,6 +33,7 @@ APP_ABI := arm64-v8a
 APP_PLATFORM := android-24
 APP_STL := c++_static
 APP_OPTIM := release
+APP_CFLAGS := -ffile-prefix-map=$(MANGAKA_ROOT)=.
 MK
 cat > "$OUT/jni/src/Android.mk" <<'MK'
 LOCAL_PATH := $(call my-dir)
