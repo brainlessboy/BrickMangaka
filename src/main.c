@@ -5534,6 +5534,10 @@ static int mode = MODE_LIBRARY;
 
 static void kb_tap(float x, float y);
 static void list_tap(float x, float y);
+static int help_open; /* the window that explains what is in use (see help_draw) */
+static int help_pen(void);
+static int help_stick(float dt);
+static void help_close(void);
 static float ui_k = 1;
 static void ui_units(int on);
 static int ui_dirty = 1;
@@ -5782,6 +5786,7 @@ static void pen_panels(void)
 static void pen_sample(void)
 {
     static int pen_was;
+    if (help_pen()) { pen_was = 0; return; } /* the help window, or the question mark that opens it */
     int fresh = pen.touching && !pen_was; /* the pen was just put down */
     pen_was = pen.touching;
     if (mode != MODE_DRAW) {
@@ -6134,6 +6139,7 @@ static int sticks_update(float dt)
 {
     float lx = axis(SDL_CONTROLLER_AXIS_LEFTX, 0), ly = axis(SDL_CONTROLLER_AXIS_LEFTY, 1);
     float ry = axis(SDL_CONTROLLER_AXIS_RIGHTY, 4), rx = axis(SDL_CONTROLLER_AXIS_RIGHTX, 3);
+    if (help_open) return help_stick(dt); /* the help window is read */
     if (overview) return 0; /* the overview always shows the whole page */
     if (fabsf(rx) < fabsf(ry)) rx = 0; else ry = 0; /* the right stick zooms or turns, whichever way it is pushed more */
     if (lx == 0 && ly == 0 && ry == 0 && rx == 0) return 0;
@@ -8352,7 +8358,7 @@ static void lib_draw(void)
     SDL_RenderClear(ren);
     text(font_big, "Library", ROW_X + 4, 34, 0, white);
     snprintf(buf, sizeof(buf), "%d book%s", nbooks, nbooks == 1 ? "" : "s");
-    text(font_small, buf, W - ROW_X - 4, 44, 2, grey);
+    text(font_small, buf, W - ROW_X - 4 - 62, 44, 2, grey); /* the question mark has the corner */
 
     if (sel_book < lib_top) lib_top = sel_book;
     if (sel_book >= lib_top + LIB_ROWS) lib_top = sel_book - LIB_ROWS + 1;
@@ -8557,7 +8563,7 @@ static void ui_draw_body(void)
     }
     text(font_big, buf, GRID_X + 17, 34, 0, white);
     snprintf(buf, sizeof(buf), in_book ? "%d page%s" : "%d book%s", count, count == 1 ? "" : "s");
-    text(font_small, buf, W - GRID_X - 17, 44, 2, grey);
+    text(font_small, buf, W - GRID_X - 17 - 40, 44, 2, grey);
 
     /*
      * The pages lie as in the open book: page 1 alone on the right, then
@@ -8752,8 +8758,573 @@ static int script_pos, shot_no, shot_pending;
 
 static void bar_draw(void);
 static void app_view(void);
+
+/*
+ * Help. A question mark in the top right corner opens a window that explains
+ * what is in use right now: the tool and its variants, the open menu, the kind
+ * of layer, the list on the screen. The text is put together from the pieces
+ * below when the window opens, and is scrolled with the pen, a finger, the
+ * D-pad or the left stick.
+ *
+ * In the pieces a line is a paragraph; "#" begins a heading, "-" a point of a
+ * list. A line that begins with "B:" is only for the Brick, one with "T:" only
+ * for a tablet.
+ */
+static const char HELP_VIEW[] =
+    "#Moving the paper\n"
+    "B:-Left stick: move. Press it for the whole page, then tap where you want to go.\n"
+    "B:-Right stick up / down: zoom, about the cursor.\n"
+    "B:-Right stick left / right: turn the paper. Press it: the whole page again, upright.\n"
+    "T:-Two fingers: move, zoom and turn the paper, all at once.\n"
+    "T:-Nearly upright snaps to upright when you lift the fingers.\n"
+    "#Undo and redo\n"
+    "B:-The two arrows in the lower corners, tapped with the pen: undo left, redo right.\n"
+    "T:-The U and R keys on the bar.\n"
+    "-There is no save button: everything is kept as you draw it.\n";
+
+static const char HELP_PEN[] =
+    "#Brushes\n"
+    "The top row of the colour menu holds the tips. Tap one and the pen draws with it.\n"
+    "-Round: the same width in every direction.\n"
+    "-Flat nib: wide across and thin along its edge, like a calligraphy pen.\n"
+    "-Rake: five fine lines side by side.\n"
+    "-Dots: scatters dots along the way of the pen.\n"
+    "#Size and opacity\n"
+    "The two numbers at the top are the width in mm on the paper, and the opacity in percent.\n"
+    "B:-D-pad up / down: size, 0.1 to 20 mm.\n"
+    "B:-D-pad left / right: opacity, 10 to 100 %.\n"
+    "T:-The two number keys on the bar: each tap goes to the next size, the next opacity.\n"
+    "-See-through ink builds up where strokes cross.\n"
+    "#Variants\n"
+    "B:L2 goes to the next way of drawing. The icon at the top shows which one is on.\n"
+    "T:The V key goes to the next way of drawing. The icon at the top shows which one is on.\n"
+    "-Pressure: press harder, the line gets wider.\n"
+    "-Fineliner: one even width.\n"
+    "-Then both again, corrected: the jitter of the hand is smoothed out.\n"
+    "-Flat nib and rake first step through three angles: level, slanted, upright.\n"
+    "#Straight line and curve\n"
+    "-Draw a stroke and keep the pen down.\n"
+    "-Hold it still for half a second: the stroke becomes a straight line. Move the pen to aim it.\n"
+    "-Hold still once more: the line becomes a curve, and the pen pulls its middle.\n"
+    "-Lift the pen: done.\n"
+    "With pressure on, the line keeps how hard you pressed at the start, in the middle and at the end. A dot that is held stays a dot.\n"
+    "#The other tools\n"
+    "B:-L1: eraser. X: lasso fill. Y: select and transform.\n"
+    "T:-Brush key: eraser. The two keys below V: lasso fill, select and transform.\n"
+    "-Each has its own help: switch to it and open this window again.\n";
+
+static const char HELP_ERASER[] =
+    "#Two erasers\n"
+    "B:L2 switches between them.\n"
+    "T:The V key switches between them.\n"
+    "-Rub: takes away exactly what it touches and cuts lines where it crosses them. Press lightly for a fine eraser, hard for a wide one.\n"
+    "-Whole strokes: every stroke the pen touches is removed completely.\n"
+    "#Good to know\n"
+    "-The eraser has one size on the screen, not on the paper. Zoom in to erase a detail, zoom out to clear an area.\n"
+    "-It only works on the layer you are on. Ink on other layers is safe.\n"
+    "-Every rub is one step for undo.\n"
+    "B:-L1 goes back to the pen.\n"
+    "T:-The brush key goes back to the pen.\n";
+
+static const char HELP_LASSO[] =
+    "#Lasso fill\n"
+    "Draw an outline, and it is filled with the colour, opacity and tone the pen has.\n"
+    "-Drag the pen for a freehand piece.\n"
+    "-Lift it and put it down somewhere else for a straight edge to that spot.\n"
+    "-Mix both as you like. The outline stays open until the pen comes back to where it began. Then it closes and fills.\n"
+    "-Undo takes back the last piece of an open outline.\n"
+    "B:-X switches the lasso off again.\n"
+    "T:-The fill key switches the lasso off again.\n";
+
+static const char HELP_SELECT[] =
+    "#Select\n"
+    "Draw an outline round what you want, as with the lasso fill: drag for freehand, lift and tap for straight edges, come back to the start to close it.\n"
+    "-The ink is cut at the outline. What is inside gets a frame.\n"
+    "-Only the layer you are on is cut.\n"
+    "B:-Y switches the tool off again.\n"
+    "T:-The select key switches the tool off again.\n";
+
+static const char HELP_TRANSFORM[] =
+    "#The frame\n"
+    "-Drag inside it: move.\n"
+    "-Drag a corner or an edge: scale.\n"
+    "-Drag the round knob above it: turn.\n"
+    "#The buttons under the picture\n"
+    "-The first one names the way of working and steps to the next: SCALE, DISTORT, MESH.\n"
+    "-Distort: every corner moves on its own.\n"
+    "-Mesh: sixteen dots. Drag one and the drawing bends with it. The bend stays when you go back to scale.\n"
+    "-FLIP H and FLIP V mirror the selection.\n"
+    "-APPLY keeps it, CANCEL puts everything back as it was.\n"
+    "B:-On the buttons: A apply, B cancel, L2 the next way of working.\n"
+    "#Good to know\n"
+    "-A straight line made of two points stays straight in a mesh; only its ends move.\n";
+
+static const char HELP_COLOURS[] =
+    "#The colour menu\n"
+    "From top to bottom: brushes, colours, colours of your own, tones.\n"
+    "-Tap a brush, a colour or a tone, and the pen uses it.\n"
+    "-A tone replaces solid ink: dots in several densities, dots that fade, hatching, and patterns.\n"
+    "-Colour and tone go together: a tone is drawn in the chosen colour.\n"
+    "B:-The menu stays open until you press its button again, or B.\n"
+    "T:-Tap beside the menu to close it.\n"
+    "#Mixing a colour\n"
+    "The mixer button in the row of brushes opens a small pad.\n"
+    "-Paint: dab the chosen colour on the pad.\n"
+    "-Smear: push the paint into each other. It mixes like real paint: yellow and blue give green.\n"
+    "-Take up: pick a colour from the pad. The field below shows it large.\n"
+    "-Add it to the swatches and it stays in the menu, in the row of your own colours.\n"
+    "-Wipe cleans the pad.\n";
+
+static const char HELP_COLOURS_OBJ[] =
+    "#Fill and outline\n"
+    "This is the chooser for the letters of a text or a sound word.\n"
+    "-Tap a colour or a tone for the part you opened it for: the fill or the outline.\n"
+    "-The outline's width is a row of its own in the layer's settings.\n";
+
+static const char HELP_LAYERS[] =
+    "#The stack\n"
+    "The page is a stack of layers over the paper.\n"
+    "-Tap a layer: it becomes the active one. The pen works on that layer only.\n"
+    "-The square at the right end of a row shows or hides the layer.\n"
+    "-The slider in a row fades the whole layer.\n"
+    "#The keys in the menu\n"
+    "-Name, delete (tap twice), up, down, and merge.\n"
+    "-Merge puts an ink layer into the ink layer below it (tap twice). This cannot be undone.\n"
+    "-The row of buttons adds a layer: ink, panels, bubble, text, sound, effect, helper, 3D helper.\n"
+    "-With an ink layer active there is a button to clear it (tap twice): the ink goes, the layer stays.\n"
+    "#Ink and special layers\n"
+    "-Ink layers are drawn on. There can be six.\n"
+    "-A special layer holds one object, such as a bubble. Its settings appear below the list: tap a row to step to its next value.\n"
+    "-The last row of the settings turns the object into ink (tap twice). After that it can be erased and transformed like a drawing, but no longer edited.\n"
+    "-All layers together: up to 48.\n"
+    "B:-Buttons work too: A work on it, Y name, X delete, L1 show / hide, L2 opacity, R1 / R2 up / down, B close.\n"
+    "T:-Tap beside the menu to close it.\n";
+
+static const char HELP_PANELS[] =
+    "#Masking tape\n"
+    "Panels are made the way they are on paper: with tape. The tape covers the drawing below it, and what stays open are your panels, with a border.\n"
+    "-Drag the pen across the page: a new strip of tape. Nearly level or upright ones are made exactly so.\n"
+    "-Tap a strip to choose it. Drag its ends to move them.\n"
+    "-The layer starts with tape along the four edges: the page margins.\n"
+    "B:-D-pad up / down: the tape wider or narrower. The number at the top is its width in mm.\n"
+    "T:-The two keys on the bar: the tape wider or narrower. The number at the top is its width in mm.\n"
+    "#In the layers menu\n"
+    "-Outline width and line style of the border.\n"
+    "-Width of the chosen tape, or of the next ones.\n"
+    "-Remove the chosen tape.\n"
+    "-Add an oval frame or a frame with round corners, and size it with its handles.\n"
+    "-Start again with the margins only.\n"
+    "#Good to know\n"
+    "-Put the panels layer above the ink it should cover, and below bubbles that may stick out of a panel.\n";
+
+static const char HELP_BUBBLE[] =
+    "#The handles\n"
+    "-Blue squares: move the bubble, and size it at the corners.\n"
+    "-Blue dots at the tail: where it points, and how wide it is.\n"
+    "-Orange: where the text sits inside, and its angle.\n"
+    "#The words\n"
+    "B:-A opens the keyboard. Text can have several lines.\n"
+    "T:-The pencil key opens the keyboard. Text can have several lines.\n"
+    "#In the layers menu\n"
+    "-Shape: round, boxed, spiky or cloud.\n"
+    "-Colours: three looks, in white and black.\n"
+    "-Line width, solid or dashed (a whisper).\n"
+    "-Tail: pointed, or small bubbles (a thought).\n"
+    "-Text size and font.\n";
+
+static const char HELP_TEXT[] =
+    "#The handles\n"
+    "-Drag the text to move it.\n"
+    "-The corners set how wide the lines run before they break.\n"
+    "-The orange knob turns it.\n"
+    "#The words\n"
+    "B:-A opens the keyboard.\n"
+    "T:-The pencil key opens the keyboard.\n"
+    "#In the layers menu\n"
+    "-Text size and font.\n"
+    "-Fill and outline: each opens the chooser of colours and tones.\n"
+    "-Outline width, or none.\n"
+    "-Align: centre, left, right or block, for longer text.\n";
+
+static const char HELP_SOUND[] =
+    "#Every letter on its own\n"
+    "A sound word is not a line of type.\n"
+    "-Drag a letter: it moves alone.\n"
+    "-Each letter has a knob: drag it for the letter's size and angle.\n"
+    "-The orange knob turns the whole word.\n"
+    "#The words\n"
+    "B:-A opens the keyboard.\n"
+    "T:-The pencil key opens the keyboard.\n"
+    "#In the layers menu\n"
+    "-Text size and font.\n"
+    "-Fill and outline in any colour or tone, and the outline's width.\n"
+    "-Letters back in line: every letter returns to its place.\n";
+
+static const char HELP_EFFECT[] =
+    "#The handles\n"
+    "-Drag the box to move the effect, its corners to size it.\n"
+    "-The knob is the centre the lines point to. With speed lines it sets their direction.\n"
+    "#In the layers menu\n"
+    "-Kind: focus lines, speed lines or a burst.\n"
+    "-How many lines, how wide.\n"
+    "-Open middle: how much room is left free in the centre.\n"
+    "-Black or white lines.\n"
+    "#Good to know\n"
+    "-To rub out part of an effect, turn it into ink first: the last row of its settings.\n";
+
+static const char HELP_GUIDE[] =
+    "#Lines to draw along\n"
+    "A helper is not part of the drawing. Draw on an ink layer while it shows.\n"
+    "-Drag the vanishing points. They may lie off the page.\n"
+    "#In the layers menu\n"
+    "-Kind: one, two or three point perspective, spheric, a grid in mm, isometric.\n"
+    "-Number of lines, or the size of the squares.\n"
+    "-Line width and colour.\n"
+    "#Good to know\n"
+    "-A helper that is shown is exported too. Hide it in the layers menu before you export.\n";
+
+static const char HELP_3D[] =
+    "#A rough scene to trace\n"
+    "Build a room from simple bodies, pick the shot, then draw over it on an ink layer.\n"
+    "-Every body has a dot. Tap it to choose that body.\n"
+    "-The chosen one gets handles for its size, and a black grip that turns it, always as seen from the camera.\n"
+    "-Drag the dot to move the body.\n"
+    "#The camera\n"
+    "-The buttons under the picture move it: left, right, up, down, forward, back, tilt.\n"
+    "B:-D-pad: the views to build in, from the top, the front and the left, without perspective. One more press: back to the camera.\n"
+    "T:-The four view keys on the bar: from the top, the front, the left, and back to the camera.\n"
+    "#In the layers menu\n"
+    "-Camera: perspective, isometric or spheric, and its focus.\n"
+    "-Add a floor, cube, cylinder, ball, figure or 3D text.\n"
+    "-Duplicate or remove the chosen body.\n"
+    "-Solid or all lines, and the colour.\n"
+    "#Good to know\n"
+    "-A helper that is shown is exported too. Hide it before you export.\n";
+
+static const char HELP_HIDDEN[] =
+    "#This layer is hidden\n"
+    "Nothing can be drawn on a hidden layer. Open the layers menu and tap the square at the right end of its row to show it again.\n";
+
+static const char HELP_BOOKS[] =
+    "#Books\n"
+    "Every row is a book, with its first pages.\n"
+    "-Tap a book to open it.\n"
+    "-The last row makes a new book.\n"
+    "B:-A open or add. Y the title. X delete: press it twice.\n"
+    "B:-R1 export. MENU quits.\n"
+    "T:-The keys on the bar: delete (tap twice), title, export.\n"
+    "-Nothing needs saving. Quit whenever you like.\n";
+
+static const char HELP_PAGES[] =
+    "#Pages\n"
+    "The pages lie in pairs, as in an open book.\n"
+    "-Tap a page to open it.\n"
+    "-The last place adds a page.\n"
+    "B:-A open or add. X delete: press it twice. B back to the books.\n"
+    "B:-Y picks a page up: move it with the arrows, put it down with A or Y.\n"
+    "B:-L1 the book's settings. R1 export.\n"
+    "T:-The keys on the bar: delete (tap twice), move a page, settings, export.\n"
+    "#Export\n"
+    "-With a page chosen, that page is exported. With the place for a new page chosen, the whole book.\n";
+
+static const char HELP_SETTINGS[] =
+    "#Paper\n"
+    "-The paper of the book: A5, B5, A4, B4, A3 or square, portrait or landscape. Every page gets it.\n"
+    "-The last two rows give the chosen page a paper of its own.\n"
+    "-Changing the paper keeps the drawing. It stays where it is, measured from the top left corner.\n"
+    "-There is no resolution to choose: the drawing is made of lines, not pixels.\n"
+    "#Page numbers\n"
+    "-On or off, where on the page, the number of the first page, and the size.\n"
+    "-They are put on every page of the book, and exported with it.\n"
+    "#Changing a row\n"
+    "B:-Up / down choose, left / right change, B done.\n"
+    "-With the pen: tap a row to choose it, tap it again to change it.\n";
+
+static const char HELP_EXPORT[] =
+    "#Three kinds\n"
+    "-PDF: lines stay lines. It prints sharp at any size.\n"
+    "-Mini manga: eight pages on one sheet, with hairlines for the cut and the folds. Print, cut, fold: a booklet.\n"
+    "-PNG: one picture per page at 300 dots per inch, for posting or for another program.\n"
+    "#Where it goes\n"
+    "B:-To the folder MangaDraw in your Google Drive. The first time, a QR code connects the Brick through your phone.\n"
+    "B:-Nothing stays on the Brick.\n"
+    "T:-Android asks where to: save it, send it, or open it with another app.\n"
+    "#Good to know\n"
+    "-Hidden layers are not exported, shown helpers are.\n"
+    "-Tap a row, or tap beside the window to leave.\n";
+
+static float help_scroll, help_max;
+static const char *help_title = "";
+static char help_txt[9000];
+#define HELP_LINES 320
+static struct { char s[160]; char kind; } help_ln[HELP_LINES]; /* kind: 0 text, 1 heading, 2 the first line of a point, 3 its other lines */
+static int help_n, help_w_made, help_h_all;
+
+static void help_dirty(void) { need_present = 1; ui_dirty = 1; }
+
+/* is there something to explain? */
+static int help_can(void) { return mode == MODE_LIBRARY || mode == MODE_BOOK || mode == MODE_DRAW; }
+
+static SDL_Rect help_icon_rect(void)
+{
+    int n = (int)(ICON_N * hud_k);
+    SDL_Rect q = { W - 10 - n, 10, n, n };
+    return q;
+}
+static SDL_Rect help_rect(void)
+{
+    int w = W - 40 > 860 ? 860 : W - 40, h = H - 40;
+    SDL_Rect q = { (W - w) / 2, 20, w, h };
+    return q;
+}
+static SDL_Rect help_close_rect(void)
+{
+    SDL_Rect w = help_rect(), q = { w.x + w.w - 58, w.y + 14, 44, 44 };
+    return q;
+}
+
+/* a piece of text is added, without the lines that are for the other device */
+static void help_add(const char *s)
+{
+    size_t n = strlen(help_txt);
+    while (*s) {
+        const char *e = strchr(s, '\n');
+        size_t len = e ? (size_t)(e - s) : strlen(s);
+        int skip = (s[0] == 'B' && s[1] == ':' && bar_w) || (s[0] == 'T' && s[1] == ':' && !bar_w);
+        if ((s[0] == 'B' || s[0] == 'T') && s[1] == ':') { s += 2; len -= 2; }
+        if (!skip && n + len + 2 < sizeof(help_txt)) { memcpy(help_txt + n, s, len); n += len; help_txt[n++] = '\n'; help_txt[n] = 0; }
+        s += len;
+        if (*s == '\n') s++;
+    }
+}
+
+/* what is in use right now, and the text for it */
+static void help_make(void)
+{
+    help_txt[0] = 0;
+    help_w_made = 0;
+    if (mode == MODE_LIBRARY) {
+        if (ex_open) { help_title = "Export"; help_add(HELP_EXPORT); }
+        else { help_title = "Your books"; help_add(HELP_BOOKS); }
+        return;
+    }
+    if (mode == MODE_BOOK) {
+        if (ex_open) { help_title = "Export"; help_add(HELP_EXPORT); }
+        else if (pn_open) { help_title = "Book settings"; help_add(HELP_SETTINGS); }
+        else { help_title = "The pages of a book"; help_add(HELP_PAGES); }
+        return;
+    }
+    int t = lay_type[lay_active];
+    if (panel_open) {
+        help_title = "Colours and tones";
+        if (panel_obj) help_add(HELP_COLOURS_OBJ);
+        help_add(HELP_COLOURS);
+        return;
+    }
+    if (lpanel_open) { help_title = "Layers"; help_add(HELP_LAYERS); return; }
+    if (sel_active) { help_title = "Transform"; help_add(HELP_TRANSFORM); help_add(HELP_VIEW); return; }
+    if (!lay_vis[lay_active]) { help_title = "Hidden layer"; help_add(HELP_HIDDEN); return; }
+    switch (t) {
+    case OT_PANELS: help_title = "Panels"; help_add(HELP_PANELS); break;
+    case OT_BUBBLE: help_title = "Speech bubble"; help_add(HELP_BUBBLE); break;
+    case OT_TEXT:   help_title = "Text"; help_add(HELP_TEXT); break;
+    case OT_SOUND:  help_title = "Sound word"; help_add(HELP_SOUND); break;
+    case OT_EFFECT: help_title = "Effect"; help_add(HELP_EFFECT); break;
+    case OT_GUIDE:  help_title = "Perspective helper"; help_add(HELP_GUIDE); break;
+    case OT_3D:     help_title = "3D helper"; help_add(HELP_3D); break;
+    default:
+        if (tool_select) { help_title = "Select"; help_add(HELP_SELECT); }
+        else if (tool_lasso) { help_title = "Lasso fill"; help_add(HELP_LASSO); }
+        else if (tool_erase) { help_title = "Eraser"; help_add(HELP_ERASER); }
+        else { help_title = "The pen"; help_add(HELP_PEN); }
+    }
+    if (t) help_add("#Every special layer\n-Like any layer it can be named, moved, faded, hidden and deleted in the layers menu.\n"
+                    "-The pen does not draw here. Choose an ink layer to draw.\n");
+    help_add(HELP_VIEW);
+}
+
+#define HELP_LH 30  /* a line of text */
+#define HELP_HH 52  /* a heading, with the room above it */
+
+/* the text is broken into lines that fit a window this wide */
+static void help_wrap(int ww)
+{
+    const char *s = help_txt;
+    help_n = 0;
+    help_h_all = 0;
+    while (*s && help_n < HELP_LINES) {
+        const char *e = strchr(s, '\n');
+        size_t len = e ? (size_t)(e - s) : strlen(s);
+        int kind = 0, room = ww;
+        if (*s == '#') { kind = 1; s++; len--; }
+        else if (*s == '-') { kind = 2; s++; len--; room = ww - 26; }
+        size_t at = 0;
+        while (at < len && help_n < HELP_LINES) {
+            char line[160];
+            size_t take = 0, last = 0;
+            /* as many words as fit */
+            while (at + take < len && take < sizeof(line) - 1) {
+                size_t w = take;
+                while (at + w < len && s[at + w] != ' ' && w < sizeof(line) - 1) w++;
+                memcpy(line, s + at, w);
+                line[w] = 0;
+                if (text_w(font_small, line) > room && last > 0) break;
+                last = w;
+                take = w;
+                while (at + take < len && s[at + take] == ' ') take++;
+                if (at + w >= len) break;
+            }
+            if (last == 0) last = take = len - at;
+            memcpy(help_ln[help_n].s, s + at, last);
+            help_ln[help_n].s[last] = 0;
+            help_ln[help_n].kind = (char)kind;
+            help_h_all += kind == 1 ? HELP_HH : HELP_LH;
+            help_n++;
+            if (kind == 2) kind = 3;
+            at += take > last ? take : last;
+        }
+        s += len;
+        if (*s == '\n') s++;
+    }
+    help_w_made = ww;
+}
+
+static void help_clamp(void)
+{
+    SDL_Rect w = help_rect();
+    help_max = help_h_all - (w.h - 76 - 44);
+    if (help_max < 0) help_max = 0;
+    if (help_scroll > help_max) help_scroll = help_max;
+    if (help_scroll < 0) help_scroll = 0;
+}
+
+static void help_show(void)
+{
+    stroke_finish();
+    help_make();
+    help_scroll = 0;
+    help_open = 1;
+    help_dirty();
+}
+static void help_close(void) { help_open = 0; help_dirty(); if (mode == MODE_DRAW) startup_frames = 3; }
+
+/* the question mark, and the window when it is open; drawn over everything else */
+static void help_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 }, orange = { 255, 140, 0, 255 }, dark = { 20, 20, 20, 255 };
+    if (!help_can()) { help_open = 0; return; }
+    SDL_Rect q = help_icon_rect();
+    int rad = (int)(11 * hud_k);
+    TTF_Font *f = hud_k < 1 ? font_small : font_big;
+    int was = f ? TTF_GetFontStyle(f) : 0;
+    if (help_open) {
+        SDL_Rect w = help_rect(), c = help_close_rect();
+        int tx = w.x + 34, ww = w.w - 34 - 46, top = w.y + 76, bot = w.y + w.h - 44;
+        if (help_w_made != ww) help_wrap(ww);
+        help_clamp();
+        rbox(w.x - 3, w.y - 3, w.w + 6, w.h + 6, 21, 90, 90, 90);
+        rbox(w.x, w.y, w.w, w.h, 18, 0, 0, 0);
+        text(font_big, help_title, tx, w.y + 18, 0, white);
+        rbox(c.x, c.y, c.w, c.h, 10, 235, 235, 235);
+        for (int i = -9; i <= 9; i++) { /* the cross that closes it */
+            box(c.x + c.w / 2 + i - 1, c.y + c.h / 2 + i - 1, 3, 3, 0, 0, 0);
+            box(c.x + c.w / 2 + i - 1, c.y + c.h / 2 - i - 1, 3, 3, 0, 0, 0);
+        }
+        box(w.x + 20, top - 8, w.w - 40, 2, 70, 70, 70);
+        SDL_Rect clip = { w.x, top, w.w, bot - top };
+        SDL_RenderSetClipRect(ren, &clip);
+        int y = top - (int)help_scroll;
+        for (int i = 0; i < help_n; i++) {
+            int kind = help_ln[i].kind, h = kind == 1 ? HELP_HH : HELP_LH;
+            if (y + h > top - 4 && y < bot + 4) {
+                if (kind == 1) {
+                    if (f) TTF_SetFontStyle(font_small, TTF_STYLE_BOLD);
+                    text(font_small, help_ln[i].s, tx, y + HELP_HH - HELP_LH, 0, orange);
+                    if (f) TTF_SetFontStyle(font_small, TTF_STYLE_NORMAL);
+                } else {
+                    if (kind == 2) rbox(tx + 4, y + 11, 8, 8, 2, 255, 140, 0);
+                    text(font_small, help_ln[i].s, tx + (kind >= 2 ? 26 : 0), y, 0, white);
+                }
+            }
+            y += h;
+        }
+        SDL_RenderSetClipRect(ren, NULL);
+        box(w.x + 20, bot + 4, w.w - 40, 2, 70, 70, 70);
+        if (help_max > 0) { /* where in the text the window is */
+            int th = bot - top, bh = th * th / (help_h_all > th ? help_h_all : th);
+            if (bh < 30) bh = 30;
+            box(w.x + w.w - 22, top + (int)((th - bh) * help_scroll / help_max), 6, bh, 255, 140, 0);
+        }
+        text(font_small, help_max <= 0 ? (bar_w ? "Tap beside the window to close" : "B close")
+                         : bar_w ? "Drag to read on      tap beside the window to close" : "Drag, D-pad or left stick to read on      B close",
+             w.x + w.w / 2, bot + 9, 1, grey);
+    }
+    /* the question mark: lit while the window is open */
+    rbox(q.x, q.y, q.w, q.h, rad, 0, 0, 0);
+    if (help_open) rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, rad - 2, 255, 140, 0);
+    else rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, rad - 2, 255, 255, 255);
+    if (f) {
+        TTF_SetFontStyle(f, TTF_STYLE_BOLD);
+        text(f, "?", q.x + q.w / 2, q.y + q.h / 2 - (hud_k < 1 ? 15 : 22), 1, dark);
+        TTF_SetFontStyle(f, was);
+    }
+}
+
+/* the pen (or a finger, as the pen): opens the window, scrolls it, closes it. Returns 1 if the pen was used up here */
+static int help_pen(void)
+{
+    static int was, eat, drag;
+    static float ly;
+    int fresh = pen.touching && !was;
+    was = pen.touching;
+    if (eat) { if (!pen.touching) eat = 0; return 1; } /* the tap that opened or closed it does nothing else */
+    if (!help_can()) return 0;
+    SDL_Rect q = help_icon_rect();
+    int on_icon = pen.sx >= q.x - 8 && pen.sx < q.x + q.w + 8 && pen.sy >= q.y - 8 && pen.sy < q.y + q.h + 8;
+    if (!help_open) {
+        if (!fresh || !on_icon || cur) return 0;
+        help_show();
+        eat = 1;
+        return 1;
+    }
+    if (fresh) {
+        SDL_Rect w = help_rect(), c = help_close_rect();
+        int out = pen.sx < w.x || pen.sx >= w.x + w.w || pen.sy < w.y || pen.sy >= w.y + w.h;
+        int on_c = pen.sx >= c.x - 8 && pen.sx < c.x + c.w + 8 && pen.sy >= c.y - 8 && pen.sy < c.y + c.h + 8;
+        if (out || on_c || on_icon) { help_close(); eat = 1; drag = 0; return 1; }
+        drag = 1;
+        ly = pen.sy;
+    } else if (pen.touching && drag) {
+        if (pen.sy != ly) { help_scroll -= pen.sy - ly; ly = pen.sy; help_clamp(); help_dirty(); }
+    } else drag = 0;
+    return 1;
+}
+
+/* a button while the window is open */
+static void help_button(int b)
+{
+    if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) help_scroll -= 3 * HELP_LH;
+    else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) help_scroll += 3 * HELP_LH;
+    else if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) return;
+    else { help_close(); return; }
+    help_clamp();
+    help_dirty();
+}
+
+/* the left stick scrolls the window; returns 1 if it moved */
+static int help_stick(float dt)
+{
+    float ly = axis(SDL_CONTROLLER_AXIS_LEFTY, 1), before = help_scroll;
+    if (ly == 0) return 0;
+    help_scroll += ly * fabsf(ly) * 900.0f * dt;
+    help_clamp();
+    if (help_scroll != before) help_dirty();
+    return help_scroll != before;
+}
+
 static void present(void)
 {
+    help_draw();
     if (bar_w) bar_draw(); /* a tablet: the bar of buttons, beside everything else */
     if (shot_pending && shot_prefix) {
         char name[600];
@@ -11054,6 +11625,7 @@ static int stick_nav(void)
     static Uint32 next;
     static const int dirs[4] = { SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT,
                                  SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN };
+    if (help_open) return help_stick(0.016f);
     float lx = axis(SDL_CONTROLLER_AXIS_LEFTX, 0), ly = axis(SDL_CONTROLLER_AXIS_LEFTY, 1);
     int dir = -1;
     /* pushed more than half way, and let go below a third, so that it does not flutter at the edge */
@@ -11084,6 +11656,7 @@ static int physical_button(int b)
 static void button(int b)
 {
     if (b == SDL_CONTROLLER_BUTTON_GUIDE) { quit_flag = 1; return; } /* MENU leaves the program */
+    if (help_open) { help_button(b); return; }
     if (mode == MODE_DRAW && sel_active) { /* a selection is being transformed */
         if (b == SDL_CONTROLLER_BUTTON_A) sel_commit();
         else if (b == SDL_CONTROLLER_BUTTON_B) sel_cancel();
@@ -11350,6 +11923,7 @@ static int bar_hit(float x, float y)
 
 static void bar_press(int slot)
 {
+    if (help_open) { help_close(); return; } /* a key of the bar closes the help window and does nothing else */
     bar_down = slot;
     bar_next = SDL_GetTicks() + 380;
     if (slot == BAR_SLOTS) { /* to the other side */
@@ -11453,16 +12027,18 @@ static void bar_draw(void)
             else text(font_small, name[k], cx, cy - 14, 1, down ? (SDL_Color){ 0, 0, 0, 255 } : white);
             continue;
         }
-        /* an icon as at the top of the Brick's screen, a little smaller so that fourteen fit one above the other */
-        float sc = (float)q.h / ICON_N;
+        /* an icon as at the top of the Brick's screen, as large as its place on the bar allows: fourteen must fit one above
+           the other, and on a tall, narrow screen (a phone held upright) it may not be wider than the bar */
+        int side = q.h < q.w ? q.h : q.w, top = q.y + (q.h - side) / 2;
+        float sc = (float)side / ICON_N;
         int on = (k == BK_FILL && tool_lasso) || (k == BK_SELECT && tool_select) || (k == BK_PAGE && overview) ||
                  (k == BK_COLOR && panel_open) || (k == BK_LAYERS && lpanel_open) ||
                  (view >= 0 && k == (view == 1 ? BK_UP : view == 2 ? BK_DOWN : view == 3 ? BK_LEFT : BK_RIGHT)) ||
                  (lists && mode != MODE_DRAW && ((k == BK_Y && moving) || (k == BK_R1 && ex_open) || (k == BK_L1 && pn_open)));
         int pw = (int)(ICON_N * sc);
-        if (down || on) rbox(cx - pw / 2 - 3, q.y - 3, pw + 6, q.h + 6, 12, 255, 140, 0);
+        if (down || on) rbox(cx - pw / 2 - 3, top - 3, pw + 6, side + 6, 12, 255, 140, 0);
         SDL_RenderSetScale(ren, PS * sc, PS * sc);
-        int ix = (int)lroundf((cx - ICON_N * sc * 0.5f) / sc), iy = (int)lroundf(q.y / sc);
+        int ix = (int)lroundf((cx - ICON_N * sc * 0.5f) / sc), iy = (int)lroundf(top / sc);
         SDL_Rect iq = { ix, iy, ICON_N, ICON_N };
         char label[16];
         num_y = iy;
@@ -11582,7 +12158,11 @@ static void stylus(int what, float px, float py, float p)
 static int finger_taps(float x, float y)
 {
     if (stylus_near) return 0;
-    if (mode != MODE_DRAW || panel_open || lpanel_open) return 1;
+    if (mode != MODE_DRAW || panel_open || lpanel_open || help_open) return 1;
+    {   /* the question mark */
+        int n = (int)(ICON_N * hud_k);
+        if (x >= W - 18 - n && y < 18 + n) return 1;
+    }
     if (overview) return 0;
     for (int k = 0; k < SEL_BUTTONS && sel_active; k++) { /* the buttons under a selection */
         SDL_Rect q = sel_brect(k);
@@ -11615,7 +12195,7 @@ static void finger(const SDL_Event *e)
         n++;
         if (n == 2) {
             if (tapping) { tapping = 0; pen_at(fx[0], fy[0], 0, 0, 0); }
-            moving_view = mode == MODE_DRAW && !panel_open && !lpanel_open && !overview && !pen.touching && !cur;
+            moving_view = mode == MODE_DRAW && !panel_open && !lpanel_open && !overview && !pen.touching && !cur && !help_open;
         } else if (finger_taps(x, y)) {
             tapping = 1;
             pen_at(x, y, 0.6f, 1, 1);
@@ -11652,7 +12232,7 @@ static void finger(const SDL_Event *e)
         }
         fx[i] = x; fy[i] = y;
         if (tapping && i == 0) {
-            if (mode == MODE_DRAW && !panel_open && !lpanel_open) { tapping = 0; pen_at(x, y, 0, 0, 0); } /* the panel it tapped has closed */
+            if (mode == MODE_DRAW && !panel_open && !lpanel_open && !help_open) { tapping = 0; pen_at(x, y, 0, 0, 0); } /* the panel it tapped has closed */
             else pen_at(x, y, 0.6f, 1, 1);
         }
         return;
@@ -11781,6 +12361,14 @@ static void script_step(void)
     case '1': case '2': case '3': case '4': if (mode == MODE_DRAW) layer_new(c - '0'); break; /* a new object layer */
     case 'g': if (mode == MODE_DRAW) layer_new(OT_GUIDE); break;
     case '+': if (mode == MODE_DRAW) layer_new(OT_INK); break; /* a new layer to draw on */
+    case '?': /* the pen taps the question mark: the help window opens, or closes */
+        pen.sx = W - 20; pen.sy = 20;
+        pen.touching = pen.in_range = 1; pen_sample();
+        pen.touching = 0; pen_sample();
+        break;
+    case '/': /* the D-pad reads on in the help window */
+        if (help_open) for (int i = 0; i < 4; i++) button(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        break;
     case ';': /* the pen taps a button under a selection on the Brick, numbered by the next digit */
         if (script[script_pos] && mode == MODE_DRAW && sel_active) {
             SDL_Rect q = sel_brect(script[script_pos++] - '0');
