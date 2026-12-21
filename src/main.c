@@ -64,6 +64,11 @@ typedef struct {
     float tone_pitch;   /* ink line: 0 = solid ink; otherwise a halftone, dots this many mm apart ... */
     float tone_density; /* ... covering this share of the area (0..1) */
     int fill;           /* 1 = a filled shape: the points are its outline (lasso fill) */
+    int grad;           /* a filled shape: 0 = of one colour; 1 = a blend along a line, 2 = a blend from a centre
+                           outwards. It runs from colour and opacity, at gx0 gy0, to color2 and opacity2, at gx1 gy1 */
+    float gx0, gy0, gx1, gy1; /* in mm on the page */
+    uint32_t color2;
+    float opacity2;
     int brush;          /* ink line: the brush it was drawn with (0 = the round pen) */
     float *clip;        /* cut-outs, or NULL: the stroke shows only where all of them allow it. One after the other,
                            each as: 1 if it shows outside the shape (0: inside), the number of its corners, then
@@ -75,7 +80,9 @@ typedef struct {
 } Stroke;
 /* the brushes: the round pen, three flat nibs (held upright, level, and slanted like a calligraphy pen), a brush
    that leaves scattered dots, and a rake of five fine points */
-enum { BR_ROUND, BR_UPRIGHT, BR_LEVEL, BR_SLANT, BR_DOTS, BR_RAKE, BR_RAKE_LEVEL, BR_RAKE_UPRIGHT, BRUSHES }; /* BR_RAKE is the slanted one */
+enum { BR_ROUND, BR_UPRIGHT, BR_LEVEL, BR_SLANT, BR_DOTS, BR_RAKE, BR_RAKE_LEVEL, BR_RAKE_UPRIGHT, /* BR_RAKE is the slanted one */
+       BR_PENCIL, /* a pencil: its line keeps its width; pressing harder makes it more opaque */
+       BRUSHES };
 
 static Stroke *strokes;
 static int nstrokes, capstrokes;
@@ -294,6 +301,8 @@ static int layer_exists(int id)
                                    (0 = solid ink) and its density added after the layer */
 #define REC_STROKE3 0xFFFFFFF3u /* as REC_STROKE2, with the brush added after the tone; written for lines drawn
                                    with another brush than the round pen */
+#define REC_GRAD   0xFFFFFFF0u /* the blend of the filled shape that follows: its kind (1 along a line, 2 from a centre),
+                                  the colour and the opacity it ends in, then where it starts and ends (x, y, x, y in mm) */
 #define REC_GROUP  0xFFFFFFF1u /* the group of the stroke that follows (layers merged into one): its number */
 #define REC_CLIP   0xFFFFFFF2u /* the cut-outs of the stroke that follows: how many numbers, then the numbers */
 #define REC_LAYERS 0xFFFFFFFAu /* the layers: how many, then number + shown for each from bottom to top, then
@@ -394,6 +403,10 @@ static void page_load(int book, int page)
     long pclip_at = 0;
     int pgrp = 0;            /* the group read, waiting for its stroke */
     long pgrp_at = 0;
+    int pgrad = 0;           /* the blend read, waiting for its filled shape */
+    uint32_t pgrad_c = 0;
+    float pgrad_v[5] = { 0 };
+    long pgrad_at = 0;
     if (fread(magic, 1, 4, f) == 4 && memcmp(magic, "MDP1", 4) == 0) {
         good = 4;
         for (;;) {
@@ -405,6 +418,17 @@ static void page_load(int book, int page)
                 if (fread(&g, 4, 1, f) != 1 || g < 1 || g > 255) break;
                 pgrp = (int)g;
                 pgrp_at = rec_start;
+                continue;
+            }
+            if (n == REC_GRAD) { /* belongs to the filled shape that comes next */
+                uint32_t h[2];
+                if (fread(h, 4, 2, f) != 2 || fread(pgrad_v, 4, 5, f) != 5) break;
+                pgrad = (h[0] == 1 || h[0] == 2) ? (int)h[0] : 0;
+                for (int k = 0; k < 5; k++)
+                    if (!isfinite(pgrad_v[k])) pgrad = 0;
+                pgrad_v[0] = pgrad_v[0] < 0 ? 0 : pgrad_v[0] > 1 ? 1 : pgrad_v[0];
+                pgrad_c = h[1] & 0xffffff;
+                pgrad_at = rec_start;
                 continue;
             }
             if (n == REC_CLIP) { /* belongs to the stroke that comes next; without it, it counts for nothing */
@@ -575,6 +599,16 @@ static void page_load(int book, int page)
             s->opacity = opacity;
             s->layer = (int)layer_no;
             s->file_off = rec_start;
+            if (pgrad) { /* it is written after the cut-outs */
+                if (fill) {
+                    s->grad = pgrad;
+                    s->color2 = pgrad_c;
+                    s->opacity2 = pgrad_v[0];
+                    s->gx0 = pgrad_v[1]; s->gy0 = pgrad_v[2]; s->gx1 = pgrad_v[3]; s->gy1 = pgrad_v[4];
+                }
+                s->file_off = pgrad_at;
+                pgrad = 0;
+            }
             if (pclip) { s->clip = pclip; s->clip_len = pclip_len; s->file_off = pclip_at; pclip = NULL; }
             if (pgrp) { s->grp = pgrp; s->file_off = pgrp_at; pgrp = 0; } /* it is written before the cut-outs */
             s->tone_pitch = tone[0];
@@ -627,6 +661,13 @@ static long stroke_write(FILE *f, const Stroke *s)
         fwrite(ch, 4, 2, f);
         fwrite(s->clip, 4, (size_t)s->clip_len, f);
         more += 8 + 4L * s->clip_len;
+    }
+    if (s->fill && s->grad) {
+        uint32_t gh[3] = { REC_GRAD, (uint32_t)s->grad, s->color2 & 0xffffff };
+        float gv[5] = { s->opacity2, s->gx0, s->gy0, s->gx1, s->gy1 };
+        fwrite(gh, 4, 3, f);
+        fwrite(gv, 4, 5, f);
+        more += 32;
     }
     fwrite(head, 4, 2, f);
     fwrite(&size, 4, 1, f);
@@ -992,6 +1033,13 @@ typedef struct {
     float ax, ay, ra, bx, by, rb;
     int x0, y0, x1, y1; /* pixel bounding box, not yet clipped */
     int erase;
+    int pencil;         /* a line of the pencil: how hard it was pressed at a and at b */
+    float pa, pb;
+    int grad;           /* a filled shape with a blend (1 along a line, 2 from a centre outwards): it starts at
+                           gax, gay with color and alpha, and ends gdx, gdy further with color2 and alpha2 */
+    float gax, gay, gdx, gdy, ginv;
+    uint32_t color2;
+    int alpha2;
     int grp;            /* the group of its stroke (layers merged into one), 0 = none */
     int sid;            /* number of the stroke it belongs to */
     uint32_t color;     /* 0xRRGGBB */
@@ -1041,6 +1089,22 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
     g->alpha = (int)lroundf(st->opacity * 256.0f);
     if (g->alpha < 0) g->alpha = 0;
     if (g->alpha > 256) g->alpha = 256;
+    g->pencil = !g->erase && !st->fill && st->brush == BR_PENCIL;
+    /* a light touch leaves very little: the opacity grows slowly at first and reaches full only when pressed hard */
+    g->pa = g->pencil ? 0.02f + 0.98f * powf(a.p < 0 ? 0 : a.p > 1 ? 1 : a.p, 2.0f) : 1;
+    g->pb = g->pencil ? 0.02f + 0.98f * powf(b.p < 0 ? 0 : b.p > 1 ? 1 : b.p, 2.0f) : 1;
+    g->grad = (st->fill && !g->erase) ? st->grad : 0;
+    if (g->grad) {
+        g->gax = rv_px(st->gx0, st->gy0); g->gay = rv_py(st->gx0, st->gy0);
+        g->gdx = rv_px(st->gx1, st->gy1) - g->gax; g->gdy = rv_py(st->gx1, st->gy1) - g->gay;
+        float l2 = g->gdx * g->gdx + g->gdy * g->gdy;
+        if (l2 < 1e-6f) l2 = 1e-6f;
+        g->ginv = g->grad == 1 ? 1.0f / l2 : 1.0f / sqrtf(l2);
+        g->color2 = st->color2 & 0xffffff;
+        g->alpha2 = (int)lroundf(st->opacity2 * 256.0f);
+        if (g->alpha2 < 0) g->alpha2 = 0;
+        if (g->alpha2 > 256) g->alpha2 = 256;
+    }
     g->sid = 0;
     g->poly = NULL;
     g->poly_n = 0;
@@ -1089,6 +1153,13 @@ static void seg_cov(uint8_t *cov, int oy, const Seg *g, int cx0, int cy0, int cx
             float d2 = ex * ex + ey * ey;
             float ro = r + 0.5f;
             if (d2 >= ro * ro) continue;
+            if (g->pencil) { /* a pencil: the harder it was pressed here, the more opaque */
+                float c = ro - sqrtf(d2);
+                if (c > 1) c = 1;
+                unsigned v = (unsigned)(c * (g->pa + t * (g->pb - g->pa)) * 255.0f + 0.5f);
+                if (v > row[x]) row[x] = (uint8_t)v;
+                continue;
+            }
             float ri = r - 0.5f;
             if (ri > 0 && d2 <= ri * ri) { row[x] = 255; continue; } /* fully inside: no square root needed */
             float c = ro - sqrtf(d2);
@@ -1221,6 +1292,46 @@ static inline uint32_t px_ink(uint32_t d, uint32_t color, int alpha, int c)
     uint32_t G = div255(((color >> 8) & 0xff) * a + ((d >> 8) & 0xff) * ia);
     uint32_t B = div255((color & 0xff) * a + (d & 0xff) * ia);
     return (A << 24) | (R << 16) | (G << 8) | B;
+}
+
+/*
+ * Ink of a halftone on a layer pixel. The dots of a tone stand at fixed places on the page, so two strokes of the
+ * same tone that overlap print the same dots: the place gets no darker. Seen from far the dots are too fine to show
+ * and are drawn as an even grey, and laid one over the other that grey would add up, each stroke showing darker
+ * where it crosses another. So where the pixel already holds ink of this colour, the stronger of the two stays.
+ */
+static inline uint32_t px_tone(uint32_t d, uint32_t color, int c)
+{
+    uint32_t da = d >> 24;
+    if (c <= 0) return d;
+    if (da) {
+        int r = (int)((d >> 16) & 0xff) - (int)div255(((color >> 16) & 0xff) * da);
+        int g = (int)((d >> 8) & 0xff) - (int)div255(((color >> 8) & 0xff) * da);
+        int b = (int)(d & 0xff) - (int)div255((color & 0xff) * da);
+        if (r >= -2 && r <= 2 && g >= -2 && g <= 2 && b >= -2 && b <= 2) /* the same ink */
+            return da >= (uint32_t)c ? d : px_ink(0, color, 256, c);
+    }
+    return px_ink(d, color, 256, c);
+}
+
+/* ink of a blend on a layer pixel: its colour and opacity are those of the place between the blend's two ends.
+   The steps between two neighbouring shades are broken up by a fine pattern, so a wide blend shows no bands. */
+static inline uint32_t px_grad(uint32_t d, const Seg *g, int x, int y, int c)
+{
+    static const uint8_t pat[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+    float px = x + 0.5f - g->gax, py = y + 0.5f - g->gay;
+    float t = g->grad == 1 ? (px * g->gdx + py * g->gdy) * g->ginv : sqrtf(px * px + py * py) * g->ginv;
+    if (t < 0) t = 0; else if (t > 1) t = 1;
+    float dth = (pat[(y & 3) * 4 + (x & 3)] + 0.5f) / 16.0f;
+    int al = (int)(g->alpha + (g->alpha2 - g->alpha) * t + dth);
+    uint32_t col = g->color;
+    if (g->color2 != col) {
+        int r0 = (col >> 16) & 0xff, g0 = (col >> 8) & 0xff, b0 = col & 0xff;
+        int r1 = (g->color2 >> 16) & 0xff, g1 = (g->color2 >> 8) & 0xff, b1 = g->color2 & 0xff;
+        int r = (int)(r0 + (r1 - r0) * t + dth), gg = (int)(g0 + (g1 - g0) * t + dth), b = (int)(b0 + (b1 - b0) * t + dth);
+        col = ((uint32_t)(r > 255 ? 255 : r) << 16) | ((uint32_t)(gg > 255 ? 255 : gg) << 8) | (uint32_t)(b > 255 ? 255 : b);
+    }
+    return px_ink(d, col, al > 256 ? 256 : al, c);
 }
 
 /* a layer pixel after the eraser has covered c/255 of it */
@@ -1497,6 +1608,11 @@ static int brush_pieces(const Stroke *st, Pt a, Pt b, int k, Piece *out)
     float ax = rv_px(a.x, a.y), ay = rv_py(a.x, a.y), bx = rv_px(b.x, b.y), by = rv_py(b.x, b.y);
     float ra = stroke_radius_mm(st, a.p) * rv.zoom, rb = stroke_radius_mm(st, b.p) * rv.zoom;
     float mn = st->erase_r > 0 ? 0 : min_radius_px;
+    if (brush == BR_PENCIL) { /* its width hardly follows the pressure: that makes it darker instead */
+        float full = stroke_radius_mm(st, 1.0f) * rv.zoom;
+        ra = full * (0.8f + 0.2f * a.p); rb = full * (0.8f + 0.2f * b.p);
+        brush = BR_ROUND;
+    }
     if (brush == BR_ROUND) {
         piece_line(&out[0], ax, ay, ra < mn ? mn : ra, bx, by, rb < mn ? mn : rb);
         return 1;
@@ -1622,7 +1738,7 @@ static void draw_piece(Pt a, Pt b, const Stroke *st, int k)
                 if (!c) continue;
                 if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
                 /* always worked out from the base, so doing a pixel again changes nothing */
-                uint32_t l = g.erase ? px_erase(layer_base[o + x], c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
+                uint32_t l = g.erase ? px_erase(layer_base[o + x], c) : (g.tone_pitch > 0 && g.alpha >= 256) ? px_tone(layer_base[o + x], g.color, c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
                 layer[o + x] = l;
                 canvas[o + x] = page_px(o + x, x, y); /* ink only exists on the page, and the page is paper */
             }
@@ -1649,7 +1765,7 @@ static void live_flush(const Stroke *st)
             int c = cur_cov[o + x];
             if (!c) continue;
             if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
-            layer[o + x] = g.erase ? px_erase(layer_base[o + x], c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
+            layer[o + x] = g.erase ? px_erase(layer_base[o + x], c) : (g.tone_pitch > 0 && g.alpha >= 256) ? px_tone(layer_base[o + x], g.color, c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
             canvas[o + x] = page_px(o + x, x, y);
         }
     }
@@ -3807,7 +3923,7 @@ static void render_band(int b)
                         if (!c) continue;
                         crow[x] = 0; /* each pixel of the stroke is laid down once */
                         if (g->tone_pitch > 0) c = tone_cov(c, x, y, g, job_rv);
-                        lrow[x] = g->erase ? px_erase(lrow[x], c) : px_ink(lrow[x], g->color, g->alpha, c);
+                        lrow[x] = g->erase ? px_erase(lrow[x], c) : g->grad ? px_grad(lrow[x], g, x, y, c) : (g->tone_pitch > 0 && g->alpha >= 256) ? px_tone(lrow[x], g->color, c) : px_ink(lrow[x], g->color, g->alpha, c);
                     }
                 }
             }
@@ -3936,7 +4052,7 @@ static void fill_draw_live(const Stroke *st)
             int c = cur_cov[o + x];
             if (!c) continue;
             if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
-            uint32_t l = px_ink(layer_base[o + x], g.color, g.alpha, c);
+            uint32_t l = g.grad ? px_grad(layer_base[o + x], &g, x, y, c) : (g.tone_pitch > 0 && g.alpha >= 256) ? px_tone(layer_base[o + x], g.color, c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
             layer[o + x] = l;
             canvas[o + x] = page_px(o + x, x, y);
         }
@@ -4157,6 +4273,8 @@ static void stroke_finish(void)
 }
 
 static int xf_undo_do(void);
+static int grad_undo_do(void);
+static void grad_color(uint32_t c);
 static int whole_undo(void);
 static int obj_undo(void);
 static void obj_pen(void);
@@ -4168,6 +4286,7 @@ static void undo(void)
     stroke_finish();
     if (pen.touching) pen_block = 1;
     if (lay_type[lay_active]) { obj_undo(); return; } /* on an object layer, undo takes back the last change to an object */
+    if (grad_undo_do()) return; /* the last thing done was a change to a blend */
     if (xf_undo_do()) return; /* the last thing done was a transform */
     if (whole_undo()) return; /* the last thing done was taking lines away with the eraser */
     if (nstrokes == 0 || strokes[nstrokes - 1].file_off < 4) return;
@@ -4266,7 +4385,7 @@ static int pen_tone;
 static int pen_brush; /* which of the brushes the pen is */
 /* The panel offers four: the round pen, the flat nib, the dots and the rake. How the flat nib is held (level, slanted
    or upright) is one of its variants, stepped through with L2 like pressure and fineliner. */
-#define PANEL_BRUSHES 4
+#define PANEL_BRUSHES 5
 static int pen_flat = BR_SLANT; /* how the flat nib is held when it is picked */
 static int pen_rake = BR_RAKE;  /* and the rake */
 static int brush_flat(int b) { return b == BR_UPRIGHT || b == BR_LEVEL || b == BR_SLANT; }
@@ -4276,7 +4395,7 @@ static int brush_hold(int b)
 {
     return b == BR_LEVEL || b == BR_RAKE_LEVEL ? 0 : b == BR_SLANT || b == BR_RAKE ? 1 : b == BR_UPRIGHT || b == BR_RAKE_UPRIGHT ? 2 : -1;
 }
-static int panel_brush_id(int j) { return j == 0 ? BR_ROUND : j == 1 ? pen_flat : j == 2 ? BR_DOTS : pen_rake; }
+static int panel_brush_id(int j) { return j == 0 ? BR_ROUND : j == 1 ? pen_flat : j == 2 ? BR_DOTS : j == 3 ? pen_rake : BR_PENCIL; }
 
 #define PAL_COLS 8
 #define PAL_ROWS 4
@@ -4293,6 +4412,14 @@ static const uint32_t palette[PAL_ROWS * PAL_COLS] = {
     0x801010, 0x8a4808, 0x8a7400, 0x1a6020, 0x086068, 0x103880, 0x482478, 0x80205c,
 };
 static uint32_t pen_color = 0x000000;
+/* The second colour: what a blend ends in (it starts in the pen's colour). None means it fades to nothing. It has a
+   panel of its own, with colours only. */
+static uint32_t sec_color = 0xffffff;
+static int sec_none = 1;
+static int panel_sec;            /* the panel is open for the second colour */
+static SDL_Rect sec_hud;         /* where its icon was drawn at the top of the drawing; no width: not there */
+static int need_present;
+static void sec_set(uint32_t c, int none);
 static int panel_open, panel_sel;
 static int lpanel_open; /* the layers panel (second lit top button) */
 static int lp_drag = -1; /* the layer whose opacity slider the pen holds, or -1 */
@@ -4465,7 +4592,7 @@ static void custom_add(uint32_t c)
 static int panel_left(void)
 {
     int pw = PAL_COLS * SW_STEP - (SW_STEP - SW);
-    return mixer_on && !panel_obj ? (W - (pw + 34 + MIX_N)) / 2 : (W - pw) / 2;
+    return mixer_on && !panel_obj && !panel_sec ? (W - (pw + 34 + MIX_N)) / 2 : (W - pw) / 2;
 }
 #define PANEL_H ((PANEL_ROWS + 2) * SW_STEP - (SW_STEP - SW) + 36)
 
@@ -4513,6 +4640,7 @@ static void ohist_push(int id);
 
 static uint32_t panel_color(void)
 {
+    if (panel_sec) return sec_none ? 0xff000000u : sec_color; /* none: no swatch is marked */
     if (!panel_obj) return pen_color;
     return panel_part == 1 ? lay_obj[panel_obj - 1].color : lay_obj[panel_obj - 1].ocolor;
 }
@@ -4528,13 +4656,14 @@ static int panel_tone(void)
 }
 
 static uint32_t pen_color_get(void) { return pen_color; }
-static void pen_color_set(uint32_t c) { pen_color = c; }
+static void pen_color_set(uint32_t c) { pen_color = c; grad_color(c); }
 
 static void panel_toggle(void)
 {
     stroke_finish();
     panel_open = !panel_open;
     mix_down = 0;
+    panel_sec = 0;
     if (panel_open) {
         mix_load();
         panel_obj = 0;
@@ -4547,6 +4676,25 @@ static void panel_toggle(void)
     }
     if (pen.touching) pen_block = 1;
 }
+
+/* the panel for the second colour: the colours and one's own colours, and a place for "none" */
+static void panel_open_sec(void)
+{
+    stroke_finish();
+    panel_open = 1;
+    lpanel_open = 0;
+    panel_obj = 0;
+    panel_sec = 1;
+    mix_down = 0;
+    panel_sel = 0;
+    for (int i = 0; i < PAL_ROWS * PAL_COLS; i++)
+        if (!sec_none && palette[i] == sec_color) panel_sel = i;
+    if (pen.touching) pen_block = 1;
+    need_present = 1;
+}
+
+/* where the panel ends: its last swatch */
+static SDL_Rect panel_last(void) { return panel_sec ? custom_rect(CUSTOM_N - 1) : swatch_rect(PAL_N + TONES - 1); }
 
 /* the panel, for the fill (part 1) or the outline (part 2) of the text on a layer */
 static void panel_open_obj(int id, int part)
@@ -4566,6 +4714,12 @@ static void panel_open_obj(int id, int part)
 
 static void panel_pick(int i)
 {
+    if (panel_sec) {
+        if (i < PAL_N) sec_set(palette[i], 0);
+        if (!bar_w) { panel_open = 0; panel_sec = 0; }
+        pen_block = pen.touching;
+        return;
+    }
     if (panel_obj) {
         Obj *o = &lay_obj[panel_obj - 1];
         if (i >= PAL_N) {
@@ -4582,6 +4736,7 @@ static void panel_pick(int i)
     else if (i >= PAL_N) pen_tone = i - PAL_N;
     else {
         pen_color = palette[i];
+        grad_color(pen_color);
         if (mixer_on) { pen_block = pen.touching; return; } /* taken up for the pad: the panel stays */
     }
     if (!bar_w) panel_open = 0; /* on a tablet it stays, to choose more: a tap beside it closes it */
@@ -4592,8 +4747,8 @@ static void panel_pick(int i)
 static void panel_tap(float x, float y)
 {
     if (bar_w) { /* a tablet: the panel stays until the pen taps beside it */
-        SDL_Rect f = swatch_rect(panel_obj ? 0 : PANEL_BRUSH), l = swatch_rect(PAL_N + TONES - 1);
-        int x1 = l.x + l.w + PANEL_PAD + (mixer_on && !panel_obj ? 34 + MIX_N : 0);
+        SDL_Rect f = swatch_rect(panel_obj ? 0 : PANEL_BRUSH), l = panel_last();
+        int x1 = l.x + l.w + PANEL_PAD + (mixer_on && !panel_obj && !panel_sec ? 34 + MIX_N : 0);
         if (x < f.x - PANEL_PAD || x >= x1 || y < f.y - PANEL_PAD || y >= l.y + l.h + PANEL_PAD) {
             panel_toggle();
             pen_block = pen.touching;
@@ -4603,16 +4758,33 @@ static void panel_tap(float x, float y)
     for (int j = 0; j < custom_n; j++) { /* a colour of one's own */
         SDL_Rect q = custom_rect(j);
         if (!(x >= q.x - 5 && x < q.x + q.w + 5 && y >= q.y - 5 && y < q.y + q.h + 5)) continue;
-        if (panel_obj) {
+        if (panel_sec) {
+            sec_set(custom_col[j], 0);
+            if (!bar_w) { panel_open = 0; panel_sec = 0; }
+        } else if (panel_obj) {
             Obj *o = &lay_obj[panel_obj - 1];
             if (panel_part == 1) o->color = custom_col[j]; else o->ocolor = custom_col[j];
             if (panel_part == 2 && o->oline <= 0) o->oline = 0.7f;
             obj_save(panel_obj - 1);
         } else {
             pen_color = custom_col[j];
+            grad_color(pen_color);
             if (!mixer_on && !bar_w) panel_open = 0;
         }
         pen_block = pen.touching;
+        return;
+    }
+    if (panel_sec) { /* colours only, and "none" where the brushes begin */
+        if (in_rect(swatch_rect(PANEL_BRUSH), x, y)) {
+            sec_set(sec_color, 1);
+            if (!bar_w) { panel_open = 0; panel_sec = 0; }
+            pen_block = pen.touching;
+            return;
+        }
+        for (int i = 0; i < PAL_N; i++) {
+            SDL_Rect q = swatch_rect(i);
+            if (x >= q.x - 5 && x < q.x + q.w + 5 && y >= q.y - 5 && y < q.y + q.h + 5) { panel_pick(i); return; }
+        }
         return;
     }
     if (!panel_obj) {
@@ -4644,6 +4816,15 @@ static void panel_tap(float x, float y)
 
 static void panel_button(int b)
 {
+    if (panel_sec) { /* only the colours */
+        if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT && panel_sel % PAL_COLS > 0) panel_sel--;
+        else if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT && panel_sel % PAL_COLS < PAL_COLS - 1) panel_sel++;
+        else if (b == SDL_CONTROLLER_BUTTON_DPAD_UP && panel_sel >= PAL_COLS) panel_sel -= PAL_COLS;
+        else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN && panel_sel < PAL_N - PAL_COLS) panel_sel += PAL_COLS;
+        else if (b == SDL_CONTROLLER_BUTTON_A) panel_pick(panel_sel);
+        else if (b == SDL_CONTROLLER_BUTTON_B) panel_toggle();
+        return;
+    }
     switch (b) {
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
         if (panel_sel >= PANEL_BRUSH) { if (panel_sel > PANEL_BRUSH) panel_sel--; }
@@ -4715,6 +4896,228 @@ static void lasso_add(Pt pt)
     lasso_pts[lasso_n++] = pt;
 }
 
+/*
+ * Blends. The lasso fills with one colour, or with a blend: along a line, or from a centre outwards (the same
+ * button that steps through the pen's variants steps through these three). A blend runs from one colour and
+ * opacity to another; an opacity of 0 lets it fade to nothing. Where it starts and where it ends are two handles
+ * on the page, a round one and a square one. They show for the shape just filled, and again for any blend the pen
+ * is held still on. One of them is marked: a colour chosen in the panel and the opacity go to that end. The shape
+ * stays what it is, an outline with two colours and two places, so all of this can be changed at any later time.
+ */
+static int fill_kind;            /* what the lasso fills with: 0 one colour, 1 a blend along a line, 2 one from a centre */
+static int grad_ed = -1;         /* the filled shape whose handles show, or -1 */
+static const Pt *grad_pts;       /* its points, to know it again */
+static int grad_sel = 1;         /* the end the colour and the opacity go to: 0 where it starts, 1 where it ends */
+static int grad_grab = -1;       /* the handle the pen holds */
+static int grad_moved;
+static struct { int ok, kind; float g[4]; uint32_t c[2]; float o[2]; } grad_was; /* before the last change, for undo */
+static int grad_hold_on;         /* the pen was put down and has not moved yet: it may be asking for a blend's handles */
+static Uint32 grad_hold_t;
+static float grad_hold_x, grad_hold_y;
+#define GRAD_OPS 6
+static const float grad_ops[GRAD_OPS] = { 0, 0.10f, 0.25f, 0.50f, 0.75f, 1.00f };
+#define GRAD_HIT_PX 24.0f
+#define GRAD_HOLD_MS 500
+static void page_resave(void);
+static int rerender_pending;
+static int whole_hit(const Stroke *s, float x, float y, float r);
+
+static void grad_end(void)
+{
+    if (grad_ed >= 0) need_present = 1;
+    grad_ed = -1;
+    grad_grab = -1;
+    grad_was.ok = 0;
+}
+
+/* the shape whose handles show, if it is still there and still worked on */
+static Stroke *grad_stroke(void)
+{
+    if (grad_ed < 0) return NULL;
+    if (grad_ed < nstrokes && tool_lasso && !lay_type[lay_active]) {
+        Stroke *s = &strokes[grad_ed];
+        if (s->pts == grad_pts && s->fill && s->grad && s->layer == lay_active) return s;
+    }
+    grad_end();
+    return NULL;
+}
+
+static void grad_begin(int idx)
+{
+    grad_ed = idx;
+    grad_pts = strokes[idx].pts;
+    grad_sel = 1;
+    grad_grab = -1;
+    grad_was.ok = 0;
+    need_present = 1;
+}
+
+static void grad_keep(const Stroke *s)
+{
+    grad_was.ok = 1;
+    grad_was.kind = s->grad;
+    grad_was.g[0] = s->gx0; grad_was.g[1] = s->gy0; grad_was.g[2] = s->gx1; grad_was.g[3] = s->gy1;
+    grad_was.c[0] = s->color; grad_was.c[1] = s->color2;
+    grad_was.o[0] = s->opacity; grad_was.o[1] = s->opacity2;
+}
+
+static void grad_saved(void)
+{
+    page_resave();
+    rerender_pending = 1;
+    need_present = 1;
+}
+
+/* undo of the last change to the blend whose handles show; returns 1 if there was one */
+static int grad_undo_do(void)
+{
+    Stroke *s = grad_stroke();
+    if (!s || !grad_was.ok) return 0;
+    s->grad = fill_kind = grad_was.kind;
+    s->gx0 = grad_was.g[0]; s->gy0 = grad_was.g[1]; s->gx1 = grad_was.g[2]; s->gy1 = grad_was.g[3];
+    s->color = grad_was.c[0]; s->color2 = grad_was.c[1];
+    s->opacity = grad_was.o[0]; s->opacity2 = grad_was.o[1];
+    grad_was.ok = 0;
+    grad_saved();
+    return 1;
+}
+
+/* the pen's colour was chosen: the blend whose handles show starts in it. An end that fades to nothing fades in
+   the same colour, so nothing of another colour shows on the way */
+static void grad_color(uint32_t c)
+{
+    Stroke *s = grad_stroke();
+    if (!s) return;
+    grad_keep(s);
+    s->color = c & 0xffffff;
+    if (s->opacity <= 0) s->opacity = s->opacity2 > 0 ? s->opacity2 : 1;
+    if (s->opacity2 <= 0) s->color2 = s->color;
+    grad_saved();
+}
+
+/* the second colour was chosen (or none): new blends end in it, and so does the one whose handles show */
+static void sec_set(uint32_t c, int none)
+{
+    sec_color = c & 0xffffff;
+    sec_none = none;
+    need_present = 1;
+    Stroke *s = grad_stroke();
+    if (!s) return;
+    grad_keep(s);
+    if (none) { s->color2 = s->color; s->opacity2 = 0; }
+    else {
+        s->color2 = sec_color;
+        if (s->opacity2 <= 0) s->opacity2 = s->opacity > 0 ? s->opacity : 1;
+    }
+    grad_saved();
+}
+
+/* the opacity of the marked end, one step on (d = 1) or back (-1); returns 0 if no blend shows its handles */
+static int grad_opacity_step(int d, int round)
+{
+    Stroke *s = grad_stroke();
+    if (!s) return 0;
+    float *o = grad_sel ? &s->opacity2 : &s->opacity;
+    int i = 0;
+    for (int k = 1; k < GRAD_OPS; k++)
+        if (fabsf(grad_ops[k] - *o) < fabsf(grad_ops[i] - *o)) i = k;
+    i += d;
+    if (round) i = (i + GRAD_OPS) % GRAD_OPS;
+    else i = i < 0 ? 0 : i > GRAD_OPS - 1 ? GRAD_OPS - 1 : i;
+    if (grad_ops[i] != *o) {
+        grad_keep(s);
+        *o = grad_ops[i];
+        grad_saved();
+    }
+    return 1;
+}
+
+/* the opacity to show, in percent: that of the marked end of a blend, otherwise the pen's */
+static int opacity_shown(void)
+{
+    const Stroke *s = grad_stroke();
+    return (int)lroundf((s ? (grad_sel ? s->opacity2 : s->opacity) : pen_opacities[pen_opacity_i]) * 100);
+}
+
+static uint32_t color_shown(void) { return pen_color; }
+
+/* the next kind of fill. A blend that shows its handles changes between the two kinds of blend */
+static void fill_kind_next(void)
+{
+    Stroke *s = grad_stroke();
+    if (s) {
+        grad_keep(s);
+        s->grad = fill_kind = s->grad == 1 ? 2 : 1;
+        grad_saved();
+    } else fill_kind = (fill_kind + 1) % 3;
+    printf("fill: %s\n", fill_kind == 0 ? "one colour" : fill_kind == 1 ? "a blend along a line" : "a blend from a centre");
+    fflush(stdout);
+    need_present = 1;
+}
+
+/* the handles of the topmost blend of this layer that lies at this place; returns 0 if there is none */
+static int grad_pick(float x, float y)
+{
+    for (int i = nstrokes - 1; i >= 0; i--) {
+        const Stroke *s = &strokes[i];
+        if (s->layer != lay_active || !s->fill || !s->grad || s->n < 3 || !whole_hit(s, x, y, 0)) continue;
+        lasso_cancel();
+        grad_begin(i);
+        pen_color = s->color; /* the two colours on show are those of this blend now */
+        sec_none = s->opacity2 <= 0;
+        if (!sec_none) sec_color = s->color2;
+        fill_kind = s->grad;
+        if (pen.touching) pen_block = 1; /* the pen must be lifted before it does anything else */
+        return 1;
+    }
+    return 0;
+}
+
+/* a pen that rests sends nothing: whether it has been held still long enough is watched from the frame */
+static void grad_hold_check(void)
+{
+    if (!grad_hold_on) return;
+    float dx = pen.sx - grad_hold_x, dy = pen.sy - grad_hold_y;
+    if (!tool_lasso || !pen.touching || !lasso_down || lasso_nrun != 1 || dx * dx + dy * dy > 8.0f * 8.0f) { grad_hold_on = 0; return; }
+    if (SDL_GetTicks() - grad_hold_t < GRAD_HOLD_MS) return;
+    grad_hold_on = 0;
+    grad_pick(sp_x(grad_hold_x, grad_hold_y), sp_y(grad_hold_x, grad_hold_y));
+}
+
+/* the pen and the two handles; returns 1 if they took the pen */
+static int grad_pen(void)
+{
+    Stroke *s = grad_stroke();
+    if (!s) return 0;
+    if (grad_grab >= 0) {
+        if (!pen.touching) { /* let go */
+            grad_grab = -1;
+            if (grad_moved) grad_saved();
+            need_present = 1;
+            return 1;
+        }
+        float x = sp_x(pen.sx, pen.sy), y = sp_y(pen.sx, pen.sy);
+        float *gx = grad_grab ? &s->gx1 : &s->gx0, *gy = grad_grab ? &s->gy1 : &s->gy0;
+        float mx = ps_x(*gx, *gy) - pen.sx, my = ps_y(*gx, *gy) - pen.sy;
+        if (!grad_moved && mx * mx + my * my < 3.0f * 3.0f) return 1; /* a tap only marks the handle */
+        if (!grad_moved) { grad_keep(s); grad_moved = 1; }
+        *gx = x; *gy = y;
+        rerender_pending = 1;
+        need_present = 1;
+        return 1;
+    }
+    if (!pen.touching || lasso_n > 0 || lasso_down) return 0;
+    for (int k = 1; k >= 0; k--) {
+        float hx = ps_x(k ? s->gx1 : s->gx0, k ? s->gy1 : s->gy0) - pen.sx, hy = ps_y(k ? s->gx1 : s->gx0, k ? s->gy1 : s->gy0) - pen.sy;
+        if (hx * hx + hy * hy >= GRAD_HIT_PX * GRAD_HIT_PX) continue;
+        grad_grab = grad_sel = k;
+        grad_moved = 0;
+        need_present = 1;
+        return 1;
+    }
+    return 0;
+}
+
 /* the pen was lifted: the outline becomes a filled shape */
 static void lasso_finish(void)
 {
@@ -4728,10 +5131,29 @@ static void lasso_finish(void)
         s->tone_density = tones[pen_tone][1];
         s->width = 0.01f; /* the outline itself has no width */
         for (int i = 0; i < lasso_n; i++) stroke_add(s, lasso_pts[i]);
+        if (fill_kind) {
+            /* a blend: from the pen's colour to nothing, down the shape or from its middle to its rim. It is of
+               solid colour: the tones have fades of their own */
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            for (int i = 0; i < lasso_n; i++) {
+                if (lasso_pts[i].x < x0) x0 = lasso_pts[i].x;
+                if (lasso_pts[i].y < y0) y0 = lasso_pts[i].y;
+                if (lasso_pts[i].x > x1) x1 = lasso_pts[i].x;
+                if (lasso_pts[i].y > y1) y1 = lasso_pts[i].y;
+            }
+            float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1), hw = 0.5f * (x1 - x0), hh = 0.5f * (y1 - y0);
+            s->grad = fill_kind;
+            s->tone_pitch = s->tone_density = 0;
+            s->color2 = sec_none ? pen_color : sec_color;
+            s->opacity2 = sec_none ? 0 : s->opacity;
+            s->gx0 = cx; s->gy0 = fill_kind == 1 ? y0 : cy;
+            s->gx1 = fill_kind == 1 ? cx : cx + (hw > hh ? hw : hh); s->gy1 = fill_kind == 1 ? y1 : cy;
+        }
         page_append(s);
         stroke_draw_live(s);
         live_commit();
         redo_clear();
+        if (fill_kind) grad_begin(nstrokes - 1);
     }
     lasso_cancel();
 }
@@ -4747,7 +5169,7 @@ static void lasso_finish(void)
  * A applies the change, B puts everything back. The strokes stay vector:
  * their points are moved, and their widths follow the change in size.
  */
-typedef struct { int idx; Pt *pts; int n; float width, erase_r; float *clip; int clip_len, made; } Snap; /* a stroke as it was;
+typedef struct { int idx; Pt *pts; int n; float width, erase_r; float *clip; int clip_len, made; float g[4]; } Snap; /* a stroke as it was;
    made: it is the piece inside the lasso of the stroke right before it, which was cut in two for this selection */
 static int tool_select;
 static int sel_active;
@@ -4804,6 +5226,7 @@ static void snaps_restore(Snap *a, int n)
         if (a[i].clip_len && s->clip_len == a[i].clip_len) memcpy(s->clip, a[i].clip, (size_t)a[i].clip_len * 4);
         s->width = a[i].width;
         s->erase_r = a[i].erase_r;
+        s->gx0 = a[i].g[0]; s->gy0 = a[i].g[1]; s->gx1 = a[i].g[2]; s->gy1 = a[i].g[3];
         stroke_rebbox(s);
     }
 }
@@ -4906,6 +5329,11 @@ static void sel_apply_points(void)
             for (int v = 0; v < n; v++)
                 sel_map((o[2 * v] - sel_q[0]) / qw, (o[2 * v + 1] - sel_q[1]) / qh, &s->clip[c + 2 + 2 * v], &s->clip[c + 3 + 2 * v]);
             c += 2 + 2 * n;
+        }
+        if (s->fill && s->grad) { /* the two ends of its blend go along */
+            const float *o = sel_snap[i].g;
+            sel_map((o[0] - sel_q[0]) / qw, (o[1] - sel_q[1]) / qh, &s->gx0, &s->gy0);
+            sel_map((o[2] - sel_q[0]) / qw, (o[3] - sel_q[1]) / qh, &s->gx1, &s->gy1);
         }
         s->width = sel_snap[i].width * k;
         s->erase_r = sel_snap[i].erase_r * k;
@@ -5092,6 +5520,7 @@ static void select_finish(void)
         memcpy(q->pts, s->pts, (size_t)s->n * sizeof(Pt));
         if (s->clip_len) memcpy(q->clip, s->clip, (size_t)s->clip_len * sizeof(float));
         q->idx = i; q->n = s->n; q->width = s->width; q->erase_r = s->erase_r; q->clip_len = s->clip_len; q->made = made;
+        q->g[0] = s->gx0; q->g[1] = s->gy0; q->g[2] = s->gx1; q->g[3] = s->gy1;
         count++;
         /* the box: all of a stroke that lies inside, and of a cut one only what the lasso can hold */
         float x0 = s->minx, y0 = s->miny, x1 = s->maxx, y1 = s->maxy;
@@ -5808,6 +6237,13 @@ static void pen_sample(void)
         lasso_down = 0; /* an outline in progress is kept */
         return;
     }
+    if (fresh && !cur && !panel_open && !lpanel_open && !overview && !sel_active && sec_hud.w &&
+        pen.sx >= sec_hud.x * hud_k - 4 && pen.sx < (sec_hud.x + sec_hud.w) * hud_k + 4 &&
+        pen.sy >= sec_hud.y * hud_k - 4 && pen.sy < (sec_hud.y + sec_hud.h) * hud_k + 4) { /* the icon of the second colour */
+        panel_open_sec();
+        pen_block = 1;
+        return;
+    }
     if (fresh && !cur && !panel_open && !lpanel_open && !overview)
         for (int k = 0; k < 2; k++) {
             SDL_Rect q = undo_rect(k);
@@ -5830,6 +6266,7 @@ static void pen_sample(void)
     if (!lay_vis[lay_active]) { stroke_finish(); lasso_cancel(); return; } /* nothing can be drawn on a hidden layer */
     if (lay_type[lay_active]) { obj_pen(); return; } /* an object layer: the pen moves handles */
     if (sel_active) { sel_pen(); return; }
+    if (tool_lasso && grad_pen()) return; /* a handle of a blend */
     if (tool_lasso || tool_select) {
         if (!pen.touching) { lasso_down = 0; return; } /* lifting the pen leaves the outline open */
         Pt pt = { sp_x(pen.sx, pen.sy), sp_y(pen.sx, pen.sy), 1 };
@@ -5846,6 +6283,12 @@ static void pen_sample(void)
             }
         }
         if (!lasso_down) { /* the pen was just put down: a straight line from the last point to here */
+            if (tool_lasso && lasso_n == 0) { /* a new outline: the handles go; held still on a blend, it shows its own */
+                grad_end();
+                grad_hold_on = 1;
+                grad_hold_t = SDL_GetTicks();
+                grad_hold_x = pen.sx; grad_hold_y = pen.sy;
+            }
             lasso_down = 1;
             if (lasso_nrun < LASSO_RUNS) lasso_run[lasso_nrun++] = lasso_n;
             lasso_add(pt);
@@ -5887,7 +6330,7 @@ static void pen_sample(void)
     }
     if (pen.touching && pen.p > 0) {
         Pt pt = { sp_x(pen.sx, pen.sy), sp_y(pen.sx, pen.sy), (pen_fine && !tool_erase) ? 1.0f : pen.p };
-        if (!tool_erase && !pen_fine) pt.p = pen_floor(pen_sizes[pen_size_i], pt.p);
+        if (!tool_erase && !pen_fine && pen_brush != BR_PENCIL) pt.p = pen_floor(pen_sizes[pen_size_i], pt.p);
         if (!cur) {
             cur = stroke_begin();
             cur->layer = lay_active;
@@ -6872,6 +7315,7 @@ static int pdf_pat_dict;                 /* the list of tone patterns, shared by
 static struct { float pitch, dens; int id; } pdf_pat[64];
 static int pdf_npat;
 static Buf pdf_xo, pdf_gs;               /* this page's groups and graphics states, by name */
+static Buf pdf_sh;                       /* and its blends */
 static int pdf_res, pdf_alpha[257], pdf_ngs;
 
 static int pdf_new(void)
@@ -7121,10 +7565,87 @@ static void pdf_clip(Buf *b, const Seg *g)
     }
 }
 
+/* a filled shape with a blend: the shape as a window, and behind it the blend as the PDF knows it (a "shading"),
+   which stays smooth at any size. Where the opacity changes along it, a second one in grey serves as its mask. */
+static void pdf_grad(Buf *out, const Seg *g)
+{
+    float x0 = ex_x(g->gax), y0 = ex_y(g->gay), x1 = ex_x(g->gax + g->gdx), y1 = ex_y(g->gay + g->gdy);
+    float rr = sqrtf((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+    char co[160], body[512];
+    if (g->grad == 1) snprintf(co, sizeof(co), "/ShadingType 2 /Coords [%.3f %.3f %.3f %.3f]", x0, y0, x1, y1);
+    else snprintf(co, sizeof(co), "/ShadingType 3 /Coords [%.3f %.3f 0 %.3f %.3f %.3f]", x0, y0, x0, y0, rr < 0.01f ? 0.01f : rr);
+    int sc = pdf_new();
+    snprintf(body, sizeof(body), "<< %s /ColorSpace /DeviceRGB /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /N 1 "
+             "/C0 [%.4f %.4f %.4f] /C1 [%.4f %.4f %.4f] >> >>", co,
+             ((g->color >> 16) & 0xff) / 255.0f, ((g->color >> 8) & 0xff) / 255.0f, (g->color & 0xff) / 255.0f,
+             ((g->color2 >> 16) & 0xff) / 255.0f, ((g->color2 >> 8) & 0xff) / 255.0f, (g->color2 & 0xff) / 255.0f);
+    pdf_obj(sc, body);
+    buf_f(&pdf_sh, "/Sh%d %d 0 R ", sc, sc);
+    buf_s(out, "q\n");
+    if (g->clip_len) pdf_clip(out, g);
+    if (g->alpha == g->alpha2) {
+        if (g->alpha < 256) { buf_f(out, "/GA%d gs\n", g->alpha); pdf_alpha[g->alpha] = 1; }
+    } else {
+        Buf m = { 0 };
+        int sa = pdf_new();
+        snprintf(body, sizeof(body), "<< %s /ColorSpace /DeviceGray /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /N 1 "
+                 "/C0 [%.4f] /C1 [%.4f] >> >>", co, g->alpha / 256.0f, g->alpha2 / 256.0f);
+        pdf_obj(sa, body);
+        buf_f(&pdf_sh, "/Sh%d %d 0 R ", sa, sa);
+        buf_f(&m, "/Sh%d sh\n", sa);
+        int mf = pdf_form(&m, 1);
+        free(m.d);
+        buf_f(&pdf_gs, "/GM%d << /SMask << /S /Luminosity /G %d 0 R >> >> ", ++pdf_ngs, mf);
+        buf_f(out, "/GM%d gs\n", pdf_ngs);
+    }
+    pdf_poly(out, g);
+    buf_f(out, "W n\n/Sh%d sh\nQ\n", sc);
+}
+
+/*
+ * A line of the pencil. Its darkness changes along it, which a line of a PDF cannot do, so it is given as a mask:
+ * the line drawn piece by piece in grey, the darker the harder the pencil was pressed, and the colour laid over the
+ * place of the line through that mask.
+ */
+static void pdf_pencil(Buf *out, int i, int j, float pitch_code)
+{
+    const Seg *g0 = &segs[i];
+    float r = ((g0->color >> 16) & 0xff) / 255.0f, gr = ((g0->color >> 8) & 0xff) / 255.0f, bl = (g0->color & 0xff) / 255.0f;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, lw = -1, lg = -1;
+    Buf m = { 0 };
+    buf_f(&m, "0 g 0 0 %.2f %.2f re f 1 J 1 j\n", PDF_W, PDF_H);
+    for (int k = i; k < j; k++) {
+        const Seg *g = &segs[k];
+        float gray = 0.5f * (g->pa + g->pb);
+        float ax = ex_x(g->ax), ay = ex_y(g->ay), bx = ex_x(g->bx), by = ex_y(g->by), wd = ex_r(g->ra + g->rb), rr = wd * 0.5f + 1;
+        if ((ax < bx ? ax : bx) - rr < x0) x0 = (ax < bx ? ax : bx) - rr;
+        if ((ay < by ? ay : by) - rr < y0) y0 = (ay < by ? ay : by) - rr;
+        if ((ax > bx ? ax : bx) + rr > x1) x1 = (ax > bx ? ax : bx) + rr;
+        if ((ay > by ? ay : by) + rr > y1) y1 = (ay > by ? ay : by) + rr;
+        if (fabsf(gray - lg) >= 0.002f) { buf_f(&m, "%.3f G ", gray); lg = gray; }
+        if (fabsf(wd - lw) >= 0.002f) { buf_f(&m, "%.3f w ", wd); lw = wd; }
+        if (g->ax == g->bx && g->ay == g->by) bx += 0.01f; /* a dot */
+        buf_n(&m, ax); buf_n(&m, ay); buf_s(&m, "m "); buf_n(&m, bx); buf_n(&m, by); buf_s(&m, "l S\n");
+    }
+    int mf = pdf_form(&m, 1);
+    free(m.d);
+    buf_f(&pdf_gs, "/GM%d << /SMask << /S /Luminosity /G %d 0 R >> >> ", ++pdf_ngs, mf);
+    buf_s(out, "q\n");
+    if (g0->clip_len) pdf_clip(out, g0);
+    buf_f(out, "/GM%d gs\n", pdf_ngs);
+    if (g0->alpha < 256) { buf_f(out, "/GA%d gs\n", g0->alpha); pdf_alpha[g0->alpha] = 1; }
+    if (g0->tone_pitch > 0 && g0->tone_kind != 1 && g0->tone_kind != 2)
+        buf_f(out, "/CsP cs %.3f %.3f %.3f /P%d scn\n", r, gr, bl, pdf_pattern(pitch_code, g0->tone_density));
+    else buf_f(out, "%.3f %.3f %.3f rg\n", r, gr, bl);
+    buf_f(out, "%.2f %.2f %.2f %.2f re f\nQ\n", x0, y0, x1 - x0, y1 - y0);
+}
+
 /* one stroke, fill or part of an object: the pieces i..j-1, which are laid down as one */
 static void pdf_group(Buf *out, int i, int j, float pitch_code)
 {
     const Seg *g0 = &segs[i];
+    if (g0->pencil && !g0->poly_n && !g0->img) { pdf_pencil(out, i, j, pitch_code); return; }
+    if (g0->grad && g0->poly_n && j == i + 1) { pdf_grad(out, g0); return; }
     float r = ((g0->color >> 16) & 0xff) / 255.0f, gr = ((g0->color >> 8) & 0xff) / 255.0f, bl = (g0->color & 0xff) / 255.0f;
     int fading = g0->tone_pitch > 0 && (g0->tone_kind == 1 || g0->tone_kind == 2);
     int pattern = g0->tone_pitch > 0 && !fading;
@@ -7223,7 +7744,7 @@ static int pdf_page(int parent)
     CH = och;
 
     pdf_res = pdf_new();
-    pdf_xo.n = pdf_gs.n = 0;
+    pdf_xo.n = pdf_gs.n = pdf_sh.n = 0;
     pdf_ngs = 0;
     memset(pdf_alpha, 0, sizeof(pdf_alpha));
     Buf page = { 0 }, mask = { 0 };
@@ -7303,6 +7824,8 @@ static int pdf_page(int parent)
     if (pdf_gs.n) buf_put(&res, pdf_gs.d, pdf_gs.n);
     for (int a = 0; a < 256; a++)
         if (pdf_alpha[a]) buf_f(&res, "/GA%d << /ca %.4f /CA %.4f >> ", a, a / 256.0f, a / 256.0f);
+    buf_s(&res, ">> /Shading << ");
+    if (pdf_sh.n) buf_put(&res, pdf_sh.d, pdf_sh.n);
     buf_f(&res, ">> /Pattern %d 0 R /ColorSpace << /CsP [/Pattern /DeviceRGB] >> >>", pdf_pat_dict);
     pdf_obj(pdf_res, res.d);
     if (parent) {
@@ -8791,6 +9314,7 @@ static const char HELP_PEN[] =
     "-Flat nib: wide across and thin along its edge, like a calligraphy pen.\n"
     "-Rake: five fine lines side by side.\n"
     "-Dots: scatters dots along the way of the pen.\n"
+    "-Pencil: keeps its width. Pressing harder makes the line more opaque, pressing lightly leaves it faint. Lines drawn over each other add up. As a fineliner it is evenly opaque.\n"
     "#Size and opacity\n"
     "The two numbers at the top are the width in mm on the paper, and the opacity in percent.\n"
     "B:-D-pad up / down: size, 0.1 to 20 mm.\n"
@@ -8836,7 +9360,30 @@ static const char HELP_LASSO[] =
     "-Mix both as you like. The outline stays open until the pen comes back to where it began. Then it closes and fills.\n"
     "-Undo takes back the last piece of an open outline.\n"
     "B:-X switches the lasso off again.\n"
-    "T:-The fill key switches the lasso off again.\n";
+    "T:-The fill key switches the lasso off again.\n"
+    "#Blends\n"
+    "A fill can also be a blend from one colour to another, or to nothing.\n"
+    "B:-L2 steps through what the lasso fills with: one colour, a blend along a line, a blend from a centre outwards. A small mark on the lasso icon shows which.\n"
+    "T:-The V key steps through what the lasso fills with: one colour, a blend along a line, a blend from a centre outwards. A small mark on the lasso icon shows which.\n"
+    "-A new blend shows two handles: the round one is where it starts, the square one where it ends. Drag them to place the blend.\n"
+    "-It runs from the pen's colour to the second colour. The second colour has an icon of its own, half as high as the others: tap it for a menu with colours only. None there lets the blend fade to nothing.\n"
+    "B:-The icon of the second colour is under the colour at the top of the screen. Tap it with the pen.\n"
+    "T:-The key of the second colour is under the colour key on the bar.\n"
+    "-While the handles show, both menus change that blend at once.\n"
+    "-The orange handle is the one the opacity goes to. Tap the other handle to switch. Opacity 0 lets that end fade to nothing.\n"
+    "-With the handles showing, the same key that steps through the fills turns a line blend into a round one and back.\n"
+    "-To get the handles of an older blend back, hold the pen still on it for a moment.\n"
+    "-Undo takes back the last change to the blend.\n"
+    "B:-B puts the handles away.\n"
+    "T:-The back key puts the handles away.\n"
+    "-A blend is always of solid colour. For a fade made of dots use the fading tones.\n";
+
+static const char HELP_SECOND[] =
+    "#Second colour\n"
+    "A blend runs from the pen's colour to the second colour. This menu sets the second colour; it has colours only.\n"
+    "-Tap a colour, or one of your own colours in the row below.\n"
+    "-The white square with the red line means none: the blend fades to nothing.\n"
+    "-While a blend shows its handles, the choice changes that blend at once.\n";
 
 static const char HELP_SELECT[] =
     "#Select\n"
@@ -9118,6 +9665,7 @@ static void help_make(void)
     }
     int t = lay_type[lay_active];
     if (panel_open) {
+        if (panel_sec) { help_title = "Second colour"; help_add(HELP_SECOND); return; }
         help_title = "Colours and tones";
         if (panel_obj) help_add(HELP_COLOURS_OBJ);
         help_add(HELP_COLOURS);
@@ -11237,6 +11785,13 @@ static void hud_tool(int x0, int y0)
         SDL_Rect q = { x0, y0, ICON_N, ICON_N };
         SDL_RenderCopy(ren, icon_tex[icon], NULL, &q);
     }
+    if (icon == 4 && fill_kind) { /* the lasso fills with a blend: a small strip that fades, or a dot that does */
+        int bx = x0 + ICON_N - 22, by = y0 + ICON_N - 15;
+        if (fill_kind == 1)
+            for (int i = 0; i < 16; i++) box(bx + i, by, 1, 9, i * 15, i * 15, i * 15);
+        else
+            for (int k = 0; k < 5; k++) rbox(bx + 3 + k, by - 3 + k, 13 - 2 * k, 13 - 2 * k, 6 - k, 208 - k * 52, 208 - k * 52, 208 - k * 52);
+    }
     if ((icon == 0 || icon == 3) && pen_smooth) { /* a corrected line: marked with a small wave made smooth */
         int bx = x0 + ICON_N - 21, by = y0 + ICON_N - 13;
         for (int i = 0; i < 14; i++) {
@@ -11251,14 +11806,59 @@ static void hud_color(int x0, int y0)
 {
     /* the pen colour: the blank icon with the colour inside */
     SDL_Rect q = { x0, y0, ICON_N, ICON_N };
+    uint32_t col = color_shown(); /* of the marked end of a blend, while its handles show */
     SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
     rbox(q.x + 8, q.y + 8, ICON_N - 16, ICON_N - 16, 6, 0, 0, 0);
     if (pen_tone == 0) {
-        rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, (int)(pen_color >> 16), (int)((pen_color >> 8) & 0xff), (int)(pen_color & 0xff));
+        rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, (int)(col >> 16), (int)((col >> 8) & 0xff), (int)(col & 0xff));
     } else { /* a halftone: its dots in the pen colour */
         rbox(q.x + 10, q.y + 10, ICON_N - 20, ICON_N - 20, 5, 255, 255, 255);
-        tone_swatch(pen_tone, q.x + 10, q.y + 10, ICON_N - 20, pen_color);
+        tone_swatch(pen_tone, q.x + 10, q.y + 10, ICON_N - 20, col);
     }
+}
+
+/* around a swatch of the panel: orange if it is what is chosen; and, on the Brick, a white line if the D-pad's cursor is on it */
+static void panel_ring(SDL_Rect q, int cursor, int chosen)
+{
+    if (cursor && !bar_w) {
+        rbox(q.x - 7, q.y - 7, q.w + 14, q.h + 14, 15, 255, 255, 255);
+        rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 13, 0, 0, 0);
+    }
+    if (chosen) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 255, 170, 0);
+}
+
+/* what a brush leaves, black on paper, around cx, cy: in the panel and in the row of icons */
+static void brush_picture(int b, int cx, int cy)
+{
+    if (b == BR_ROUND) rbox(cx - 16, cy - 16, 33, 33, 16, 0, 0, 0);
+    if (b == BR_PENCIL) /* a line that grows darker along its way */
+        for (int i = -17; i <= 17; i++) { int c = 215 - (i + 17) * 6; box(cx + i - 3, cy - i - 3, 7, 7, c, c, c); }
+    if (b == BR_UPRIGHT) box(cx - 3, cy - 21, 7, 43, 0, 0, 0);
+    if (b == BR_LEVEL) box(cx - 21, cy - 3, 43, 7, 0, 0, 0);
+    if (b == BR_SLANT)
+        for (int i = -15; i <= 15; i++) box(cx + i - 3, cy - i - 3, 7, 7, 0, 0, 0);
+    if (b == BR_DOTS) {
+        static const signed char d[9][3] = { { -14, -10, 5 }, { 2, -16, 3 }, { 14, -6, 4 }, { -4, -2, 6 }, { 10, 8, 5 },
+                                             { -16, 8, 3 }, { -6, 14, 4 }, { 18, 18, 3 }, { 4, 18, 2 } };
+        for (int i = 0; i < 9; i++) rbox(cx + d[i][0] - d[i][2], cy + d[i][1] - d[i][2], 2 * d[i][2] + 1, 2 * d[i][2] + 1, d[i][2], 0, 0, 0);
+    }
+    if (brush_rake(b)) {
+        int ux = brush_hold(b) == 2 ? 0 : 1, uy = brush_hold(b) == 0 ? 0 : -1;
+        for (int i = -2; i <= 2; i++) rbox(cx + ux * i * 8 - 3, cy + uy * i * 8 - 3, 7, 7, 3, 0, 0, 0);
+    }
+}
+
+/* the second colour as an icon, half as high as the others; none: paper with a red line across */
+static void sec_icon(int x, int y, int w, int h)
+{
+    rbox(x, y, w, h, 9, 0, 0, 0);
+    rbox(x + 2, y + 2, w - 4, h - 4, 7, 255, 255, 255);
+    rbox(x + 5, y + 5, w - 10, h - 10, 4, 0, 0, 0);
+    if (sec_none) {
+        rbox(x + 7, y + 7, w - 14, h - 14, 3, 255, 255, 255);
+        SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
+        for (int o = 0; o < 2; o++) SDL_RenderDrawLine(ren, x + 8, y + h - 9 + o, x + w - 9, y + 7 + o);
+    } else rbox(x + 7, y + 7, w - 14, h - 14, 3, (int)(sec_color >> 16), (int)((sec_color >> 8) & 0xff), (int)(sec_color & 0xff));
 }
 
 /* the row of icons at the top of the drawing: tool, pen size, opacity, colour and layer */
@@ -11268,16 +11868,24 @@ static void hud_draw(void)
     layer_label(lay_active, lname, sizeof(lname));
     int lw = text_w(font_small, lname) + 28;
     if (lw < ICON_N) lw = ICON_N;
-    int ix0 = (int)(W / hud_k) / 2 - (4 * ICON_N + lw + 32) / 2;
+    int ix0 = (int)(W / hud_k) / 2 - (5 * ICON_N + lw + 40) / 2;
     hud_tool(ix0, 10);
+    if (icon_tex[2]) { /* the brush the pen has, as the colour menu shows it */
+        SDL_Rect q = { ix0 + ICON_N + 8, 10, ICON_N, ICON_N };
+        SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
+        brush_picture(pen_brush, q.x + ICON_N / 2, q.y + ICON_N / 2);
+    }
+    ix0 += ICON_N + 8;
     if (icon_tex[2]) { /* the pen size in mm and the opacity in percent, as numbers */
         char label[16];
         if (lay_type[lay_active] == OT_PANELS) snprintf(label, sizeof(label), "%g", tape_width()); /* the tape, in mm */
         else snprintf(label, sizeof(label), "%g", pen_sizes[pen_size_i]);
         num_icon(0, ix0 + ICON_N + 8, label, ICON_N);
-        snprintf(label, sizeof(label), "%d", (int)lroundf(pen_opacities[pen_opacity_i] * 100));
+        snprintf(label, sizeof(label), "%d", opacity_shown());
         num_icon(1, ix0 + 2 * (ICON_N + 8), label, ICON_N);
         hud_color(ix0 + 3 * (ICON_N + 8), 10);
+        sec_hud = (SDL_Rect){ ix0 + 3 * (ICON_N + 8), 10 + ICON_N + 4, lay_type[lay_active] ? 0 : ICON_N, ICON_N / 2 };
+        if (sec_hud.w) sec_icon(sec_hud.x, sec_hud.y, sec_hud.w, sec_hud.h); /* under the colour: the second colour */
         /* the layer being drawn on; struck through in red while it is hidden */
         num_icon(2, ix0 + 4 * (ICON_N + 8), lname, lw);
         if (!lay_vis[lay_active]) {
@@ -11295,6 +11903,7 @@ static void draw_frame(float dt)
     pen_poll();
     line_follow();
     line_hold_check(); /* a pen that rests sends nothing: the wait is watched here */
+    grad_hold_check();
     if (sel_dirty) { /* the box moved: move the ink with it (once per frame) and have the picture made afresh */
         sel_apply_points();
         sel_dirty = 0;
@@ -11359,18 +11968,26 @@ static void draw_frame(float dt)
     if (panel_open != panel_was) { panel_was = panel_open; need_present = 1; if (!panel_open) mix_save(); }
     if (panel_open) menu_in();
     if (panel_open) {
-        SDL_Rect f = swatch_rect(panel_obj ? 0 : PANEL_BRUSH), l = swatch_rect(PAL_N + TONES - 1);
-        int mix = mixer_on && !panel_obj;
+        SDL_Rect f = swatch_rect(panel_obj ? 0 : PANEL_BRUSH), l = panel_last();
+        int mix = mixer_on && !panel_obj && !panel_sec;
         rbox(f.x - PANEL_PAD, f.y - PANEL_PAD, l.x + l.w - f.x + 2 * PANEL_PAD + (mix ? 34 + MIX_N : 0), l.y + l.h - f.y + 2 * PANEL_PAD, 18, 0, 0, 0);
         for (int j = 0; j < CUSTOM_N; j++) { /* the colours of one's own; a place not filled yet is an empty frame */
             SDL_Rect q = custom_rect(j);
             uint32_t c = custom_col[j];
-            if (j < custom_n && c == panel_color()) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 235, 235, 235);
+            panel_ring(q, 0, j < custom_n && c == panel_color());
             rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
             if (j < custom_n) rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
             else rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, 8, 0, 0, 0);
         }
-        if (!panel_obj) { /* the button that shows the mixer, and the mixer */
+        if (panel_sec) { /* the second colour: "none" where the brushes begin, and what the panel is for */
+            SDL_Rect q = swatch_rect(PANEL_BRUSH);
+            panel_ring(q, 0, sec_none);
+            rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
+            SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
+            for (int o = 0; o < 3; o++) SDL_RenderDrawLine(ren, q.x + 6, q.y + q.h - 8 + o, q.x + q.w - 8, q.y + 5 + o);
+            text(font_small, "SECOND COLOUR", q.x + q.w + 18, q.y + q.h / 2 - 14, 0, (SDL_Color){ 235, 235, 235, 255 });
+        }
+        if (!panel_obj && !panel_sec) { /* the button that shows the mixer, and the mixer */
             const SDL_Color white = { 235, 235, 235, 255 }, black = { 0, 0, 0, 255 };
             static const char *tl[3] = { "PAINT", "SMEAR", "PICK" };
             SDL_Rect q = mixer_rect(0);
@@ -11409,44 +12026,52 @@ static void draw_frame(float dt)
             text(font_small, panel_part == 1 ? "FILL OF THE LETTERS: colour and tone      B done" : "OUTLINE OF THE LETTERS: colour and tone      B done",
                  f.x - PANEL_PAD + pw / 2, f.y - PANEL_PAD - 48, 1, (SDL_Color){ 235, 235, 235, 255 });
         }
-        for (int j = 0; j < PANEL_BRUSHES && !panel_obj; j++) { /* the brushes: what each leaves, black on paper */
+        for (int j = 0; j < PANEL_BRUSHES && !panel_obj && !panel_sec; j++) { /* the brushes: what each leaves, black on paper */
             SDL_Rect q = swatch_rect(PANEL_BRUSH + j);
             int cx = q.x + q.w / 2, cy = q.y + q.h / 2, b = panel_brush_id(j);
-            if (PANEL_BRUSH + j == panel_sel) rbox(q.x - 6, q.y - 6, q.w + 12, q.h + 12, 14, 255, 170, 0);
-            else if (b == pen_brush) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 150, 150, 150);
+            panel_ring(q, PANEL_BRUSH + j == panel_sel, b == pen_brush);
             rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
-            if (b == BR_ROUND) rbox(cx - 16, cy - 16, 33, 33, 16, 0, 0, 0);
-            if (b == BR_UPRIGHT) box(cx - 3, cy - 21, 7, 43, 0, 0, 0);
-            if (b == BR_LEVEL) box(cx - 21, cy - 3, 43, 7, 0, 0, 0);
-            if (b == BR_SLANT)
-                for (int i = -15; i <= 15; i++) box(cx + i - 3, cy - i - 3, 7, 7, 0, 0, 0);
-            if (b == BR_DOTS) {
-                static const signed char d[9][3] = { { -14, -10, 5 }, { 2, -16, 3 }, { 14, -6, 4 }, { -4, -2, 6 }, { 10, 8, 5 },
-                                                     { -16, 8, 3 }, { -6, 14, 4 }, { 18, 18, 3 }, { 4, 18, 2 } };
-                for (int i = 0; i < 9; i++) rbox(cx + d[i][0] - d[i][2], cy + d[i][1] - d[i][2], 2 * d[i][2] + 1, 2 * d[i][2] + 1, d[i][2], 0, 0, 0);
-            }
-            if (brush_rake(b)) {
-                int ux = brush_hold(b) == 2 ? 0 : 1, uy = brush_hold(b) == 0 ? 0 : -1;
-                for (int i = -2; i <= 2; i++) rbox(cx + ux * i * 8 - 3, cy + uy * i * 8 - 3, 7, 7, 3, 0, 0, 0);
-            }
+            brush_picture(b, cx, cy);
         }
-        for (int t = 0; t < TONES; t++) { /* the tones, shown in the pen colour on paper */
+        for (int t = 0; t < TONES && !panel_sec; t++) { /* the tones, shown in the pen colour on paper */
             SDL_Rect q = swatch_rect(PAL_N + t);
-            if (PAL_N + t == panel_sel) rbox(q.x - 6, q.y - 6, q.w + 12, q.h + 12, 14, 255, 170, 0);
-            else if (t == panel_tone()) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 150, 150, 150);
+            panel_ring(q, PAL_N + t == panel_sel, t == panel_tone());
             rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
             tone_swatch(t, q.x + 4, q.y + 4, q.w - 8, panel_color());
         }
         for (int i = 0; i < PAL_ROWS * PAL_COLS; i++) {
             SDL_Rect q = swatch_rect(i);
             uint32_t c = palette[i];
-            if (i == panel_sel) rbox(q.x - 6, q.y - 6, q.w + 12, q.h + 12, 14, 255, 170, 0);
-            else if (c == panel_color()) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 235, 235, 235);
+            panel_ring(q, i == panel_sel, c == panel_color());
             rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70); /* a rim so that black shows on black */
             rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
         }
     }
     if (panel_open) menu_out();
+    if (!panel_open && !lpanel_open && !overview) { /* a blend: the line between its two ends, and their handles */
+        const Stroke *gs = grad_stroke();
+        if (gs) {
+            int ax = (int)lroundf(ps_x(gs->gx0, gs->gy0)), ay = (int)lroundf(ps_y(gs->gx0, gs->gy0));
+            int bx = (int)lroundf(ps_x(gs->gx1, gs->gy1)), by = (int)lroundf(ps_y(gs->gx1, gs->gy1));
+            SDL_SetRenderDrawColor(ren, 40, 120, 255, 255);
+            for (int o = 0; o < 2; o++) SDL_RenderDrawLine(ren, ax + o, ay + o, bx + o, by + o);
+            if (gs->grad == 2) { /* from a centre: the ring it reaches */
+                float rr = sqrtf((float)((bx - ax) * (bx - ax) + (by - ay) * (by - ay)));
+                SDL_Point ring[65];
+                for (int o = 0; o < 2; o++) {
+                    for (int i = 0; i <= 64; i++) {
+                        float a = i * (6.2831853f / 64);
+                        ring[i].x = ax + (int)lroundf(cosf(a) * (rr + o));
+                        ring[i].y = ay + (int)lroundf(sinf(a) * (rr + o));
+                    }
+                    SDL_RenderDrawLines(ren, ring, 65);
+                }
+            }
+            /* round where it starts, square where it ends; the marked one in orange */
+            handle_at(ax, ay, 33, 21, 1, grad_sel == 0 ? 255 : 40, grad_sel == 0 ? 140 : 120, grad_sel == 0 ? 0 : 255);
+            handle_at(bx, by, 33, 21, 0, grad_sel == 1 ? 255 : 40, grad_sel == 1 ? 140 : 120, grad_sel == 1 ? 0 : 255);
+        }
+    }
     if (lasso_n > 0) {
         /* the outline so far, a ring around its starting point (bring the pen back there to fill), and,
            while the pen hovers, the straight line that putting it down would add */
@@ -11699,6 +12324,9 @@ static void button(int b)
             if (pen_size_i < 0) pen_size_i = 0;
             if (pen_size_i > PEN_SIZES - 1) pen_size_i = PEN_SIZES - 1;
             need_present = 1; /* the stroke being drawn keeps its size; the next one gets the new size */
+        } else if ((b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) &&
+                   grad_opacity_step(b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 1 : -1, 0)) { /* the marked end of a blend */
+            need_present = 1;
         } else if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { /* pen opacity */
             pen_opacity_i += (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) ? 1 : -1;
             if (pen_opacity_i < 0) pen_opacity_i = 0;
@@ -11713,6 +12341,8 @@ static void button(int b)
         } else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { /* pen <-> eraser */
             tool_toggle();
             need_present = 1;
+        } else if (b == SDL_CONTROLLER_BUTTON_B && grad_stroke()) { /* the handles of a blend are put away */
+            grad_end();
         } else if (b == SDL_CONTROLLER_BUTTON_B) {  /* back to the book */
             page_leave();
         }
@@ -11775,6 +12405,12 @@ static void fineliner_toggle(void)
         need_present = 1;
         return;
     }
+    if (tool_lasso) { /* with the lasso, it steps through what it fills with */
+        lasso_cancel();
+        fill_kind_next();
+        if (pen.touching) pen_block = 1;
+        return;
+    }
     if (brush_hold(pen_brush) >= 0) {
         /* the flat nib and the rake have six variants: level, slanted and upright, each with pressure and then as a fineliner */
         static const int flat[3] = { BR_LEVEL, BR_SLANT, BR_UPRIGHT }, rake[3] = { BR_RAKE_LEVEL, BR_RAKE, BR_RAKE_UPRIGHT };
@@ -11798,7 +12434,8 @@ static void fineliner_toggle(void)
  * other side of the screen.
  */
 enum { BK_NONE, BK_COLOR, BK_LAYERS, BK_TOOL, BK_VARIANT, BK_FILL, BK_SELECT, BK_WIDTH, BK_OPACITY, BK_PAGE, BK_UNDO, BK_REDO, BK_FLIPH, BK_FLIPV,
-       BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT, BK_A, BK_B, BK_X, BK_Y, BK_L1, BK_L2, BK_R1, BK_R2 };
+       BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT, BK_A, BK_B, BK_X, BK_Y, BK_L1, BK_L2, BK_R1, BK_R2,
+       BK_COLOR2 }; /* the second colour: a key half as high, under the colour key */
 #define BAR_W 96
 #define BAR_SLOTS 14
 #define BAR_GRIP 34
@@ -11812,7 +12449,10 @@ static int app_x(void) { return bar_left ? bar_w : 0; }
    leaves them their size. Held upright, they stand close together at the top, with back above the strip at the foot */
 static int bar_step(void) { int sh = H < W + bar_w ? H : W + bar_w; return (sh - BAR_GRIP) / BAR_SLOTS; }
 static int bar_foot(void) { return H - BAR_GRIP - (H - BAR_GRIP) % BAR_SLOTS; } /* where that strip begins */
-static int bar_slot_y(int s) { return s == BAR_SLOTS - 1 ? bar_foot() - bar_step() : s * bar_step(); }
+/* in the drawing the second place is half as high (the second colour), and the ones below it stand that much higher */
+static int bar_half(void);
+static int bar_slot_y(int s) { return s == BAR_SLOTS - 1 ? bar_foot() - bar_step() : s * bar_step() - (bar_half() && s >= 2 ? bar_step() / 2 : 0); }
+static int bar_slot_h(int s) { return bar_half() && s == 1 ? bar_step() / 2 : bar_step(); }
 
 /* the rest of the program draws into its own part of the screen, beside the bar */
 static void app_view(void)
@@ -11839,7 +12479,7 @@ static void bar_side_load(void)
 }
 
 /* what the key at a place is, as things stand */
-static int bar_key(int slot)
+static int bar_key0(int slot)
 {
     static const int named[BAR_SLOTS] = { BK_NONE, BK_NONE, BK_L1, BK_L2, BK_X, BK_Y, BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT, BK_R1, BK_R2, BK_A, BK_B };
     static const int inked[BAR_SLOTS] = { BK_COLOR, BK_LAYERS, BK_TOOL, BK_VARIANT, BK_FILL, BK_SELECT, BK_WIDTH, BK_OPACITY,
@@ -11887,10 +12527,25 @@ static int bar_key(int slot)
     return named[slot];
 }
 
+static int bar_half(void) { return mode == MODE_DRAW; }
+
+/* the key at a place of the bar. In the drawing the second colour has the second place, and all others but the
+   colour above it and back at the foot stand one place further down */
+static int bar_key(int slot)
+{
+    if (mode != MODE_DRAW || slot == 0 || slot == BAR_SLOTS - 1) return bar_key0(slot);
+    if (slot == 1) return !lpanel_open && !sel_active && !lay_type[lay_active] && !(panel_open && panel_obj) ? BK_COLOR2 : BK_NONE;
+    return bar_key0(slot - 1);
+}
+
 static void bar_do(int k)
 {
     switch (k) {
-    case BK_COLOR: top_button(0); break;
+    case BK_COLOR2: /* its panel; from the panel of the pen's colour straight over to it */
+        if (panel_open && panel_sec) panel_toggle();
+        else { if (panel_open) panel_toggle(); panel_open_sec(); }
+        break;
+    case BK_COLOR: if (panel_open && panel_sec) panel_toggle(); top_button(0); break; /* from the second colour's panel straight over */
     case BK_LAYERS: top_button(1); break;
     case BK_TOOL: case BK_L1: button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
     case BK_VARIANT: case BK_L2: fineliner_toggle(); break;
@@ -11899,7 +12554,7 @@ static void bar_do(int k)
     case BK_FILL: button(SDL_CONTROLLER_BUTTON_X); break;
     case BK_SELECT: case BK_Y: button(SDL_CONTROLLER_BUTTON_Y); break;
     case BK_WIDTH: pen_size_i = (pen_size_i + 1) % PEN_SIZES; break;          /* round and round */
-    case BK_OPACITY: pen_opacity_i = (pen_opacity_i + 1) % PEN_OPACITIES; break;
+    case BK_OPACITY: if (!grad_opacity_step(1, 1)) pen_opacity_i = (pen_opacity_i + 1) % PEN_OPACITIES; break;
     case BK_PAGE: button(SDL_CONTROLLER_BUTTON_LEFTSTICK); break;
     case BK_FLIPH: if (mode == MODE_DRAW && sel_active) sel_flip(0); break;
     case BK_FLIPV: if (mode == MODE_DRAW && sel_active) sel_flip(1); break;
@@ -11926,6 +12581,7 @@ static int bar_hit(float x, float y)
     if (y >= bar_foot()) return BAR_SLOTS;
     if (y >= bar_foot() - bar_step()) return BAR_SLOTS - 1;
     int s = (int)y / bar_step();
+    if (bar_half() && y >= bar_step()) s = y < bar_step() + bar_step() / 2 ? 1 : ((int)y + bar_step() / 2) / bar_step();
     return s >= BAR_SLOTS - 1 ? BAR_SLOTS + 1 : s < 0 ? 0 : s; /* BAR_SLOTS + 1: the empty part of the bar */
 }
 
@@ -12021,6 +12677,12 @@ static void bar_draw(void)
         SDL_Rect q = { bx + 6, bar_slot_y(s) + 3, bar_w - 12, sh - 6 };
         int cx = q.x + q.w / 2, cy = q.y + q.h / 2;
         if (k == BK_NONE) continue;
+        if (k == BK_COLOR2) { /* as wide as the icons, half as high */
+            int side = q.h < q.w ? q.h : q.w, hh = bar_slot_h(s) - 4;
+            if (down || (panel_open && panel_sec)) rbox(cx - side / 2 - 3, q.y - 4, side + 6, hh + 6, 10, 255, 140, 0);
+            sec_icon(cx - side / 2, q.y - 1, side, hh);
+            continue;
+        }
         int objs = mode == MODE_DRAW && !panel_open && !lpanel_open && !sel_active && lay_type[lay_active];
         int lists = mode == MODE_LIBRARY || mode == MODE_BOOK || (mode == MODE_DRAW && lpanel_open) || objs ||
                     (mode == MODE_DRAW && sel_active && !panel_open); /* there the keys are pictures */
@@ -12040,7 +12702,7 @@ static void bar_draw(void)
         int side = q.h < q.w ? q.h : q.w, top = q.y + (q.h - side) / 2;
         float sc = (float)side / ICON_N;
         int on = (k == BK_FILL && tool_lasso) || (k == BK_SELECT && tool_select) || (k == BK_PAGE && overview) ||
-                 (k == BK_COLOR && panel_open) || (k == BK_LAYERS && lpanel_open) ||
+                 (k == BK_COLOR && panel_open && !panel_sec) || (k == BK_LAYERS && lpanel_open) ||
                  (view >= 0 && k == (view == 1 ? BK_UP : view == 2 ? BK_DOWN : view == 3 ? BK_LEFT : BK_RIGHT)) ||
                  (lists && mode != MODE_DRAW && ((k == BK_Y && moving) || (k == BK_R1 && ex_open) || (k == BK_L1 && pn_open)));
         int pw = (int)(ICON_N * sc);
@@ -12099,7 +12761,7 @@ static void bar_draw(void)
             num_icon(0, ix, label, ICON_N);
             break;
         case BK_OPACITY:
-            snprintf(label, sizeof(label), "%d", (int)lroundf(pen_opacities[pen_opacity_i] * 100));
+            snprintf(label, sizeof(label), "%d", opacity_shown());
             num_icon(1, ix, label, ICON_N);
             break;
         case BK_COLOR: hud_color(ix, iy); break;
@@ -12588,7 +13250,60 @@ static void script_step(void)
         if (mode == MODE_DRAW && lay_type[lay_active]) { char sb[64]; obj_setting(lay_active, c - '3', 1, sb, sizeof(sb)); }
         break;
     case 'h': pen_tone = (pen_tone + 1) % TONES; break; /* the next tone */
-    case 'c': pen_color = pen_color == 0 ? 0xe02020 : pen_color == 0xe02020 ? 0xffffff : 0; break; /* black, red, white */
+    case 'c': pen_color_set(pen_color == 0 ? 0xe02020 : pen_color == 0xe02020 ? 0xffffff : 0); break; /* black, red, white */
+    case '<': /* the pen drags a handle of the blend that shows them (0 where it starts, 1 where it ends) a little way */
+        if (script[script_pos] && mode == MODE_DRAW) {
+            int k = script[script_pos++] - '0';
+            const Stroke *gs = grad_stroke();
+            if (gs) {
+                float hx = k ? gs->gx1 : gs->gx0, hy = k ? gs->gy1 : gs->gy0;
+                pen.sx = ps_x(hx, hy); pen.sy = ps_y(hx, hy);
+                pen.touching = pen.in_range = 1; pen_sample();
+                pen.sx += k ? 60 : -30; pen.sy += k ? -40 : 30; pen_sample();
+                pen.touching = 0; pen_sample();
+            }
+        }
+        break;
+    case '*': /* the pen taps the icon of the second colour at the top of the drawing */
+        if (mode == MODE_DRAW && sec_hud.w) {
+            pen.sx = (sec_hud.x + sec_hud.w / 2) * hud_k; pen.sy = (sec_hud.y + sec_hud.h / 2) * hud_k;
+            pen.touching = pen.in_range = 1; pen_sample();
+            pen.touching = 0; pen_sample();
+        }
+        break;
+    case '"': /* the pen taps "none" in the panel of the second colour */
+        if (mode == MODE_DRAW && panel_open && panel_sec) {
+            menu_units(1);
+            SDL_Rect q = swatch_rect(PANEL_BRUSH);
+            panel_tap(q.x + q.w / 2, q.y + q.h / 2);
+            menu_units(0);
+            pen_block = 0;
+        }
+        break;
+    case ',': /* the pen is put down on the blend drawn last and stays there; ' lifts it again */
+        if (mode == MODE_DRAW && tool_lasso)
+            for (int i = nstrokes - 1; i >= 0; i--)
+                if (strokes[i].fill && strokes[i].grad) {
+                    float mx = 0, my = 0;
+                    for (int k = 0; k < strokes[i].n; k++) { mx += strokes[i].pts[k].x; my += strokes[i].pts[k].y; }
+                    mx /= strokes[i].n; my /= strokes[i].n;
+                    pen.sx = ps_x(mx, my); pen.sy = ps_y(mx, my);
+                    pen.touching = pen.in_range = 1; pen_sample();
+                    break;
+                }
+        break;
+    case '\'': pen.touching = 0; pen_sample(); break;
+    case '\\': /* the handles are put away, and asked for again by the place of the blend drawn last */
+        if (mode == MODE_DRAW && tool_lasso)
+            for (int i = nstrokes - 1; i >= 0; i--)
+                if (strokes[i].fill && strokes[i].grad) {
+                    float mx = 0, my = 0;
+                    for (int k = 0; k < strokes[i].n; k++) { mx += strokes[i].pts[k].x; my += strokes[i].pts[k].y; }
+                    grad_end();
+                    printf("pick: %d\n", grad_pick(mx / strokes[i].n, my / strokes[i].n));
+                    break;
+                }
+        break;
     case 't': /* turn, enlarge and shift the selection box */
     case 'd': /* pull one corner of it away */
         if (mode == MODE_DRAW && sel_active) {
