@@ -8346,7 +8346,7 @@ static void ex_draw(void)
         else rbox(px + 24, ry, pw - 48, step - 8, 10, 0x2b, 0x2b, 0x2b);
         text(font_small, row[i], px + 44, ry + 9, 0, i == ex_row ? dark : white);
     }
-    text(font_small, "Up / down choose    A export    B back", W / 2, H - 46, 1, grey);
+    if (!bar_w) text(font_small, "Up / down choose    A export    B back", W / 2, H - 46, 1, grey); /* a tablet has no line of words at the foot */
 }
 
 static void lib_draw(void)
@@ -8405,7 +8405,8 @@ static void lib_draw(void)
 
     if (ex_open) { ex_draw(); return; }
     const char *hint = "Up / down move    A open / add    Y title    X delete    R1 export    MENU quit";
-    if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
+    if (bar_w) hint = ""; /* a tablet: no words about buttons, only what has to be said */
+    if (del_armed) hint = bar_w ? "Tap delete again to delete." : "Press X again to delete.  Any other button cancels.";
     if (export_msg[0]) hint = export_msg;
     text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
                                            : export_msg[0] ? (SDL_Color){ 130, 220, 150, 255 } : grey);
@@ -8649,13 +8650,14 @@ static void ui_draw_body(void)
             int live = i < 3 || (i < 6 ? book_pn.on : i == 6 || pn_page.fmt >= 0);
             text(font_small, row[i], px + 44, ry + 9, 0, i == pn_row ? dark : live ? white : grey);
         }
-        text(font_small, "Up / down choose    Left / right change    B done", W / 2, H - 46, 1, grey);
+        if (!bar_w) text(font_small, "Up / down choose    Left / right change    B done", W / 2, H - 46, 1, grey);
         return;
     }
     const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 settings   R1 export   MENU quit"
                                : "Arrows move      A open / add      X delete      R1 export      MENU quit";
-    if (del_armed) hint = "Press X again to delete.  Any other button cancels.";
-    if (moving) hint = "Arrows move the page.  A or Y puts it down.";
+    if (bar_w) hint = "";
+    if (del_armed) hint = bar_w ? "Tap delete again to delete." : "Press X again to delete.  Any other button cancels.";
+    if (moving && !bar_w) hint = "Arrows move the page.  A or Y puts it down.";
     if (export_msg[0]) hint = export_msg;
     text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
                                            : export_msg[0] ? (SDL_Color){ 130, 220, 150, 255 }
@@ -10604,7 +10606,7 @@ static void obj_overlay(void)
              : o->style == 1     ? "SPEED LINES: drag the box or its corners, the knob sets the direction"
                                  : "EFFECT: drag the box or its corners, the knob is the centre";
     }
-    if (bar_w && type == OT_BUBBLE) hint = ""; /* a tablet: no words under a bubble */
+    if (bar_w) hint = ""; /* a tablet: no words under the picture; the question mark explains */
     if (!hint[0]) return; /* the panels need no words */
     hint_in(880);
     rbox(W / 2 - 440, H - 58, 880, 44, 12, 0, 0, 0); /* between the two icons in the corners */
@@ -11806,7 +11808,11 @@ static Uint32 bar_next;   /* when a held arrow acts again */
 
 static int bar_x(void) { return bar_left ? 0 : W; }
 static int app_x(void) { return bar_left ? bar_w : 0; }
-static int bar_step(void) { return (H - BAR_GRIP) / BAR_SLOTS; }
+/* the keys are as high as they are with the screen lying on its long side, whichever way it is held: turning a tablet
+   leaves them their size. Held upright, they stand close together at the top, with back above the strip at the foot */
+static int bar_step(void) { int sh = H < W + bar_w ? H : W + bar_w; return (sh - BAR_GRIP) / BAR_SLOTS; }
+static int bar_foot(void) { return H - BAR_GRIP - (H - BAR_GRIP) % BAR_SLOTS; } /* where that strip begins */
+static int bar_slot_y(int s) { return s == BAR_SLOTS - 1 ? bar_foot() - bar_step() : s * bar_step(); }
 
 /* the rest of the program draws into its own part of the screen, beside the bar */
 static void app_view(void)
@@ -11917,8 +11923,10 @@ static void bar_do(int k)
 static int bar_hit(float x, float y)
 {
     if (!bar_w || x < bar_x() || x >= bar_x() + bar_w) return -1;
+    if (y >= bar_foot()) return BAR_SLOTS;
+    if (y >= bar_foot() - bar_step()) return BAR_SLOTS - 1;
     int s = (int)y / bar_step();
-    return s >= BAR_SLOTS ? BAR_SLOTS : s < 0 ? 0 : s;
+    return s >= BAR_SLOTS - 1 ? BAR_SLOTS + 1 : s < 0 ? 0 : s; /* BAR_SLOTS + 1: the empty part of the bar */
 }
 
 static void bar_press(int slot)
@@ -12010,7 +12018,7 @@ static void bar_draw(void)
     if (!icon_tex[0]) icons_make();
     for (int s = 0; s < BAR_SLOTS && icon_tex[2]; s++) {
         int k = bar_key(s), down = s == bar_down;
-        SDL_Rect q = { bx + 6, s * sh + 3, bar_w - 12, sh - 6 };
+        SDL_Rect q = { bx + 6, bar_slot_y(s) + 3, bar_w - 12, sh - 6 };
         int cx = q.x + q.w / 2, cy = q.y + q.h / 2;
         if (k == BK_NONE) continue;
         int objs = mode == MODE_DRAW && !panel_open && !lpanel_open && !sel_active && lay_type[lay_active];
@@ -12109,7 +12117,7 @@ static void bar_draw(void)
     }
     num_y = 10;
     {   /* the strip at the foot: two arrowheads, to the left and to the right */
-        int y0 = BAR_SLOTS * sh, cy = y0 + (H - y0) / 2, cx = bx + bar_w / 2, c = bar_down == BAR_SLOTS ? 255 : 120;
+        int y0 = bar_foot(), cy = y0 + (H - y0) / 2, cx = bx + bar_w / 2, c = bar_down == BAR_SLOTS ? 255 : 120;
         box(bx + 6, y0, bar_w - 12, 1, 70, 70, 70);
         box(cx - 14, cy - 1, 29, 3, c, c, c);
         for (int i = 0; i < 8; i++) {
@@ -12182,7 +12190,12 @@ static void finger(const SDL_Event *e)
     static float fx[2], fy[2];
     static int on_bar, n, tapping, moving_view;
     SDL_FingerID f = e->tfinger.fingerId;
-    float x = e->tfinger.x * (W + bar_w), y = e->tfinger.y * H;
+    /* SDL gives where a finger is within the part of the screen that is drawn into (the program's part, beside the
+       bar), from 0 to 1, and puts a finger outside it on its edge: a finger on the bar comes as exactly 0 or 1 */
+    float nx = e->tfinger.x, y = e->tfinger.y * H;
+    float x = app_x() + nx * W;
+    if (nx <= 0 && bar_left) x = bar_w * 0.5f;         /* on the bar at the left */
+    else if (nx >= 1 && !bar_left) x = W + bar_w * 0.5f; /* on the bar at the right */
     if (e->type == SDL_FINGERDOWN) {
         int s = bar_hit(x, y);
         if (s >= 0) {
@@ -12861,7 +12874,9 @@ int main(int argc, char **argv)
         int lng = ow > oh ? ow : oh, sht = ow > oh ? oh : ow; /* the same whichever way it is held */
         PS = lng / 1000 < sht / 700 ? lng / 1000 : sht / 700;
         if (PS < 1) PS = 1;
-        bar_w = BAR_W;
+        /* the bar is as wide as its keys are high (see bar_step), with a small margin at each side */
+        bar_w = (sht / PS - BAR_GRIP) / BAR_SLOTS + 10;
+        if (bar_w > BAR_W) bar_w = BAR_W;
         hud_k = 0.7f;
         hk = 0.5f;
         screen_fit(ow, oh);
