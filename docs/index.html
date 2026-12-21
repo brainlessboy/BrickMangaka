@@ -68,6 +68,7 @@ h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 
 /* install */
 #install { padding: 64px 24px 30px; }
+#android-install { padding: 10px 24px 30px; }
 .steps { counter-reset: step; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 54px 28px; }
 .steps > li { counter-increment: step; border: 4px solid var(--ink); padding: 54px 22px 22px; position: relative; box-shadow: 8px 8px 0 var(--ink); background: var(--paper); }
 .steps > li::before { content: counter(step); position: absolute; top: -26px; left: 18px; width: 56px; height: 56px; border-radius: 50%;
@@ -79,6 +80,8 @@ h1 { position: absolute; left: -9999px; } /* the name is drawn in the picture */
 .steps ul li { margin: 7px 0 0; padding: 0; }
 .steps ul li::marker { color: var(--pop); }
 .getit { margin: 0 0 54px; }
+.why { max-width: 760px; margin: 54px auto 40px; font-size: 19px; line-height: 1.55; }
+.why p { margin: 0 0 16px; }
 .notes { margin: 54px 0 0; border: 4px solid var(--ink); padding: 24px 22px 22px; box-shadow: 8px 8px 0 var(--ink); background: var(--paper); }
 .notes h3 { margin: 0 0 8px; font: 26px/1.1 "Bangers", "Arial Black", sans-serif; letter-spacing: 0.03em; }
 .notes ul { margin: 0; padding: 0 0 0 20px; font-size: 16px; list-style: square; }
@@ -366,6 +369,44 @@ footer a { color: var(--pop); }
       <li><strong>Rather build it yourself?</strong> The <a href="https://github.com/brainlessboy/BrickMangaka">source</a> comes with a build script; the README says how.</li>
     </ul>
   </div>
+</section>
+
+<div class="bar" id="android"><h2>Android?</h2></div>
+
+<section class="wrap" id="android-install">
+  <div class="why">
+    <p>Why an Android version? Is the Brick not perfect? Well, it actually is a great device. Paired with the best tablet, I was surprised how well the experience works. But honestly, how many people have a Trimui Brick and a Wacom tablet and are manga or comic artists? Most probably just me and some lonely crazy nerd on the other side of this planet.</p>
+    <p>Most artists, and they are right to do so, will opt for a tablet, and in the optimal case most people would go for an iPad and Procreate, or Clip Studio Paint, the de facto standard software for manga. The reason why I am building Mangaka is exactly this iPad dead end: I want to explore and try different ways of using digital devices to paint and eventually, with a little luck, inspire someone to question and reinvent instead of just following.</p>
+    <p><strong>A word of warning:</strong> this version was tested with the Wacom MovinkPad 11, my preferred device because of its natural and smooth drawing experience. If it is not working for your device, <a href="https://github.com/brainlessboy/BrickMangaka/issues/new" target="_blank" rel="noopener">leave a message</a> and let me know which device it is and which Android version it is running.</p>
+    <p>I am looking forward to your feedback and input. I will continue to improve it for both devices and maybe add new ideas, or even your idea. For now, good luck and have fun!</p>
+  </div>
+  <p class="go getit"><a class="btn pop" href="https://github.com/brainlessboy/BrickMangaka/releases/latest/download/Mangaka.apk">Download Mangaka.apk</a></p>
+  <ol class="steps">
+    <li>
+      <h3>Download</h3>
+      <ul>
+        <li>Open this page in the browser on your tablet</li>
+        <li>Press the download button above</li>
+        <li>No computer and no cable needed</li>
+      </ul>
+    </li>
+    <li>
+      <h3>Allow it</h3>
+      <ul>
+        <li>Tap the downloaded <strong>Mangaka.apk</strong></li>
+        <li>The first time, Android asks if the browser may install apps: switch on <strong>Allow from this source</strong></li>
+        <li>Android may say it does not know the developer. That is me. Carry on</li>
+      </ul>
+    </li>
+    <li>
+      <h3>Draw</h3>
+      <ul>
+        <li>Tap <strong>Install</strong>, then <strong>Open</strong></li>
+        <li>Tap your way to the first page</li>
+        <li>Pick up the pen</li>
+      </ul>
+    </li>
+  </ol>
 </section>
 
 <footer>
