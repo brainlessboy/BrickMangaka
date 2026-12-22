@@ -951,9 +951,11 @@ static void pn_show(const PageNo *c, int index)
     pn_no = c->on ? c->start + index : -1;
 }
 
+static void thumb_forget(int book, int page);
 static void book_delete(int book)
 {
     char dir[600], path[900];
+    thumb_forget(book, -1);
     book_path(dir, sizeof(dir), book);
     DIR *d = opendir(dir);
     if (d) {
@@ -979,6 +981,9 @@ static int bar_w, bar_left;
 /* A tablet's screen is also much larger than the Brick's: there the colour and the layers panel are shown smaller,
    in the middle of the screen (menu_k of their size), and the handles of what is being worked on are smaller too (hk). */
 static float menu_k = 1, hk = 1, hud_k = 1; /* hud_k: the icons at the top of the drawing, and undo and redo */
+static Uint32 input_tick; /* when the pen last touched or a button was last pressed: the small pictures of the lists wait while the user is at work */
+static int hud_top = 10; /* how far down the row of icons stands. A tablet keeps the strip at the very top of its screen
+                            (where its status bar hides) for itself: a pen put down there never reaches the program, so the row stands below it */
 /*
  * The canvas is larger than the screen by a margin on every side. When the
  * view moves, the picture just beyond the screen edge is already there, so
@@ -7510,6 +7515,7 @@ static int pick_color(float sx, float sy, uint32_t *c)
 static void pen_sample(void)
 {
     static int pen_was;
+    if (pen.touching) input_tick = SDL_GetTicks();
     if (help_pen()) { pen_was = 0; return; } /* the help window, or the question mark that opens it */
     int fresh = pen.touching && !pen_was; /* the pen was just put down */
     pen_was = pen.touching;
@@ -8069,7 +8075,7 @@ static int *book_pages;          /* number of pages in each book */
 static char (*book_titles)[TITLE_MAX]; /* "" = no title yet */
 static int *page_ids, npages;    /* pages of the open book */
 static SDL_Texture **thumbs;     /* small pictures of those pages */
-static char *thumb_done;
+static char *thumb_done, *thumb_miss; /* miss: no kept picture of it was found */
 static int cur_book, cur_page;   /* ids of the open book / page */
 static int sel_book, sel_page;   /* selected tile; one past the last item is the "+ new" tile */
 static int del_armed;            /* X was pressed once on the selected tile */
@@ -8102,6 +8108,7 @@ typedef struct {
     int ids[LIB_THUMBS], n;        /* the first pages of the book */
     SDL_Texture *tex[LIB_THUMBS];
     char done[LIB_THUMBS];
+    char miss[LIB_THUMBS]; /* no kept picture of it was found */
 } BookRow;
 static BookRow *rows;
 static int nrows;
@@ -8134,6 +8141,8 @@ static void library_scan(void)
 }
 
 /* the size of the current paper's small picture in a box of w x h */
+static void wait_screen(const char *msg);
+static void wait_note(const char *msg);
 static void thumb_fit(int w, int h, int *tw, int *th)
 {
     float z = w / PAGE_W_MM < h / PAGE_H_MM ? w / PAGE_W_MM : h / PAGE_H_MM;
@@ -8143,10 +8152,133 @@ static void thumb_fit(int w, int h, int *tw, int *th)
     if (*th < 1) *th = 1;
 }
 
-/* make a small picture of a page */
+/*
+ * The small pictures are kept as files, in the folder "thumbs" beside the books, so that the lists show them at once.
+ * A picture is made again only when its page has changed: at the moment the page is closed, behind a screen that
+ * asks to wait. Each file says which state of the page it shows (the page file's time and length, the book's paper);
+ * a file that does not match (a page that came from Google Drive, a book whose paper was changed) is made again
+ * when its list is shown.
+ * The file: 10 numbers of 4 bytes (a mark, width, height, the page file's time (2) and length (2), the paper's format,
+ * which way it lies, the screen's scale), then the pixels as pairs of a count and a colour.
+ */
+#define TH_MARK 0x3148544du
+static void thumb_file(char *out, size_t n, int book, int page, int big)
+{
+    snprintf(out, n, "%s/thumbs/b%04d_p%04d_%c.th", data_dir, book, page, big ? 'p' : 'l');
+}
+
+static int thumb_key(int book, int page, uint32_t key[7])
+{
+    char path[640];
+    struct stat st;
+    int v[2], fmt = 2, land = 0;
+    page_path(path, sizeof(path), book, page);
+    if (stat(path, &st) != 0) return 0;
+    snprintf(path, sizeof(path), "%s/book_%04d/format.txt", data_dir, book);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        if (fscanf(f, "%d %d", &v[0], &v[1]) == 2 && v[0] >= 0 && v[0] < PAPER_FMTS) { fmt = v[0]; land = v[1] != 0; }
+        fclose(f);
+    }
+    uint64_t t = (uint64_t)st.st_mtime, len = (uint64_t)st.st_size;
+    key[0] = (uint32_t)t; key[1] = (uint32_t)(t >> 32);
+    key[2] = (uint32_t)len; key[3] = (uint32_t)(len >> 32);
+    key[4] = (uint32_t)fmt; key[5] = (uint32_t)land; key[6] = (uint32_t)PS;
+    return 1;
+}
+
+/* the kept picture of a page, if there is one and it shows the page as it is now */
+static SDL_Texture *thumb_kept(int book, int page, int big)
+{
+    char path[700];
+    uint32_t key[7], head[10];
+    if (!thumb_key(book, page, key)) return NULL;
+    thumb_file(path, sizeof(path), book, page, big);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    SDL_Texture *t = NULL;
+    uint32_t *px = NULL;
+    if (fread(head, 4, 10, f) == 10 && head[0] == TH_MARK && memcmp(head + 3, key, sizeof(uint32_t) * 7) == 0 &&
+        head[1] >= 1 && head[1] <= (uint32_t)(THUMB_W * PS) && head[2] >= 1 && head[2] <= (uint32_t)(THUMB_H * PS)) {
+        size_t n = (size_t)head[1] * head[2], at = 0;
+        uint32_t run[2];
+        px = malloc(n * 4);
+        while (px && at < n && fread(run, 4, 2, f) == 2 && run[0] >= 1 && run[0] <= n - at)
+            for (uint32_t k = 0; k < run[0]; k++) px[at++] = run[1];
+        if (px && at == n) {
+            t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, (int)head[1], (int)head[2]);
+            if (t) SDL_UpdateTexture(t, NULL, px, (int)head[1] * 4);
+        }
+    }
+    free(px);
+    fclose(f);
+    return t;
+}
+
+static void thumb_keep(int book, int page, int big, const uint32_t *px, int w, int h)
+{
+    char path[700], tmp[720];
+    uint32_t key[7], head[10] = { TH_MARK, (uint32_t)w, (uint32_t)h };
+    if (!thumb_key(book, page, key)) return;
+    memcpy(head + 3, key, sizeof(key));
+    snprintf(path, sizeof(path), "%s/thumbs", data_dir);
+    mkdir(path, 0755);
+    thumb_file(path, sizeof(path), book, page, big);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    int ok = fwrite(head, 4, 10, f) == 10;
+    size_t n = (size_t)w * h;
+    for (size_t at = 0; ok && at < n;) {
+        uint32_t run[2] = { 1, px[at] };
+        while (at + run[0] < n && px[at + run[0]] == run[1]) run[0]++;
+        ok = fwrite(run, 4, 2, f) == 2;
+        at += run[0];
+    }
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) unlink(tmp);
+}
+
+/* the kept pictures of two pages change places, as the pages do */
+static void thumb_swap(int book, int pa, int pb)
+{
+    for (int big = 0; big < 2; big++) {
+        char a[700], b[700], t[720];
+        thumb_file(a, sizeof(a), book, pa, big);
+        thumb_file(b, sizeof(b), book, pb, big);
+        snprintf(t, sizeof(t), "%s.swap", a);
+        rename(a, t);
+        rename(b, a);
+        rename(t, b);
+    }
+}
+
+static void thumb_forget(int book, int page) /* page < 0: every page of the book */
+{
+    char path[700];
+    if (page >= 0) {
+        for (int big = 0; big < 2; big++) { thumb_file(path, sizeof(path), book, page, big); unlink(path); }
+        return;
+    }
+    char dir[600], pre[16];
+    snprintf(dir, sizeof(dir), "%s/thumbs", data_dir);
+    snprintf(pre, sizeof(pre), "b%04d_", book);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, pre, strlen(pre)) != 0) continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        unlink(path);
+    }
+    closedir(d);
+}
+
+/* make a small picture of a page, and keep it */
 static SDL_Texture *thumb_render(int book, int page, int w, int h)
 {
     static uint32_t *buf, *lay; /* large enough for both thumbnail sizes, in the screen's own pixels */
+    int big = (w == THUMB_W);
     if (!buf) buf = malloc((size_t)THUMB_W * THUMB_H * PS * PS * 4);
     if (!lay) lay = malloc((size_t)THUMB_W * THUMB_H * PS * PS * 4);
     if (!buf || !lay) return NULL;
@@ -8168,14 +8300,90 @@ static SDL_Texture *thumb_render(int book, int page, int w, int h)
     strokes_clear();
     page_paper.fmt = -1;
     paper_apply(&page_paper);
+    thumb_keep(book, page, big, buf, w, h);
     SDL_Texture *t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h);
     if (t) SDL_UpdateTexture(t, NULL, buf, w * 4);
     return t;
 }
 
-/* library: make one missing page picture, rows on screen first; returns 1 if one was made */
-static int lib_thumb_make_next(void)
+/*
+ * The page is being closed: its small pictures are the picture of the drawing itself (the canvas), made smaller.
+ * That works as it stands when the canvas shows the whole page, upright and without a page number. Otherwise the
+ * canvas holds only a part of the page, and the whole page is put on it once first, behind a screen that asks to wait.
+ * Nothing is done for a page that was not changed.
+ */
+static void thumbs_from_canvas(int stale)
 {
+    int have = 1;
+    for (int big = 0; big < 2; big++) {
+        SDL_Texture *t = thumb_kept(cur_book, cur_page, big);
+        if (t) SDL_DestroyTexture(t);
+        else have = 0;
+    }
+    if (have || !canvas) return;
+    float px = CW * 0.5f - shown.cx * shown.zoom, py = CH * 0.5f - shown.cy * shown.zoom;
+    float pw = PAGE_W_MM * shown.zoom, ph = PAGE_H_MM * shown.zoom;
+    int whole = !stale && pn_no < 0 && shown.rot == 0 && shown.zoom > 0 &&
+                px >= -0.5f && py >= -0.5f && px + pw <= CW + 0.5f && py + ph <= CH + 0.5f;
+    if (!whole) {
+        wait_screen("Updating the page ...");
+        int opn = pn_no;
+        float z = CW / PAGE_W_MM < CH / PAGE_H_MM ? CW / PAGE_W_MM : CH / PAGE_H_MM;
+        pn_no = -1;
+        render_sync(canvas, layers, (View){ z, PAGE_W_MM * 0.5f, PAGE_H_MM * 0.5f, 0, 1, 0 }, nstrokes);
+        pn_no = opn;
+        shown = rv;
+        px = CW * 0.5f - shown.cx * shown.zoom;
+        py = CH * 0.5f - shown.cy * shown.zoom;
+        pw = PAGE_W_MM * shown.zoom;
+        ph = PAGE_H_MM * shown.zoom;
+    }
+    for (int big = 0; big < 2; big++) {
+        int w, h;
+        thumb_fit(big ? THUMB_W : LT_W, big ? THUMB_H : LT_H, &w, &h);
+        w *= PS;
+        h *= PS;
+        uint32_t *out = malloc((size_t)w * h * 4);
+        if (!out) return;
+        for (int y = 0; y < h; y++) {
+            int ya = (int)floorf(py + y * ph / h), yb = (int)ceilf(py + (y + 1) * ph / h);
+            if (ya < 0) ya = 0;
+            if (yb > CH) yb = CH;
+            if (yb <= ya) { if (ya >= CH) ya = CH - 1; yb = ya + 1; }
+            for (int x = 0; x < w; x++) {
+                int xa = (int)floorf(px + x * pw / w), xb = (int)ceilf(px + (x + 1) * pw / w);
+                if (xa < 0) xa = 0;
+                if (xb > CW) xb = CW;
+                if (xb <= xa) { if (xa >= CW) xa = CW - 1; xb = xa + 1; }
+                uint32_t a = 0, r = 0, g = 0, b = 0, n = (uint32_t)((xb - xa) * (yb - ya));
+                for (int v = ya; v < yb; v++) {
+                    const uint32_t *row = canvas + (size_t)v * CW;
+                    for (int u = xa; u < xb; u++) { uint32_t c = row[u]; a += c >> 24; r += (c >> 16) & 255; g += (c >> 8) & 255; b += c & 255; }
+                }
+                out[(size_t)y * w + x] = ((a / n) << 24) | ((r / n) << 16) | ((g / n) << 8) | (b / n);
+            }
+        }
+        thumb_keep(cur_book, cur_page, big, out, w, h);
+        free(out);
+    }
+}
+
+/* library: make one missing page picture, rows on screen first; returns 1 if one was made */
+static int lib_thumb_make_next(int make)
+{
+    int got = 0;
+    Uint32 t0 = SDL_GetTicks();
+    for (int j = 0; j < nrows; j++) { /* the kept ones first: they take no time to speak of */
+        int i = (lib_top + j) % nrows;
+        for (int k = 0; k < rows[i].n; k++) {
+            if (rows[i].done[k] || rows[i].miss[k]) continue;
+            if (SDL_GetTicks() - t0 > 12) return 1;
+            rows[i].tex[k] = thumb_kept(book_ids[i], rows[i].ids[k], 0);
+            if (rows[i].tex[k]) { rows[i].done[k] = 1; got = 1; }
+            else rows[i].miss[k] = 1;
+        }
+    }
+    if (got || !make) return got;
     for (int j = 0; j < nrows; j++) {
         int i = (lib_top + j) % nrows;
         for (int k = 0; k < rows[i].n; k++) {
@@ -8194,8 +8402,10 @@ static void thumbs_free(void)
         if (thumbs && thumbs[i]) SDL_DestroyTexture(thumbs[i]);
     free(thumbs);
     free(thumb_done);
+    free(thumb_miss);
     thumbs = NULL;
     thumb_done = NULL;
+    thumb_miss = NULL;
 }
 
 static void book_scan(void)
@@ -8206,11 +8416,22 @@ static void book_scan(void)
     npages = scan_ids(dir, "page_", ".mdp", &page_ids);
     thumbs = calloc((size_t)(npages ? npages : 1), sizeof(SDL_Texture *));
     thumb_done = calloc((size_t)(npages ? npages : 1), 1);
+    thumb_miss = calloc((size_t)(npages ? npages : 1), 1);
 }
 
 /* make the small picture of one page; returns 1 if one was made */
-static int thumb_make_next(void)
+static int thumb_make_next(int make)
 {
+    int got = 0;
+    Uint32 t0 = SDL_GetTicks();
+    for (int i = 0; i < npages; i++) { /* the kept ones first: they take no time to speak of */
+        if (thumb_done[i] || thumb_miss[i]) continue;
+        if (SDL_GetTicks() - t0 > 12) return 1;
+        thumbs[i] = thumb_kept(cur_book, page_ids[i], 1);
+        if (thumbs[i]) { thumb_done[i] = 1; got = 1; }
+        else thumb_miss[i] = 1;
+    }
+    if (got || !make) return got;
     for (int i = 0; i < npages; i++) {
         if (thumb_done[i]) continue;
         thumbs[i] = thumb_render(cur_book, page_ids[i], THUMB_W, THUMB_H);
@@ -8222,6 +8443,7 @@ static int thumb_make_next(void)
 
 static void page_open(int page)
 {
+    wait_note("Opening ..."); /* a page with much on it takes a while to be put on the screen */
     cur_page = page;
     pn_no = -1;
     for (int i = 0; i < npages; i++)
@@ -8258,8 +8480,10 @@ static void page_leave(void)
     sel_commit();
     redo_clear();
     gone_clear();
+    int stale = rerender_pending || job_active; /* the picture on the canvas is behind what was drawn */
     job_drain();
     page_close();
+    thumbs_from_canvas(stale);
     pn_no = -1; /* the small pictures of pages carry no number */
     page_paper.fmt = -1; /* and the list of pages is laid out for the book's paper */
     paper_apply(&page_paper);
@@ -8305,6 +8529,8 @@ static void page_move(int from, int to)
         if (rename(spare, b) != 0) { printf("move %s: %s\n", spare, strerror(errno)); return; }
         SDL_Texture *t = thumbs[from]; thumbs[from] = thumbs[next]; thumbs[next] = t;
         char d = thumb_done[from]; thumb_done[from] = thumb_done[next]; thumb_done[next] = d;
+        d = thumb_miss[from]; thumb_miss[from] = thumb_miss[next]; thumb_miss[next] = d;
+        thumb_swap(cur_book, page_ids[from], page_ids[next]);
         from = next;
     }
     sel_page = to;
@@ -9627,7 +9853,7 @@ static int link_tick(void)
     if (link_state != LINK_WAIT || (Sint32)(SDL_GetTicks() - link_next) < 0) return 0;
     if ((Sint32)(SDL_GetTicks() - link_until) > 0) {
         link_state = LINK_FAILED;
-        snprintf(link_note, sizeof(link_note), "The code is no longer valid. Press A for a new one.");
+        snprintf(link_note, sizeof(link_note), bar_w ? "The code is no longer valid." : "The code is no longer valid. Press A for a new one.");
         return 1;
     }
     snprintf(set, sizeof(set), "url = \"https://oauth2.googleapis.com/token\"\n"
@@ -9653,8 +9879,8 @@ static int link_tick(void)
     printf("google: connecting failed (%d) %.200s\n", code, ans);
     fflush(stdout);
     link_state = LINK_FAILED;
-    snprintf(link_note, sizeof(link_note), strcmp(err, "access_denied") == 0 ? "Access was not given. Press A to try again."
-                                                                             : "That did not work. Press A to try again.");
+    snprintf(link_note, sizeof(link_note), "%s%s", strcmp(err, "access_denied") == 0 ? "Access was not given." : "That did not work.",
+             bar_w ? "" : " Press A to try again.");
     return 1;
 }
 
@@ -9991,6 +10217,7 @@ static void pn_button(int b)
         if (thumbs[sel_page]) SDL_DestroyTexture(thumbs[sel_page]);
         thumbs[sel_page] = NULL;
         thumb_done[sel_page] = 0; /* its small picture is made again */
+        thumb_miss[sel_page] = 0;
         return;
     }
     PageNo *c = &book_pn;
@@ -10350,7 +10577,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.1"
+#define APP_VERSION "0.4.2"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
 static int ab_open;
@@ -10583,6 +10810,7 @@ static void ui_button(int b)
             char path[640];
             page_path(path, sizeof(path), cur_book, page_ids[sel_page]);
             if (unlink(path) != 0) printf("delete %s: %s\n", path, strerror(errno));
+            thumb_forget(cur_book, page_ids[sel_page]);
             book_scan();
             if (sel_page > npages) sel_page = npages;
         } else {
@@ -10747,17 +10975,17 @@ static void lib_draw(void)
         if (armed) {
             rbox(x + 8, y + 8, 184, ROW_H - 16, 8, 230, 40, 40); /* covers the title and page count */
             text(font_small, "Delete?", x + 98, y + ROW_H / 2 - 32, 1, white);
-            text(font_small, "X again", x + 98, y + ROW_H / 2 + 2, 1, white);
+            if (!bar_w) text(font_small, "X again", x + 98, y + ROW_H / 2 + 2, 1, white); /* a tablet: no words about what to press, anywhere; the question mark explains */
         }
     }
     if (nbooks == 0)
-        text(font_small, "No books yet. Press A to make one.", ROW_X + 24, ROW_Y + ROW_H + 30, 0, grey);
+        text(font_small, bar_w ? "No books yet." : "No books yet. Press A to make one.", ROW_X + 24, ROW_Y + ROW_H + 30, 0, grey);
 
     if (ex_open) { ex_draw(); return; }
     if (ab_open) { ab_draw(); return; }
     const char *hint = "Up / down move    A open / add    Y title    X delete    R1 export    B about    MENU quit";
     if (bar_w) hint = ""; /* a tablet: no words about buttons, only what has to be said */
-    if (del_armed) hint = bar_w ? "Tap delete again to delete." : "Press X again to delete.  Any other button cancels.";
+    if (del_armed) hint = bar_w ? "" : "Press X again to delete.  Any other button cancels.";
     if (export_msg[0]) hint = export_msg;
     text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
                                            : export_msg[0] ? (SDL_Color){ 130, 220, 150, 255 } : grey);
@@ -10835,8 +11063,9 @@ static void title_draw(void)
         SDL_RenderDrawLine(ren, ix - 14, iy, ix + 14, iy);
         SDL_RenderDrawLine(ren, ix, iy - 14, ix, iy + 14);
     }
-    text(font_small, title_obj ? "Arrows + A or pen: type     B delete     L1 / R1 size     X style     Y done"
-                               : "Arrows + A type, or tap keys with the pen      B delete      Y done", W / 2, H - 46, 1, grey);
+    if (!bar_w)
+        text(font_small, title_obj ? "Arrows + A or pen: type     B delete     L1 / R1 size     X style     Y done"
+                                   : "Arrows + A type, or tap keys with the pen      B delete      Y done", W / 2, H - 46, 1, grey);
 }
 
 /* the screen on which Google Drive is connected: where to go on the phone, and the code to type there */
@@ -10861,11 +11090,12 @@ static void link_draw(void)
         text(font_small, "3.  Choose your Google account and allow.", tx, 430, 0, white);
         text(font_small, "Mangaka can then only reach the files", tx, 490, 0, grey);
         text(font_small, "it has sent itself, nothing else in your Drive.", tx, 522, 0, grey);
-        text(font_small, "Waiting for you to finish on the phone ...          B  not now", W / 2, H - 46, 1, grey);
+        text(font_small, bar_w ? "Waiting for you to finish on the phone ..." : "Waiting for you to finish on the phone ...          B  not now", W / 2, H - 46, 1, grey);
     } else {
         text(font_small, link_note, W / 2, H / 2 - 30, 1, link_state == LINK_DONE ? (SDL_Color){ 130, 220, 150, 255 } : white);
-        text(font_small, link_state == LINK_DONE ? "A or B  back.  Then R1 again to export." : "A  try again          B  not now (exports stay on the SD card)",
-             W / 2, H - 46, 1, grey);
+        if (!bar_w)
+            text(font_small, link_state == LINK_DONE ? "A or B  back.  Then R1 again to export." : "A  try again          B  not now (exports stay on the SD card)",
+                 W / 2, H - 46, 1, grey);
     }
 }
 
@@ -10888,6 +11118,32 @@ static void ui_draw(void)
     ui_draw_body();
     ui_units(0);
     app_view();
+}
+
+/* a screen that says to wait, shown before work during which nothing else happens */
+static void wait_screen(const char *msg)
+{
+    const SDL_Color white = { 235, 235, 235, 255 };
+    if (ui_k != 1) { view_scale(ui_k); ui_units(1); }
+    SDL_SetRenderDrawColor(ren, 40, 40, 40, 255);
+    SDL_RenderClear(ren);
+    text(font_small, msg, W / 2, H / 2 - 14, 1, white);
+    if (ui_k != 1) { ui_units(0); app_view(); }
+    present();
+}
+
+/* the same, as a note laid over the list that is on the screen */
+static void wait_note(const char *msg)
+{
+    const SDL_Color black = { 0, 0, 0, 255 };
+    if (mode != MODE_LIBRARY && mode != MODE_BOOK) return;
+    ui_draw();
+    if (ui_k != 1) { view_scale(ui_k); ui_units(1); }
+    rbox(W / 2 - 174, H / 2 - 44, 348, 88, 16, 0, 0, 0);
+    rbox(W / 2 - 170, H / 2 - 40, 340, 80, 12, 255, 255, 255);
+    text(font_small, msg, W / 2, H / 2 - 14, 1, black);
+    if (ui_k != 1) { ui_units(0); app_view(); }
+    present();
 }
 
 static void ui_draw_body(void)
@@ -10966,13 +11222,13 @@ static void ui_draw_body(void)
         if (armed) {
             box(tx, ty + th / 2 - 34, tw, 68, 230, 40, 40);
             text(font_small, "Delete?", tx + tw / 2, ty + th / 2 - 30, 1, white);
-            text(font_small, "X again", tx + tw / 2, ty + th / 2 + 2, 1, white);
+            if (!bar_w) text(font_small, "X again", tx + tw / 2, ty + th / 2 + 2, 1, white);
         }
     }
 
     if (count == 0)
-        text(font_small, in_book ? "This book has no pages yet. Press A to add one."
-                                 : "No books yet. Press A to make one.", GRID_X + CELL_W + 17, GRID_Y + 100, 0, grey);
+        text(font_small, in_book ? (bar_w ? "This book has no pages yet." : "This book has no pages yet. Press A to add one.")
+                                 : (bar_w ? "No books yet." : "No books yet. Press A to make one."), GRID_X + CELL_W + 17, GRID_Y + 100, 0, grey);
 
     if (ex_open) { ex_draw(); return; }
     if (in_book && pn_open) { /* the settings of the book, over the pages */
@@ -11007,7 +11263,7 @@ static void ui_draw_body(void)
     const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 settings   R1 export   MENU quit"
                                : "Arrows move      A open / add      X delete      R1 export      MENU quit";
     if (bar_w) hint = "";
-    if (del_armed) hint = bar_w ? "Tap delete again to delete." : "Press X again to delete.  Any other button cancels.";
+    if (del_armed) hint = bar_w ? "" : "Press X again to delete.  Any other button cancels.";
     if (moving && !bar_w) hint = "Arrows move the page.  A or Y puts it down.";
     if (export_msg[0]) hint = export_msg;
     text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
@@ -13430,11 +13686,11 @@ static void lpanel_draw(void)
         if (!lay_vis[id]) rbox(q.x + q.w - 49, q.y + (q.h - 30) / 2 + 3, 24, 24, 5, bg, bg, bg);
         if (lpanel_del && row == lpanel_sel) {
             rbox(q.x, q.y, q.w, q.h, 10, 230, 40, 40);
-            text(font_small, bar_w ? "Delete this layer?  Tap delete again" : "Delete this layer?  X or delete again", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+            text(font_small, bar_w ? "Delete this layer?" : "Delete this layer?  X or delete again", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
         }
         if (lpanel_mrg && row == lpanel_sel) {
             rbox(q.x, q.y, q.w, q.h, 10, 230, 40, 40);
-            text(font_small, "Merge into the layer below?  Tap merge again", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+            text(font_small, bar_w ? "Merge into the layer below?" : "Merge into the layer below?  Tap merge again", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
         }
     }
     if (lay_n > LP_VIS) { /* how far the list is scrolled */
@@ -13799,10 +14055,10 @@ static void hud_draw(void)
     if (lw < ICON_N) lw = ICON_N;
     int ix0 = (int)(W / hud_k) / 2 - (5 * ICON_N + lw + 40) / 2;
     memset(hud_rect, 0, sizeof(hud_rect));
-    hud_rect[HUD_TOOL] = (SDL_Rect){ ix0, 10, ICON_N, ICON_N };
-    hud_tool(ix0, 10);
+    hud_rect[HUD_TOOL] = (SDL_Rect){ ix0, hud_top, ICON_N, ICON_N };
+    hud_tool(ix0, hud_top);
     if (icon_tex[2]) { /* the brush the pen has, as the colour menu shows it */
-        SDL_Rect q = { ix0 + ICON_N + 8, 10, ICON_N, ICON_N };
+        SDL_Rect q = { ix0 + ICON_N + 8, hud_top, ICON_N, ICON_N };
         hud_rect[HUD_BRUSH] = q;
         SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
         brush_picture(pen_brush, q.x + ICON_N / 2, q.y + ICON_N / 2);
@@ -13815,13 +14071,13 @@ static void hud_draw(void)
         num_icon(0, ix0 + ICON_N + 8, label, ICON_N);
         snprintf(label, sizeof(label), "%d", opacity_shown());
         num_icon(1, ix0 + 2 * (ICON_N + 8), label, ICON_N);
-        hud_rect[HUD_SIZE] = (SDL_Rect){ ix0 + ICON_N + 8, 10, ICON_N, ICON_N };
-        hud_rect[HUD_OPACITY] = (SDL_Rect){ ix0 + 2 * (ICON_N + 8), 10, ICON_N, ICON_N };
-        hud_rect[HUD_COLOR] = (SDL_Rect){ ix0 + 3 * (ICON_N + 8), 10, ICON_N, ICON_N };
-        hud_rect[HUD_LAYER] = (SDL_Rect){ ix0 + 4 * (ICON_N + 8), 10, lw, ICON_N };
-        if (pick_armed == 1) rbox(hud_rect[HUD_COLOR].x - 4, 6, ICON_N + 8, ICON_N + 8, 12, 255, 170, 0); /* waiting for a colour: ringed in orange */
-        hud_color(ix0 + 3 * (ICON_N + 8), 10);
-        sec_hud = (SDL_Rect){ ix0 + 3 * (ICON_N + 8), 10 + ICON_N + 4, lay_type[lay_active] ? 0 : ICON_N, ICON_N / 2 };
+        hud_rect[HUD_SIZE] = (SDL_Rect){ ix0 + ICON_N + 8, hud_top, ICON_N, ICON_N };
+        hud_rect[HUD_OPACITY] = (SDL_Rect){ ix0 + 2 * (ICON_N + 8), hud_top, ICON_N, ICON_N };
+        hud_rect[HUD_COLOR] = (SDL_Rect){ ix0 + 3 * (ICON_N + 8), hud_top, ICON_N, ICON_N };
+        hud_rect[HUD_LAYER] = (SDL_Rect){ ix0 + 4 * (ICON_N + 8), hud_top, lw, ICON_N };
+        if (pick_armed == 1) rbox(hud_rect[HUD_COLOR].x - 4, hud_top - 4, ICON_N + 8, ICON_N + 8, 12, 255, 170, 0); /* waiting for a colour: ringed in orange */
+        hud_color(ix0 + 3 * (ICON_N + 8), hud_top);
+        sec_hud = (SDL_Rect){ ix0 + 3 * (ICON_N + 8), hud_top + ICON_N + 4, lay_type[lay_active] ? 0 : ICON_N, ICON_N / 2 };
         if (sec_hud.w && pick_armed == 2) rbox(sec_hud.x - 4, sec_hud.y - 4, sec_hud.w + 8, sec_hud.h + 8, 12, 255, 170, 0);
         if (sec_hud.w) sec_icon(sec_hud.x, sec_hud.y, sec_hud.w, sec_hud.h); /* under the colour: the second colour */
         /* the layer being drawn on; struck through in red while it is hidden */
@@ -13829,7 +14085,7 @@ static void hud_draw(void)
         if (!lay_vis[lay_active]) {
             int lx = ix0 + 4 * (ICON_N + 8);
             SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
-            for (int k = -1; k <= 1; k++) SDL_RenderDrawLine(ren, lx + 10, 10 + ICON_N - 12 + k, lx + lw - 10, 22 + k);
+            for (int k = -1; k <= 1; k++) SDL_RenderDrawLine(ren, lx + 10, hud_top + ICON_N - 12 + k, lx + lw - 10, hud_top + 12 + k);
         }
     }
 }
@@ -13966,7 +14222,8 @@ static void draw_frame(float dt)
         if (panel_obj) { /* what is being set, and how to get back */
             int pw = l.x + l.w - f.x + 2 * PANEL_PAD;
             rbox(f.x - PANEL_PAD, f.y - PANEL_PAD - 58, pw, 48, 14, 0, 0, 0);
-            text(font_small, panel_part == 1 ? "FILL OF THE LETTERS: colour and tone      B done" : "OUTLINE OF THE LETTERS: colour and tone      B done",
+            text(font_small, bar_w ? (panel_part == 1 ? "FILL OF THE LETTERS: colour and tone" : "OUTLINE OF THE LETTERS: colour and tone")
+                                   : panel_part == 1 ? "FILL OF THE LETTERS: colour and tone      B done" : "OUTLINE OF THE LETTERS: colour and tone      B done",
                  f.x - PANEL_PAD + pw / 2, f.y - PANEL_PAD - 48, 1, (SDL_Color){ 235, 235, 235, 255 });
         }
         for (int j = 0; j < PANEL_BRUSHES && !panel_obj && !panel_sec; j++) { /* the brushes: what each leaves, black on paper */
@@ -14006,8 +14263,10 @@ static void draw_frame(float dt)
                     if (t) SDL_RenderCopy(ren, t, NULL, &q);
                 } else {
                     rbox(q.x, q.y, q.w, q.h, 9, 0, 0, 0);
-                    text(font_small, "Tap one of your brushes,", q.x + q.w / 2, q.y + 12, 1, white);
-                    text(font_small, "or an empty place", q.x + q.w / 2, q.y + 42, 1, white);
+                    if (!bar_w) {
+                        text(font_small, "Tap one of your brushes,", q.x + q.w / 2, q.y + 12, 1, white);
+                        text(font_small, "or an empty place", q.x + q.w / 2, q.y + 42, 1, white);
+                    }
                 }
                 for (int k = 1; k <= BD_ROWS && j >= 0; k++) {
                     char v[24];
@@ -14274,6 +14533,7 @@ static int physical_button(int b)
 /* a controller button (named as labelled on the device), whatever screen is showing */
 static void button(int b)
 {
+    input_tick = SDL_GetTicks();
     if (b == SDL_CONTROLLER_BUTTON_GUIDE) { quit_flag = 1; return; } /* MENU leaves the program */
     if (help_open) { help_button(b); return; }
     if (mode == MODE_DRAW && sel_active) { /* a selection is being transformed */
@@ -14769,7 +15029,7 @@ static void bar_draw(void)
         }
         SDL_RenderSetScale(ren, (float)PS, (float)PS);
     }
-    num_y = 10;
+    num_y = hud_top;
     {   /* the strip at the foot: two arrowheads, to the left and to the right */
         int y0 = bar_foot(), cy = y0 + (H - y0) / 2, cx = bx + bar_w / 2, c = bar_down == BAR_SLOTS ? 255 : 120;
         box(bx + 6, y0, bar_w - 12, 1, 70, 70, 70);
@@ -14803,6 +15063,7 @@ static void stylus(int what, float px, float py, float p)
 {
     static int on_bar;
     float x = px / PS, y = py / PS;
+    input_tick = SDL_GetTicks(); /* a pen near the screen is about to tap */
     if (what == 0 && bar_hit(x, y) >= 0) { on_bar = 1; bar_press(bar_hit(x, y)); return; }
     if (on_bar) { /* a tap on the bar is over when the pen is lifted */
         if (what == 1 || what == 4) { on_bar = 0; bar_release(); }
@@ -14826,6 +15087,13 @@ static int finger_taps(float x, float y)
         if (x >= W - 18 - n && y < 18 + n) return 1;
     }
     if (overview) return 0;
+    if (!sel_active) { /* the icons at the top of the drawing, and the touch that picks a colour once one of them waits for it */
+        if (pick_armed) return 1;
+        for (int k = 0; k <= HUD_ICONS; k++) {
+            SDL_Rect q = k < HUD_ICONS ? hud_rect[k] : sec_hud;
+            if (q.w && x >= q.x * hud_k - 4 && x < (q.x + q.w) * hud_k + 4 && y >= q.y * hud_k - 4 && y < (q.y + q.h) * hud_k + 4) return 1;
+        }
+    }
     for (int k = 0; k < SEL_BUTTONS && sel_active; k++) { /* the buttons under a selection */
         SDL_Rect q = sel_brect(k);
         if (x >= q.x && x < q.x + q.w && y >= q.y - 4 && y < q.y + q.h + 4) return 1;
@@ -14840,6 +15108,7 @@ static int finger_taps(float x, float y)
 /* fingers: a tap on the bar or on a panel, and two of them on the picture to move it and to make it larger or smaller */
 static void finger(const SDL_Event *e)
 {
+    input_tick = SDL_GetTicks();
     static SDL_FingerID bar_id, id[2];
     static float fx[2], fy[2];
     static int on_bar, n, tapping, moving_view;
@@ -15613,6 +15882,8 @@ int main(int argc, char **argv)
         bar_w = (sht / PS - BAR_GRIP) / BAR_SLOTS + 10;
         if (bar_w > BAR_W) bar_w = BAR_W;
         hud_k = 0.7f;
+        hud_top = 49; /* 34 of the screen's units down: below the strip the tablet keeps */
+        num_y = hud_top;
         hk = 0.5f;
         screen_fit(ow, oh);
         mkdir(data_dir, 0755);
@@ -15765,9 +16036,12 @@ int main(int argc, char **argv)
         }
 
         /* library or book: nothing moves, so only redraw after a change */
-        if ((mode == MODE_LIBRARY || mode == MODE_BOOK) && stick_nav()) ui_dirty = 1;
-        if (mode == MODE_BOOK && thumb_make_next()) ui_dirty = 1;
-        if (mode == MODE_LIBRARY && lib_thumb_make_next()) ui_dirty = 1;
+        if ((mode == MODE_LIBRARY || mode == MODE_BOOK) && stick_nav()) { ui_dirty = 1; input_tick = now; }
+        /* a small picture takes a while to make, and nothing else happens meanwhile: none is begun while the user
+           taps or presses, nor before what they did is shown */
+        int at_rest = !ui_dirty && !pen.touching && SDL_TICKS_PASSED(now, input_tick + 400);
+        if (mode == MODE_BOOK && thumb_make_next(at_rest)) ui_dirty = 1;
+        if (mode == MODE_LIBRARY && lib_thumb_make_next(at_rest)) ui_dirty = 1;
         if (mode == MODE_LINK && link_tick()) ui_dirty = 1;
         {   /* keep reading the pen so nothing piles up; on the title screen it moves a pointer */
             static float px, py;
