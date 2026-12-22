@@ -5531,6 +5531,11 @@ static uint32_t sec_color = 0xffffff;
 static int sec_none = 1;
 static int panel_sec;            /* the panel is open for the second colour */
 static SDL_Rect sec_hud;         /* where its icon was drawn at the top of the drawing; no width: not there */
+/* the icons at the top of the drawing, where they were drawn: tool, brush, pen size, opacity, colour, layer; no width: not there.
+   The pen taps them: each goes on to the next of its kind, round and round; the colour waits for a colour to be picked */
+enum { HUD_TOOL, HUD_BRUSH, HUD_SIZE, HUD_OPACITY, HUD_COLOR, HUD_LAYER, HUD_ICONS };
+static SDL_Rect hud_rect[HUD_ICONS];
+static int pick_armed;           /* a colour icon was tapped: the next touch on the page takes its colour. 1 for the pen, 2 for the second colour */
 static int need_present;
 static void sec_set(uint32_t c, int none);
 static int panel_open, panel_sel;
@@ -7452,6 +7457,55 @@ static void pen_panels(void)
     was_down = pen.touching;
 }
 
+static void fineliner_toggle(void);
+static void layer_select(int id);
+
+/* the next brush: those of the colour menu, then one's own, and round again */
+static void brush_next(void)
+{
+    int ids[PANEL_BRUSHES + OWN_N], slot[PANEL_BRUSHES + OWN_N], n = 0, at = -1;
+    for (int j = 0; j < PANEL_BRUSHES; j++) { ids[n] = panel_brush_id(j); slot[n++] = -1; }
+    for (int j = 0; j < OWN_N; j++)
+        if (own_brush[j]) { ids[n] = own_brush[j]; slot[n++] = j; }
+    for (int k = 0; k < n && at < 0; k++)
+        if (ids[k] == pen_brush) at = k;
+    at = (at + 1) % n;
+    stroke_finish();
+    pen_brush = ids[at];
+    if (slot[at] >= 0) { bd_slot = slot[at]; bd_del = 0; }
+}
+
+/* the pen tapped an icon at the top of the drawing: what the Brick's buttons do, one step on, round and round */
+static void hud_tap(int k)
+{
+    if (k == HUD_LAYER) { /* the next layer up; from the top one back to the lowest */
+        int z = 0;
+        while (z < lay_n && lay_order[z] != lay_active) z++;
+        pick_armed = 0;
+        if (lay_n > 1) layer_select(lay_order[(z + 1) % lay_n]);
+        return;
+    }
+    if (lay_type[lay_active]) return; /* an object layer: the drawing tools rest */
+    if (k == HUD_TOOL) fineliner_toggle();                                 /* the tool's other way, as L2 */
+    else if (k == HUD_BRUSH) brush_next();
+    else if (k == HUD_SIZE) pen_size_i = (pen_size_i + 1) % PEN_SIZES;
+    else if (k == HUD_OPACITY) { if (!grad_opacity_step(1, 1)) pen_opacity_i = (pen_opacity_i + 1) % PEN_OPACITIES; }
+    else if (k == HUD_COLOR) pick_armed = pick_armed == 1 ? 0 : 1;                   /* a second tap puts the picking away */
+}
+
+/* the colour the picture shows at a spot of the screen, into c; 0 if the spot is not on the page */
+static int pick_color(float sx, float sy, uint32_t *c)
+{
+    float mx = sp_x(sx, sy), my = sp_y(sx, sy);
+    if (mx < 0 || my < 0 || mx >= PAGE_W_MM || my >= PAGE_H_MM || !canvas) return 0;
+    float dx = mx - shown.cx, dy = my - shown.cy; /* the canvas holds the picture for the view "shown" */
+    int x = (int)((shown.rot != 0 ? dx * shown.co - dy * shown.si : dx) * shown.zoom + CW * 0.5f);
+    int y = (int)((shown.rot != 0 ? dx * shown.si + dy * shown.co : dy) * shown.zoom + CH * 0.5f);
+    if (x < 0 || y < 0 || x >= CW || y >= CH) return 0;
+    *c = canvas[(size_t)y * CW + x] & 0xffffff;
+    return 1;
+}
+
 /* called once per pen report */
 static void pen_sample(void)
 {
@@ -7462,6 +7516,7 @@ static void pen_sample(void)
     if (mode != MODE_DRAW) {
         /* outside the drawing the pen taps the keys of the title keyboard, and chooses a book or a page in the lists */
         static int was_down;
+        pick_armed = 0;
         int tap = pen.touching && !was_down;
         was_down = pen.touching;
         if (tap) {
@@ -7481,7 +7536,10 @@ static void pen_sample(void)
     if (fresh && !cur && !panel_open && !lpanel_open && !overview && !sel_active && sec_hud.w &&
         pen.sx >= sec_hud.x * hud_k - 4 && pen.sx < (sec_hud.x + sec_hud.w) * hud_k + 4 &&
         pen.sy >= sec_hud.y * hud_k - 4 && pen.sy < (sec_hud.y + sec_hud.h) * hud_k + 4) { /* the icon of the second colour */
-        panel_open_sec();
+        /* a tap makes it wait for a colour picked from the page, as the colour above it does; a second tap opens its menu instead */
+        if (pick_armed == 2) { pick_armed = 0; panel_open_sec(); }
+        else pick_armed = 2;
+        need_present = 1;
         pen_block = 1;
         return;
     }
@@ -7493,6 +7551,42 @@ static void pen_sample(void)
             pen_block = 1; /* this tap must not draw as well */
             return;
         }
+    if (fresh && !cur && !panel_open && !lpanel_open && !overview && !sel_active)
+        for (int k = 0; k < HUD_ICONS; k++) { /* an icon at the top of the drawing */
+            SDL_Rect q = hud_rect[k];
+            if (!q.w || pen.sx < q.x * hud_k - 4 || pen.sx >= (q.x + q.w) * hud_k + 4 ||
+                pen.sy < q.y * hud_k - 4 || pen.sy >= (q.y + q.h) * hud_k + 4) continue;
+            hud_tap(k);
+            pen_block = 1;
+            need_present = 1;
+            return;
+        }
+    if (pick_armed && (panel_open || lpanel_open || overview || sel_active || lay_type[lay_active])) pick_armed = 0; /* something else took over */
+    {   /* picking a colour: while the pen is down and moves about, the icon shows the colour under it; lifting it keeps that one.
+           A touch that never met the page picks nothing, and the icon keeps waiting */
+        static int pick_down, pick_got;
+        if (!pick_armed) pick_down = 0;
+        else if (fresh && !cur) { pick_down = 1; pick_got = 0; }
+        if (pick_down) {
+            if (pen.touching) {
+                uint32_t c;
+                if (pick_color(pen.sx, pen.sy, &c)) {
+                    pick_got = 1;
+                    if (pick_armed == 2) { sec_color = c; sec_none = 0; }
+                    else pen_color = c;
+                }
+            } else { /* lifted: a blend whose handles show is given the colour now, not on the way */
+                pick_down = 0;
+                if (pick_got) {
+                    if (pick_armed == 2) sec_set(sec_color, 0);
+                    else grad_color(pen_color);
+                    pick_armed = 0;
+                }
+            }
+            need_present = 1;
+            return; /* it must not draw as well */
+        }
+    }
     if (panel_open || lpanel_open) {
         float keep_x = pen.sx, keep_y = pen.sy;
         pen.sx = (pen.sx - menu_ox()) / menu_k;
@@ -13704,9 +13798,12 @@ static void hud_draw(void)
     int lw = text_w(font_small, lname) + 28;
     if (lw < ICON_N) lw = ICON_N;
     int ix0 = (int)(W / hud_k) / 2 - (5 * ICON_N + lw + 40) / 2;
+    memset(hud_rect, 0, sizeof(hud_rect));
+    hud_rect[HUD_TOOL] = (SDL_Rect){ ix0, 10, ICON_N, ICON_N };
     hud_tool(ix0, 10);
     if (icon_tex[2]) { /* the brush the pen has, as the colour menu shows it */
         SDL_Rect q = { ix0 + ICON_N + 8, 10, ICON_N, ICON_N };
+        hud_rect[HUD_BRUSH] = q;
         SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
         brush_picture(pen_brush, q.x + ICON_N / 2, q.y + ICON_N / 2);
     }
@@ -13718,8 +13815,14 @@ static void hud_draw(void)
         num_icon(0, ix0 + ICON_N + 8, label, ICON_N);
         snprintf(label, sizeof(label), "%d", opacity_shown());
         num_icon(1, ix0 + 2 * (ICON_N + 8), label, ICON_N);
+        hud_rect[HUD_SIZE] = (SDL_Rect){ ix0 + ICON_N + 8, 10, ICON_N, ICON_N };
+        hud_rect[HUD_OPACITY] = (SDL_Rect){ ix0 + 2 * (ICON_N + 8), 10, ICON_N, ICON_N };
+        hud_rect[HUD_COLOR] = (SDL_Rect){ ix0 + 3 * (ICON_N + 8), 10, ICON_N, ICON_N };
+        hud_rect[HUD_LAYER] = (SDL_Rect){ ix0 + 4 * (ICON_N + 8), 10, lw, ICON_N };
+        if (pick_armed == 1) rbox(hud_rect[HUD_COLOR].x - 4, 6, ICON_N + 8, ICON_N + 8, 12, 255, 170, 0); /* waiting for a colour: ringed in orange */
         hud_color(ix0 + 3 * (ICON_N + 8), 10);
         sec_hud = (SDL_Rect){ ix0 + 3 * (ICON_N + 8), 10 + ICON_N + 4, lay_type[lay_active] ? 0 : ICON_N, ICON_N / 2 };
+        if (sec_hud.w && pick_armed == 2) rbox(sec_hud.x - 4, sec_hud.y - 4, sec_hud.w + 8, sec_hud.h + 8, 12, 255, 170, 0);
         if (sec_hud.w) sec_icon(sec_hud.x, sec_hud.y, sec_hud.w, sec_hud.h); /* under the colour: the second colour */
         /* the layer being drawn on; struck through in red while it is hidden */
         num_icon(2, ix0 + 4 * (ICON_N + 8), lname, lw);
