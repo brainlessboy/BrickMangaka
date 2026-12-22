@@ -10350,7 +10350,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.0"
+#define APP_VERSION "0.4.1"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
 static int ab_open;
@@ -11212,8 +11212,8 @@ static const char HELP_LASSO[] =
     "B:-L2 steps through what the lasso fills with: one colour, a blend along a line, a blend from a centre outwards. A small mark on the lasso icon shows which.\n"
     "T:-The V key steps through what the lasso fills with: one colour, a blend along a line, a blend from a centre outwards. A small mark on the lasso icon shows which.\n"
     "-A new blend shows two handles: the round one is where it starts, the square one where it ends. Drag them to place the blend.\n"
-    "-It runs from the pen's colour to the second colour. The second colour has an icon of its own, half as high as the others: tap it for a menu with colours only. None there lets the blend fade to nothing.\n"
-    "B:-The icon of the second colour is under the colour at the top of the screen. Tap it with the pen.\n"
+    "-It runs from the pen's colour to the second colour. The second colour has an icon of its own, half as high as the others: its menu has colours only. None there lets the blend fade to nothing.\n"
+    "B:-The icon of the second colour is under the colour at the top of the screen. Tap it with the pen to pick its colour from the page; tap it once more for its menu.\n"
     "T:-The key of the second colour is under the colour key on the bar.\n"
     "-While the handles show, both menus change that blend at once.\n"
     "-The orange handle is the one the opacity goes to. Tap the other handle to switch. Opacity 0 lets that end fade to nothing.\n"
