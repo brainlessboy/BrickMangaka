@@ -10848,7 +10848,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.3"
+#define APP_VERSION "0.4.4"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
 static int ab_open;
@@ -10940,7 +10940,7 @@ static void ab_draw(void)
         rbox(px + 24, ry, pw - 48, 48, 10, 235, 235, 235);
         text(font_small, ab_up == 1 ? "LOOKING ..." : ab_up == 2 ? "THIS IS THE LATEST VERSION" : ab_up == 3 ? "NO ANSWER. IS THE WI-FI ON?" : "CHECK FOR UPDATES", px + 44, ry + 9, 0, dark);
     }
-    if (!bar_w) text(font_small, "Any button closes", W / 2, H - 46, 1, grey);
+    if (!bar_w) text(font_small, up_can() ? "A check for updates    Any other button closes" : "Any button closes", W / 2, H - 46, 1, grey);
 }
 
 /* the export window, opened with R1: as what the page or the book is to leave */
@@ -10986,14 +10986,195 @@ static void up_java(const char *method, const char *arg, char *out, int n)
     (*env)->DeleteLocalRef(env, act);
 }
 static int up_can(void) { return 1; }
-#else /* elsewhere there is nothing to ask; to try the window out, MANGADRAW_UPDATE says what the page would answer */
-static void up_java(const char *method, const char *arg, char *out, int n)
+#else
+/*
+ * On the Brick the same is done with the programs the device has: curl asks and fetches, tar unpacks. What is fetched
+ * is Mangaka.tar.gz of the release (the device cannot unpack a zip): the folder of the program, as in the zip. It is
+ * unpacked beside the real one, looked at, and only then its files take the places of the old ones, the program
+ * itself last; then the program starts itself again. The books and the sign-in for Google Drive are no part of it.
+ * Each step is a program of its own that runs beside this one, so the window stays alive meanwhile.
+ * (To try it out elsewhere: MANGADRAW_UPDATE names the folder to renew, MANGADRAW_UPDATE_FROM where the archive is.)
+ */
+#include <sys/wait.h>
+#define UP_RELEASES "https://github.com/brainlessboy/BrickMangaka/releases/"
+#define UP_TMP "/tmp/mangaka_up"
+static pid_t up_pid;       /* the program that is running for us; 0: none */
+static int up_step;        /* 0 nothing; 1 asking; 2 fetching */
+static char up_said[64];   /* what was last found out */
+static int up_restart;     /* the new program is in place: this one ends and starts it */
+static const char *up_dir(void)
 {
     const char *e = getenv("MANGADRAW_UPDATE");
-    (void)arg;
-    if (out) snprintf(out, (size_t)n, "%s", e && !strcmp(method, "mangakaUpdateState") && up_open != 2 ? e : "");
+    return e && e[0] ? e : ".";
 }
-static int up_can(void) { return getenv("MANGADRAW_UPDATE") != NULL; }
+static int up_can(void)
+{
+#ifdef __linux__
+    return 1;
+#else
+    return getenv("MANGADRAW_UPDATE") != NULL;
+#endif
+}
+static int up_tag_ok(const char *t) /* v1.2.3 and nothing else: it becomes part of an address */
+{
+    int dots = 0, n = 0;
+    if (*t == 'v') t++;
+    for (; *t; t++, n++) { if (*t == '.') dots++; else if (!isdigit((unsigned char)*t)) return 0; }
+    return n >= 3 && n < 16 && dots >= 1 && dots <= 2;
+}
+/* start curl with these words; what it says goes into the file named */
+static void up_run(const char *said, char *const argv[])
+{
+    up_pid = fork();
+    if (up_pid == 0) {
+        int fd = open(said, O_WRONLY | O_CREAT | O_TRUNC, 0600), nul = open("/dev/null", O_RDWR);
+        if (fd >= 0) dup2(fd, 1);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 2); }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (up_pid < 0) up_pid = 0;
+}
+/* one file of the new folder takes the place of the old one: written beside it first, so that half a file never
+   stands where a whole one stood */
+static int up_put(const char *from, const char *to)
+{
+    char part[700], buf[65536];
+    size_t r;
+    int ok = 1;
+    snprintf(part, sizeof(part), "%s.new", to);
+    FILE *in = fopen(from, "rb"), *out = in ? fopen(part, "wb") : NULL;
+    if (!out) { if (in) fclose(in); return 0; }
+    while ((r = fread(buf, 1, sizeof(buf), in)) > 0) if (fwrite(buf, 1, r, out) != r) { ok = 0; break; }
+    if (ferror(in)) ok = 0;
+    fclose(in);
+    if (fflush(out) != 0) ok = 0;
+    fsync(fileno(out));
+    if (fclose(out) != 0) ok = 0;
+    if (ok) { chmod(part, 0755); ok = rename(part, to) == 0; }
+    if (!ok) unlink(part);
+    return ok;
+}
+/* the archive has arrived: unpack it, look at it, put it in place. 1: done */
+static int up_install(void)
+{
+    char from[700], to[700], prog[700];
+    struct stat st;
+    unsigned char head[4] = { 0 };
+    pid_t pid = fork();
+    int status = 0, ok = 1;
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+        execlp("tar", "tar", "-xzf", UP_TMP "/Mangaka.tar.gz", "-C", UP_TMP, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
+    /* is it the program? a file of the right kind and of a likely size */
+    snprintf(prog, sizeof(prog), UP_TMP "/Mangaka/mangadraw");
+    FILE *f = fopen(prog, "rb");
+    if (!f) return 0;
+    if (fread(head, 1, 4, f) != 4) head[0] = 0;
+    fclose(f);
+    if (stat(prog, &st) != 0 || st.st_size < 300000) return 0;
+#ifdef __linux__
+    if (memcmp(head, "\177ELF", 4) != 0) return 0;
+#endif
+    DIR *d = opendir(UP_TMP "/Mangaka");
+    if (!d) return 0;
+    for (struct dirent *e; ok && (e = readdir(d)) != NULL;) {
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "mangadraw") || !strncmp(e->d_name, "gdrive", 6)) continue;
+        snprintf(from, sizeof(from), UP_TMP "/Mangaka/%s", e->d_name);
+        snprintf(to, sizeof(to), "%s/%s", up_dir(), e->d_name);
+        if (stat(from, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        ok = up_put(from, to);
+    }
+    closedir(d);
+    snprintf(to, sizeof(to), "%s/mangadraw", up_dir());
+    if (ok) ok = up_put(prog, to); /* the program itself last: until here the old one still fits what is there */
+    sync();
+    return ok;
+}
+static void up_clear(void)
+{
+    DIR *d = opendir(UP_TMP "/Mangaka");
+    char p[700];
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) { snprintf(p, sizeof(p), UP_TMP "/Mangaka/%s", e->d_name); unlink(p); }
+    if (d) closedir(d);
+    rmdir(UP_TMP "/Mangaka");
+    unlink(UP_TMP "/Mangaka.tar.gz");
+    unlink(UP_TMP "/said");
+    unlink(UP_TMP "/head");
+    rmdir(UP_TMP);
+}
+/* the same names as on the tablet, where Java does it */
+static void up_java(const char *method, const char *arg, char *out, int n)
+{
+    static char ca[300], url[300];
+    int status = 0;
+    if (!strcmp(method, "mangakaUpdateStop")) {
+        if (up_pid > 0) { kill(up_pid, SIGTERM); waitpid(up_pid, &status, 0); }
+        up_pid = 0; up_step = 0;
+        up_clear();
+        return;
+    }
+    if (!strcmp(method, "mangakaUpdateCheck") || !strcmp(method, "mangakaUpdateGet")) {
+        int get = method[13] == 'G';
+        if (up_pid > 0) { kill(up_pid, SIGTERM); waitpid(up_pid, &status, 0); up_pid = 0; }
+        up_clear();
+        mkdir(UP_TMP, 0700);
+        snprintf(ca, sizeof(ca), "%s/cacert.pem", up_dir());
+        up_said[0] = 0;
+        if (get) {
+            const char *from = getenv("MANGADRAW_UPDATE_FROM");
+            if (!arg || !up_tag_ok(arg)) { snprintf(up_said, sizeof(up_said), "fail"); return; }
+            if (from) snprintf(url, sizeof(url), "%s", from);
+            else snprintf(url, sizeof(url), UP_RELEASES "download/%s/Mangaka.tar.gz", arg);
+            char *const argv[] = { "curl", "-s", "-L", "-f", "--connect-timeout", "12", "--max-time", "600", "-A", "Mangaka", "-D", UP_TMP "/head",
+                                   "-o", UP_TMP "/Mangaka.tar.gz", access(ca, R_OK) == 0 ? "--cacert" : "-s", access(ca, R_OK) == 0 ? ca : "-s", url, NULL };
+            snprintf(up_said, sizeof(up_said), "load 0");
+            up_run(UP_TMP "/said", argv);
+        } else { /* the page answers with the place of the latest release: its end is the version */
+            char *const argv[] = { "curl", "-s", "-I", "--connect-timeout", "8", "--max-time", "12", "-A", "Mangaka", "-o", "/dev/null", "-w", "%{redirect_url}",
+                                   access(ca, R_OK) == 0 ? "--cacert" : "-s", access(ca, R_OK) == 0 ? ca : "-s", UP_RELEASES "latest", NULL };
+            up_run(UP_TMP "/said", argv);
+        }
+        up_step = up_pid ? (get ? 2 : 1) : 0;
+        if (!up_pid) snprintf(up_said, sizeof(up_said), get ? "fail" : "none");
+        return;
+    }
+    if (!out) return;
+    if (up_step && up_pid > 0 && waitpid(up_pid, &status, WNOHANG) == up_pid) { /* it has ended */
+        int good = WIFEXITED(status) && WEXITSTATUS(status) == 0, step = up_step;
+        up_pid = 0; up_step = 0;
+        if (step == 1) {
+            char to[300] = "";
+            FILE *f = fopen(UP_TMP "/said", "r");
+            if (f) { if (!fgets(to, sizeof(to), f)) to[0] = 0; fclose(f); }
+            to[strcspn(to, "\r\n")] = 0;
+            char *tag = strstr(to, "/tag/");
+            if (good && tag && up_tag_ok(tag + 5)) snprintf(up_said, sizeof(up_said), "tag %s", tag + 5);
+            else snprintf(up_said, sizeof(up_said), "none");
+            up_clear();
+        } else {
+            if (good && up_install()) { snprintf(up_said, sizeof(up_said), "ready"); up_restart = 1; }
+            else snprintf(up_said, sizeof(up_said), "fail");
+            up_clear();
+        }
+    } else if (up_step == 2) { /* how much of it is here: the size it has against the size the answer named */
+        struct stat st;
+        char line[300];
+        long all = 0;
+        FILE *f = fopen(UP_TMP "/head", "r");
+        while (f && fgets(line, sizeof(line), f)) {
+            for (char *q = line; *q && *q != ':'; q++) *q = (char)tolower((unsigned char)*q);
+            if (!strncmp(line, "content-length:", 15)) all = atol(line + 15);
+        }
+        if (f) fclose(f);
+        if (all > 100000 && stat(UP_TMP "/Mangaka.tar.gz", &st) == 0) snprintf(up_said, sizeof(up_said), "load %d", (int)(st.st_size * 99 / all));
+    }
+    snprintf(out, (size_t)n, "%s", up_said);
+}
 #endif
 
 /* is the version named so newer than this one? */
@@ -11002,7 +11183,7 @@ static int up_newer(const char *v)
     int a[3] = { 0, 0, 0 }, b[3] = { 0, 0, 0 };
     if (*v == 'v') v++;
     if (sscanf(v, "%d.%d.%d", &a[0], &a[1], &a[2]) < 2) return 0;
-    sscanf(APP_VERSION, "%d.%d.%d", &b[0], &b[1], &b[2]);
+    sscanf(getenv("MANGADRAW_VERSION") ? getenv("MANGADRAW_VERSION") : APP_VERSION, "%d.%d.%d", &b[0], &b[1], &b[2]); /* (the other name: to try it out) */
     for (int i = 0; i < 3; i++) if (a[i] != b[i]) return a[i] > b[i];
     return 0;
 }
@@ -11050,7 +11231,14 @@ static int up_tick(void)
         if (!strncmp(st, "load ", 5)) {
             int pct = atoi(st + 5);
             if (pct != up_pct) { up_pct = pct; return 1; }
-        } else if (!strcmp(st, "ready")) { up_open = 0; up_over = 1; return 1; } /* Android has it now */
+        } else if (!strcmp(st, "ready")) { /* Android has it now; on the Brick it is in place, and the program starts again */
+            up_open = 0;
+            up_over = 1;
+#ifndef __ANDROID__
+            quit_flag = 1;
+#endif
+            return 1;
+        }
         else if (!strcmp(st, "fail")) { up_open = 3; return 1; }
     }
     return 0;
@@ -11104,6 +11292,7 @@ static void up_draw(void)
         else rbox(px + 24, ry, pw - 48, UP_STEP - 8, 10, 0x2b, 0x2b, 0x2b);
         text(font_small, row[i], px + 44, ry + 9, 0, on ? dark : white);
     }
+    if (!bar_w) text(font_small, up_open == 1 ? "Up / down choose    A does it    B later" : up_open == 2 ? "A stops" : "A closes", W / 2, H - 46, 1, grey);
 }
 
 /* the answer of the row chosen */
@@ -11214,7 +11403,8 @@ static void ex_button(int b)
 static void ui_button(int b)
 {
     if (up_open) { up_button(b); return; }
-    if (ab_open) { ab_open = 0; ui_dirty = 1; return; } /* any button closes the about window */
+    if (ab_open && up_can() && b == SDL_CONTROLLER_BUTTON_A) { up_ask(); return; } /* its row: look for a newer version */
+    if (ab_open) { ab_open = 0; ui_dirty = 1; return; } /* any other button closes the about window */
     if (ex_open) { ex_button(b); return; }
     if (moving) { ui_dirty = 1; move_button(b); return; }
     if (mode == MODE_BOOK && pn_open) { pn_button(b); return; }
@@ -12154,6 +12344,10 @@ static const char HELP_BOOKS[] =
     "B:-R1 export. MENU quits.\n"
     "T:-The keys on the bar: delete (tap twice), title, export.\n"
     "-Nothing needs saving. Quit whenever you like.\n"
+    "B:#A newer version\n"
+    "B:When Mangaka starts and the Wi-Fi is on, it looks whether a newer version is out, and offers it.\n"
+    "B:-UPDATE NOW fetches it, puts it in place and starts Mangaka again. Your books stay as they are.\n"
+    "B:-LATER asks again the next time Mangaka starts. To look yourself: B here, then A.\n"
     "T:#A newer version\n"
     "T:When Mangaka starts and the Wi-Fi is on, it looks whether a newer version is out, and offers it.\n"
     "T:-UPDATE NOW fetches it. Android then asks once more, and puts it in place of this one.\n"
@@ -16601,5 +16795,15 @@ int main(int argc, char **argv)
     if (mode == MODE_DRAW) page_leave();
     printf("exit\n");
     SDL_Quit();
+#ifndef __ANDROID__
+    if (up_restart) { /* a newer version has taken this one's place: on with that one */
+        char prog[700];
+        snprintf(prog, sizeof(prog), "%s/mangadraw", up_dir());
+        fflush(stdout);
+        unsetenv("MANGADRAW_VERSION"); /* (what was set to try it out is not for the new one) */
+        unsetenv("MANGADRAW_UPDATE_FROM");
+        if (!getenv("MANGADRAW_UPDATE")) execl(prog, prog, (char *)NULL);
+    }
+#endif
     return 0;
 }
