@@ -182,6 +182,64 @@ update = """
         }).start();
     }
 """
+# and the way in for a backup: Android lets the user pick a zip file, which is copied to where the program reads it
+pick = """
+    private static volatile String mangakaPicked = "";
+
+    /** "" not yet, "ready" the file lies in import/restore.zip, "none" nothing was picked */
+    public static String mangakaPickState() {
+        return mangakaPicked;
+    }
+
+    public static void mangakaPick() {
+        final Activity act = mSingleton;
+        mangakaPicked = "";
+        if (act == null) { mangakaPicked = "none"; return; }
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent in = new Intent(Intent.ACTION_GET_CONTENT);
+                    in.addCategory(Intent.CATEGORY_OPENABLE);
+                    in.setType("*/*");
+                    in.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" });
+                    act.startActivityForResult(in, 7411);
+                } catch (Exception e) {
+                    mangakaPicked = "none";
+                }
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != 7411) return;
+        final android.net.Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+        if (uri == null) { mangakaPicked = "none"; return; }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                java.io.File dir = new java.io.File(getExternalFilesDir(null), "MangaDraw/import");
+                java.io.File part = new java.io.File(dir, "restore.zip.part"), whole = new java.io.File(dir, "restore.zip");
+                try {
+                    dir.mkdirs();
+                    java.io.InputStream in = getContentResolver().openInputStream(uri);
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(part);
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.close();
+                    in.close();
+                    mangakaPicked = part.renameTo(whole) ? "ready" : "none";
+                } catch (Exception e) {
+                    part.delete();
+                    mangakaPicked = "none";
+                }
+            }
+        }).start();
+    }
+"""
 if s.count(head) != 1:
     sys.exit('SDLActivity.java is not as expected: the share lines were not added')
-open(path, 'w').write(s.replace(head, share + update))
+open(path, 'w').write(s.replace(head, share + update + pick))

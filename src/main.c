@@ -10849,7 +10849,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.5"
+#define APP_VERSION "0.4.6"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
 static int ab_open;
@@ -10947,8 +10947,9 @@ static void ab_draw(void)
 /* the export window, opened with R1: as what the page or the book is to leave */
 enum { EX_PDF, EX_MINI, EX_PNG, EX_PNG600, EX_PNG1200, EX_MAX };
 /* how many of them there are to choose from: the finest picture is too much for the Brick */
-static int ex_kinds(void) { return (bar_w ? EX_MAX : EX_MAX - 1) + (mode == MODE_LIBRARY); } /* in the list of books one row more: the backup */
-static int ex_backup_row(void) { return mode == MODE_LIBRARY ? ex_kinds() - 1 : -1; }
+static int ex_kinds(void) { return (bar_w ? EX_MAX : EX_MAX - 1) + 2 * (mode == MODE_LIBRARY); } /* in the list of books two rows more: backup, and back from one */
+static int ex_backup_row(void) { return mode == MODE_LIBRARY ? ex_kinds() - 2 : -1; }
+static int ex_restore_row(void) { return mode == MODE_LIBRARY ? ex_kinds() - 1 : -1; }
 
 /*
  * The backup: every book, with all its pages, and the brushes of one's own, as one zip file. It goes the way an
@@ -11014,7 +11015,7 @@ static void zip_tree(Zip *z, const char *path, const char *name, int depth)
     for (struct dirent *e; (e = readdir(d)) != NULL;) {
         size_t l = strlen(e->d_name);
         if (e->d_name[0] == '.') continue;
-        if (depth == 0 && (!strcmp(e->d_name, "export") || !strcmp(e->d_name, "update"))) continue;
+        if (depth == 0 && (!strcmp(e->d_name, "export") || !strcmp(e->d_name, "update") || !strcmp(e->d_name, "import"))) continue;
         if ((l > 5 && !strcmp(e->d_name + l - 5, ".part")) || (l > 4 && !strcmp(e->d_name + l - 4, ".tmp"))) continue;
         if (snprintf(p, sizeof(p), "%s/%s", path, e->d_name) >= (int)sizeof(p) || snprintf(nm, sizeof(nm), "%s/%s", name, e->d_name) >= (int)sizeof(nm)) continue;
         if (stat(p, &st) != 0) continue;
@@ -11023,9 +11024,45 @@ static void zip_tree(Zip *z, const char *path, const char *name, int depth)
     }
     closedir(d);
 }
+/* the device this is, for the name of the backup: one sees at once where a backup came from */
+static void device_name(char *out, size_t n)
+{
+    char raw[64] = "Brick";
+#ifdef __ANDROID__
+    JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    snprintf(raw, sizeof(raw), "Tablet");
+    if (env) { /* the maker and the model, as Android names them */
+        jclass c = (*env)->FindClass(env, "android/os/Build");
+        char part[2][28] = { "", "" };
+        for (int i = 0; c && i < 2; i++) {
+            jfieldID f = (*env)->GetStaticFieldID(env, c, i ? "MODEL" : "MANUFACTURER", "Ljava/lang/String;");
+            jstring m = f ? (jstring)(*env)->GetStaticObjectField(env, c, f) : NULL;
+            const char *t = m ? (*env)->GetStringUTFChars(env, m, NULL) : NULL;
+            if (t) snprintf(part[i], sizeof(part[i]), "%s", t);
+            if (t) (*env)->ReleaseStringUTFChars(env, m, t);
+            if (m) (*env)->DeleteLocalRef(env, m);
+        }
+        if (c) (*env)->DeleteLocalRef(env, c);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (part[1][0] && (!part[0][0] || !strncasecmp(part[1], part[0], strlen(part[0])))) snprintf(raw, sizeof(raw), "%s", part[1]);
+        else if (part[1][0]) snprintf(raw, sizeof(raw), "%s %s", part[0], part[1]);
+    }
+#endif
+    size_t k = 0;
+    for (const char *p = raw; *p && k + 1 < n && k < 30; p++) { /* only what may stand in a name of a file */
+        if (isalnum((unsigned char)*p)) out[k++] = *p;
+        else if (k && out[k - 1] != '-') out[k++] = '-';
+    }
+    while (k && out[k - 1] == '-') k--;
+    out[k] = 0;
+    if (!k) snprintf(out, n, "Device");
+}
+
 static void export_backup(void)
 {
-    char dir[600], name[64], path[700], tmp[720];
+    char dev[32];
+    device_name(dev, sizeof(dev));
+    char dir[600], name[96], path[700], tmp[720];
     unsigned char end[22];
     Zip z;
     time_t now = time(NULL);
@@ -11037,10 +11074,10 @@ static void export_backup(void)
     mkdir(dir, 0755);
     share_clean(dir);
     if (t) {
-        snprintf(name, sizeof(name), "Mangaka_backup_%04d-%02d-%02d.zip", t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
+        snprintf(name, sizeof(name), "Mangaka_backup_%s_%04d-%02d-%02d.zip", dev, t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
         z.date = (unsigned)(((t->tm_year - 80) << 9) | ((t->tm_mon + 1) << 5) | t->tm_mday);
         z.tm = (unsigned)((t->tm_hour << 11) | (t->tm_min << 5) | (t->tm_sec / 2));
-    } else snprintf(name, sizeof(name), "Mangaka_backup.zip");
+    } else snprintf(name, sizeof(name), "Mangaka_backup_%s.zip", dev);
     snprintf(path, sizeof(path), "%s/%s", dir, name);
     snprintf(tmp, sizeof(tmp), "%s.part", path);
     z.f = fopen(tmp, "wb");
@@ -11460,6 +11497,317 @@ static void up_tap(float x, float y)
     }
 }
 
+/*
+ * Back from a backup. The books of the zip come in as further books, after the ones that are there: nothing that
+ * is there is written over. (So a backup read twice gives its books twice.) The brushes of one's own and the mixing
+ * pad come along only where there are none yet. On the Brick the zip is the latest backup in the folder on Google
+ * Drive; on a tablet Android lets the user pick the file.
+ */
+typedef struct { const unsigned char *in; size_t inlen, inpos; unsigned bitbuf; int bitcnt; unsigned char *out; size_t outlen, outpos; int err; } Inf;
+typedef struct { short count[16], symbol[288]; } Huf;
+static int inf_bits(Inf *s, int need)
+{
+    unsigned v = s->bitbuf;
+    while (s->bitcnt < need) {
+        if (s->inpos >= s->inlen) { s->err = 1; return 0; }
+        v |= (unsigned)s->in[s->inpos++] << s->bitcnt;
+        s->bitcnt += 8;
+    }
+    s->bitbuf = v >> need;
+    s->bitcnt -= need;
+    return (int)(v & ((1u << need) - 1));
+}
+static int inf_decode(Inf *s, const Huf *h)
+{
+    int code = 0, first = 0, index = 0;
+    for (int len = 1; len <= 15; len++) {
+        code |= inf_bits(s, 1);
+        if (s->err) return -1;
+        int count = h->count[len];
+        if (code - count < first) return h->symbol[index + (code - first)];
+        index += count; first += count;
+        first <<= 1; code <<= 1;
+    }
+    s->err = 1;
+    return -1;
+}
+static int inf_build(Huf *h, const short *length, int n)
+{
+    short offs[16];
+    int left = 1;
+    for (int len = 0; len <= 15; len++) h->count[len] = 0;
+    for (int sym = 0; sym < n; sym++) h->count[length[sym]]++;
+    if (h->count[0] == n) return 0;
+    for (int len = 1; len <= 15; len++) { left <<= 1; left -= h->count[len]; if (left < 0) return left; }
+    offs[1] = 0;
+    for (int len = 1; len < 15; len++) offs[len + 1] = (short)(offs[len] + h->count[len]);
+    for (int sym = 0; sym < n; sym++) if (length[sym]) h->symbol[offs[length[sym]]++] = (short)sym;
+    return left;
+}
+static int inf_codes(Inf *s, const Huf *lencode, const Huf *distcode)
+{
+    static const short lens[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+    static const short lext[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+    static const short dists[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+    static const short dext[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+    for (;;) {
+        int sym = inf_decode(s, lencode);
+        if (sym < 0) return -1;
+        if (sym == 256) return 0;
+        if (sym < 256) { if (s->outpos >= s->outlen) return -1; s->out[s->outpos++] = (unsigned char)sym; continue; }
+        sym -= 257;
+        if (sym >= 29) return -1;
+        size_t len = (size_t)(lens[sym] + inf_bits(s, lext[sym]));
+        sym = inf_decode(s, distcode);
+        if (sym < 0 || sym >= 30) return -1;
+        size_t dist = (size_t)(dists[sym] + inf_bits(s, dext[sym]));
+        if (s->err || dist > s->outpos || s->outpos + len > s->outlen) return -1;
+        while (len--) { s->out[s->outpos] = s->out[s->outpos - dist]; s->outpos++; }
+    }
+}
+/* unpacks what a zip holds packed; 1 if it came out whole, of exactly the size named */
+static int inflate_raw(const unsigned char *in, size_t inlen, unsigned char *out, size_t outlen)
+{
+    Inf s = { in, inlen, 0, 0, 0, out, outlen, 0, 0 };
+    static Huf fixl, fixd;
+    static int fixed;
+    Huf lencode, distcode;
+    short lengths[320];
+    if (!fixed) {
+        int i = 0;
+        for (; i < 144; i++) lengths[i] = 8;
+        for (; i < 256; i++) lengths[i] = 9;
+        for (; i < 280; i++) lengths[i] = 7;
+        for (; i < 288; i++) lengths[i] = 8;
+        inf_build(&fixl, lengths, 288);
+        for (i = 0; i < 30; i++) lengths[i] = 5;
+        inf_build(&fixd, lengths, 30);
+        fixed = 1;
+    }
+    for (int last = 0; !last;) {
+        last = inf_bits(&s, 1);
+        int type = inf_bits(&s, 2);
+        if (s.err) return 0;
+        if (type == 0) {
+            s.bitbuf = 0; s.bitcnt = 0;
+            if (s.inpos + 4 > s.inlen) return 0;
+            size_t len = s.in[s.inpos] | ((size_t)s.in[s.inpos + 1] << 8);
+            if ((len ^ 0xffff) != (size_t)(s.in[s.inpos + 2] | (s.in[s.inpos + 3] << 8))) return 0;
+            s.inpos += 4;
+            if (s.inpos + len > s.inlen || s.outpos + len > s.outlen) return 0;
+            memcpy(s.out + s.outpos, s.in + s.inpos, len);
+            s.inpos += len; s.outpos += len;
+        } else if (type == 1) {
+            if (inf_codes(&s, &fixl, &fixd) != 0) return 0;
+        } else if (type == 2) {
+            static const short order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+            int nlen = inf_bits(&s, 5) + 257, ndist = inf_bits(&s, 5) + 1, ncode = inf_bits(&s, 4) + 4, index = 0, e;
+            if (s.err || nlen > 286 || ndist > 30) return 0;
+            for (; index < ncode; index++) lengths[order[index]] = (short)inf_bits(&s, 3);
+            for (; index < 19; index++) lengths[order[index]] = 0;
+            if (s.err || inf_build(&lencode, lengths, 19) != 0) return 0;
+            for (index = 0; index < nlen + ndist;) {
+                int sym = inf_decode(&s, &lencode), len = 0, repeat;
+                if (sym < 0) return 0;
+                if (sym < 16) { lengths[index++] = (short)sym; continue; }
+                if (sym == 16) { if (index == 0) return 0; len = lengths[index - 1]; repeat = 3 + inf_bits(&s, 2); }
+                else if (sym == 17) repeat = 3 + inf_bits(&s, 3);
+                else repeat = 11 + inf_bits(&s, 7);
+                if (s.err || index + repeat > nlen + ndist) return 0;
+                while (repeat--) lengths[index++] = (short)len;
+            }
+            if (lengths[256] == 0) return 0;
+            e = inf_build(&lencode, lengths, nlen);
+            if (e < 0 || (e > 0 && nlen - lencode.count[0] != 1)) return 0;
+            e = inf_build(&distcode, lengths + nlen, ndist);
+            if (e < 0 || (e > 0 && ndist - distcode.count[0] != 1)) return 0;
+            if (inf_codes(&s, &lencode, &distcode) != 0) return 0;
+        } else return 0;
+    }
+    return s.outpos == s.outlen;
+}
+static unsigned zip_rd(const unsigned char *p, int n) { unsigned v = 0; for (int i = 0; i < n; i++) v |= (unsigned)p[i] << (8 * i); return v; }
+/* a name of a file as this program gives them: letters, digits, dot, line; nothing that leads elsewhere */
+static int zip_plain(const char *s, size_t n)
+{
+    if (!n || n > 60 || s[0] == '.') return 0;
+    for (size_t i = 0; i < n; i++) if (!isalnum((unsigned char)s[i]) && s[i] != '.' && s[i] != '_' && s[i] != '-') return 0;
+    return 1;
+}
+#define RESTORE_BOOKS 400
+/* the books of this zip become further books; how many came in is returned in books. 1: read; 0: it is no backup */
+static int restore_zip(const char *path, int *books, int *bad)
+{
+    FILE *f = fopen(path, "rb");
+    struct stat st;
+    int old_id[RESTORE_BOOKS], new_id[RESTORE_BOOKS], nb = 0, next = 1, *have = NULL, ok = 0;
+    *books = *bad = 0;
+    if (!f) return 0;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < 22 || st.st_size > 0x7fffffffL) { fclose(f); return 0; }
+    size_t zn = (size_t)st.st_size;
+    unsigned char *z = malloc(zn);
+    if (!z || fread(z, 1, zn, f) != zn) { free(z); fclose(f); return 0; }
+    fclose(f);
+    int nh = scan_ids(data_dir, "book_", "", &have);
+    for (int i = 0; i < nh; i++) if (have[i] >= next) next = have[i] + 1;
+    free(have);
+    size_t end = zn - 22;
+    while (end > 0 && zip_rd(z + end, 4) != 0x06054b50 && zn - end < 66000) end--;
+    if (zip_rd(z + end, 4) == 0x06054b50) {
+        size_t count = zip_rd(z + end + 10, 2), at = zip_rd(z + end + 16, 4);
+        ok = 1;
+        mkdir(data_dir, 0755);
+        for (size_t e = 0; e < count; e++) {
+            if (at + 46 > zn || zip_rd(z + at, 4) != 0x02014b50) { ok = 0; break; }
+            unsigned method = zip_rd(z + at + 10, 2), crc = zip_rd(z + at + 16, 4);
+            size_t cn = zip_rd(z + at + 20, 4), un = zip_rd(z + at + 24, 4), nl = zip_rd(z + at + 28, 2), loc = zip_rd(z + at + 42, 4);
+            const char *name = (const char *)z + at + 46;
+            if (at + 46 + nl > zn) { ok = 0; break; }
+            at += 46 + nl + zip_rd(z + at + 30, 2) + zip_rd(z + at + 32, 2);
+            if (nl > 10 && !memcmp(name, "MangaDraw/", 10)) { name += 10; nl -= 10; }
+            /* where it goes: a file of a book, or one of the two that lie beside the books */
+            char to[700] = "";
+            const char *slash = memchr(name, '/', nl);
+            if (!slash) {
+                if ((nl == 11 && !memcmp(name, "brushes.bin", 11)) || (nl == 9 && !memcmp(name, "mixer.bin", 9))) {
+                    snprintf(to, sizeof(to), "%s/%.*s", data_dir, (int)nl, name);
+                    if (access(to, F_OK) == 0) to[0] = 0; /* there is one already: it stays */
+                }
+            } else if (slash - name == 9 && !memcmp(name, "book_", 5) && zip_plain(slash + 1, nl - 10)) {
+                int id = 0, k;
+                for (k = 5; k < 9 && isdigit((unsigned char)name[k]); k++) id = id * 10 + (name[k] - '0');
+                if (k == 9) {
+                    for (k = 0; k < nb && old_id[k] != id; k++) {}
+                    if (k == nb && nb < RESTORE_BOOKS && next + nb <= 9999) {
+                        char dir[600];
+                        old_id[nb] = id; new_id[nb] = next + nb; nb++;
+                        book_path(dir, sizeof(dir), new_id[k]);
+                        mkdir(dir, 0755);
+                    }
+                    if (k < nb) snprintf(to, sizeof(to), "%s/book_%04d/%.*s", data_dir, new_id[k], (int)(nl - 10), slash + 1);
+                }
+            }
+            if (!to[0]) continue;
+            if (loc + 30 > zn || zip_rd(z + loc, 4) != 0x04034b50) { (*bad)++; continue; }
+            size_t data = loc + 30 + zip_rd(z + loc + 26, 2) + zip_rd(z + loc + 28, 2);
+            if (data + cn > zn || un > 0x3fffffff || (method != 0 && method != 8) || (method == 0 && cn != un)) { (*bad)++; continue; }
+            unsigned char *d = malloc(un ? un : 1);
+            int good = d && (method == 0 ? (memcpy(d, z + data, un), 1) : inflate_raw(z + data, cn, d, un)) && zip_crc(d, un) == crc;
+            if (good) {
+                FILE *o = fopen(to, "wb");
+                good = o && fwrite(d, 1, un, o) == un;
+                if (o && fclose(o) != 0) good = 0;
+                if (!good) unlink(to);
+            }
+            if (!good) (*bad)++;
+            free(d);
+        }
+    }
+    free(z);
+    sync();
+    *books = nb;
+    return ok;
+}
+
+#if !defined(__ANDROID__)
+/* the latest backup in the folder on Google Drive, fetched to path. 1 fetched, 0 there is none, -1 no way */
+static int gd_fetch_backup(const char *path, char *name, size_t nn)
+{
+    static char ans[12000];
+    char set[5000], id[160];
+    if (!gd_safe(path) || !gd_token()) return -1;
+    if (!gd_folder[0]) {
+        snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/drive/v3/files?q=name%%3D%%27MangaDraw%%27%%20and%%20mimeType%%3D%%27application%%2Fvnd.google-apps.folder%%27"
+                 "%%20and%%20trashed%%3Dfalse&fields=files(id)\"\nheader = \"Authorization: Bearer %s\"\n", gd_access);
+        if (gd_call(set, 30, ans, sizeof(ans)) != 200) return -1;
+        if (!gd_first_id(ans, gd_folder, sizeof(gd_folder))) { gd_folder[0] = 0; return 0; }
+    }
+    snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/drive/v3/files?q=%%27%s%%27%%20in%%20parents%%20and%%20name%%20contains%%20%%27Mangaka_backup_%%27%%20and%%20trashed%%3Dfalse"
+             "&orderBy=modifiedTime%%20desc&pageSize=1&fields=files(id%%2Cname)\"\nheader = \"Authorization: Bearer %s\"\n", gd_folder, gd_access);
+    if (gd_call(set, 30, ans, sizeof(ans)) != 200) return -1;
+    if (!gd_first_id(ans, id, sizeof(id))) return 0;
+    if (!gd_json(strstr(ans, "\"files\""), "name", name, nn)) snprintf(name, nn, "the backup");
+    snprintf(set, sizeof(set), "url = \"https://www.googleapis.com/drive/v3/files/%s?alt=media\"\nheader = \"Authorization: Bearer %s\"\noutput = \"%s\"\n", id, gd_access, path);
+    return gd_call(set, 900, ans, sizeof(ans)) == 200 ? 1 : -1;
+}
+#endif
+
+static void library_scan(void);
+#ifdef __ANDROID__
+static int rs_wait; /* on a tablet: Android is letting the user pick the zip */
+#endif
+/* the zip is here: read it, say what came of it */
+static void restore_from(const char *path, const char *name)
+{
+    int books = 0, bad = 0;
+    if (!restore_zip(path, &books, &bad)) snprintf(export_msg, sizeof(export_msg), "That is no backup of Mangaka. Nothing was changed.");
+    else if (!books) snprintf(export_msg, sizeof(export_msg), "There are no books in %s.", name);
+    else if (bad) snprintf(export_msg, sizeof(export_msg), "%d book%s came back from %s, but %d file%s could not be read.", books, books == 1 ? "" : "s", name, bad, bad == 1 ? "" : "s");
+    else snprintf(export_msg, sizeof(export_msg), "%d book%s came back from %s, after the ones that were here.", books, books == 1 ? "" : "s", name);
+    printf("restore: %d books, %d bad\n", books, bad);
+    fflush(stdout);
+    unlink(path);
+    library_scan();
+    ui_dirty = 1;
+}
+static void restore_begin(void)
+{
+    char dir[600], path[700];
+    const char *test = getenv("MANGADRAW_RESTORE"); /* (to try it out: the zip to read) */
+    snprintf(dir, sizeof(dir), "%s/import", data_dir);
+    snprintf(path, sizeof(path), "%s/restore.zip", dir);
+    mkdir(data_dir, 0755);
+    mkdir(dir, 0755);
+    if (test) {
+        FILE *a = fopen(test, "rb"), *b = a ? fopen(path, "wb") : NULL;
+        char buf[65536];
+        size_t r;
+        while (b && (r = fread(buf, 1, sizeof(buf), a)) > 0) fwrite(buf, 1, r, b);
+        if (a) fclose(a);
+        if (b) fclose(b);
+        restore_from(path, "the backup");
+        rmdir(dir);
+        return;
+    }
+#ifdef __ANDROID__
+    unlink(path);
+    up_java("mangakaPick", NULL, NULL, 0);
+    rs_wait = 1;
+    snprintf(export_msg, sizeof(export_msg), "Choose the backup, a zip file ...");
+#else
+    char name[200] = "";
+    if (!(gd_setup() && gd_refresh[0])) { snprintf(export_msg, sizeof(export_msg), "Not signed in to Google Drive: export something first, then the backup can be fetched."); rmdir(dir); return; }
+    snprintf(export_msg, sizeof(export_msg), "Fetching the latest backup from Google Drive ...");
+    ui_draw();
+    present();
+    export_msg[0] = 0;
+    int got = gd_fetch_backup(path, name, sizeof(name));
+    if (got > 0) restore_from(path, name);
+    else { unlink(path); snprintf(export_msg, sizeof(export_msg), got == 0 ? "There is no backup in the folder MangaDraw on Google Drive." : "The backup could not be fetched. Is the Wi-Fi on?"); }
+    rmdir(dir);
+#endif
+}
+/* called again and again while the list of books is shown; 1: the picture has to be made again */
+static int rs_tick(void)
+{
+#ifdef __ANDROID__
+    static Uint32 next;
+    char st[32], path[700];
+    Uint32 now = SDL_GetTicks();
+    if (!rs_wait || !SDL_TICKS_PASSED(now, next)) return 0;
+    next = now + 300;
+    up_java("mangakaPickState", NULL, st, sizeof(st));
+    if (!strcmp(st, "ready")) {
+        rs_wait = 0;
+        snprintf(path, sizeof(path), "%s/import/restore.zip", data_dir);
+        restore_from(path, "the backup");
+        return 1;
+    }
+    if (!strcmp(st, "none")) { rs_wait = 0; export_msg[0] = 0; return 1; }
+#endif
+    return 0;
+}
+
 /* A PDF needs no fineness, unless a layer of it holds softening or dragging lines: then the window asks, in a
    second step. ex_res: that step is shown, for the kind ex_kind; its rows are 300, 600 and, on a tablet, 1200. */
 static int ex_res, ex_kind;
@@ -11495,6 +11843,11 @@ static void ex_button(int b)
     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: ex_open = 0; ex_res = 0; return;
     case SDL_CONTROLLER_BUTTON_A: break;
     default: return;
+    }
+    if (!ex_res && ex_row == ex_restore_row()) { /* books back from a backup */
+        ex_open = 0;
+        restore_begin();
+        return;
     }
     if (!ex_res && ex_row == ex_backup_row()) { /* all the books, as they are */
         ex_open = 0;
@@ -11708,7 +12061,7 @@ static void ex_draw(void)
     int in_book = (mode == MODE_BOOK);
     const int pw = 620, step = 56, ph = 84 + EX_KINDS * step + 14, px = (W - pw) / 2, py = (H - 50 - ph) / 2;
     int page = in_book && sel_page < npages;
-    char row[EX_MAX + 1][64];
+    char row[EX_MAX + 2][64];
     rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
     rbox(px, py, pw, ph, 18, 0, 0, 0);
     text(font_big, ex_res ? "Blur and smear: how fine?" : "Export", px + 30, py + 20, 0, white);
@@ -11720,6 +12073,7 @@ static void ex_draw(void)
         else snprintf(row[i], sizeof(row[0]), "PNG %d DPI   EVERY PAGE", ex_dpi(i));
     }
     if (!ex_res && ex_backup_row() >= 0) snprintf(row[ex_backup_row()], sizeof(row[0]), "BACKUP   ALL BOOKS AS ONE ZIP");
+    if (!ex_res && ex_restore_row() >= 0) snprintf(row[ex_restore_row()], sizeof(row[0]), bar_w ? "RESTORE   BOOKS FROM A BACKUP" : "RESTORE   THE LATEST BACKUP ON DRIVE");
     for (int i = 0; ex_res && i < 3; i++) snprintf(row[i], sizeof(row[0]), "%d DPI%s", ex_res_dpi(i), i == 0 ? "" : i == 1 ? "   FINER, TAKES LONGER" : "   FINEST, TAKES A WHILE");
     for (int i = 0; i < EX_KINDS; i++) {
         int ry = py + 78 + i * step;
@@ -12488,6 +12842,12 @@ static const char HELP_BOOKS[] =
     "T:-Android asks where it goes: Drive, mail, files.\n"
     "T:-Do it before you uninstall Mangaka: Android removes the books along with the program.\n"
     "-Unpacked, it is the folder MangaDraw as it lies on the device.\n"
+    "#Back from a backup\n"
+    "The row below it brings the books of a backup back.\n"
+    "B:-It fetches the latest backup from the folder MangaDraw on Google Drive.\n"
+    "T:-Android lets you pick the zip file: from Drive, from the files.\n"
+    "-They come in as further books, after the ones that are here. Nothing is written over.\n"
+    "-Read the same backup twice, and its books are here twice.\n"
     "-Nothing needs saving. Quit whenever you like.\n"
     "B:#A newer version\n"
     "B:When Mangaka starts and the Wi-Fi is on, it looks whether a newer version is out, and offers it.\n"
@@ -16919,6 +17279,7 @@ int main(int argc, char **argv)
         if (mode == MODE_LIBRARY && lib_thumb_make_next(at_rest)) ui_dirty = 1;
         if (mode == MODE_LINK && link_tick()) ui_dirty = 1;
         if (mode == MODE_LIBRARY && up_tick()) ui_dirty = 1;
+        if (mode == MODE_LIBRARY && rs_tick()) ui_dirty = 1;
         {   /* keep reading the pen so nothing piles up; on the title screen it moves a pointer */
             static float px, py;
             static int pr;
