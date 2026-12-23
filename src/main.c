@@ -8480,7 +8480,7 @@ static TTF_Font *font_big, *font_small;
 #define ROW_H 130
 #define ROW_GAP 12
 #define ROW_X 40
-#define ROW_Y 96
+#define ROW_Y 24
 #define LIB_ROWS 4     /* rows on screen */
 typedef struct {
     int ids[LIB_THUMBS], n;        /* the first pages of the book */
@@ -11018,7 +11018,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.9"
+#define APP_VERSION "0.4.10"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
@@ -12436,9 +12436,6 @@ static void lib_draw(void)
 
     SDL_SetRenderDrawColor(ren, 0x2b, 0x2b, 0x2b, 255);
     SDL_RenderClear(ren);
-    text(font_big, "Library", ROW_X + 4, 34, 0, white);
-    snprintf(buf, sizeof(buf), "%d book%s", nbooks, nbooks == 1 ? "" : "s");
-    text(font_small, buf, W - ROW_X - 4 - 62, 44, 2, grey); /* the question mark has the corner */
 
     if (sel_book < lib_top) lib_top = sel_book;
     if (sel_book >= lib_top + LIB_ROWS) lib_top = sel_book - LIB_ROWS + 1;
@@ -13433,7 +13430,7 @@ static int help_can(void) { return mode == MODE_LIBRARY || mode == MODE_BOOK || 
 static SDL_Rect help_icon_rect(void)
 {
     int n = (int)(ICON_N * hud_k);
-    SDL_Rect q = { W - 10 - n, 10, n, n };
+    SDL_Rect q = { W - 10 - n, mode == MODE_LIBRARY ? H - 10 - n : 10, n, n }; /* the list of books has it at the foot */
     return q;
 }
 static SDL_Rect help_rect(void)
