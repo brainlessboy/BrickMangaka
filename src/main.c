@@ -3070,6 +3070,8 @@ static void guide_segs(const Obj *o)
  * base is (x, y, z), its width, height and depth, how far it is turned about
  * its upright axis (as the first build kept it), and then how it is turned in
  * space, as a quaternion (w, x, y, z; all 0 = only the turn before counts).
+ * A wheel is a cylinder with a hole through it: round (width = depth = twice its
+ * outer radius), its height how thick it is, and xy[12] the radius of the hole.
  * The last place of fr[] holds more of the camera: the point it looks at
  * (x, y, z), how far it is tilted to the side, and the view shown: 0 the
  * camera's, or one without perspective to build the scene in: 1 from the
@@ -3190,9 +3192,11 @@ static void h3_world(const float *t, float lx, float ly, float lz, float *p)
     for (int k = 0; k < 3; k++) p[k] = t[k] + m[3 * k] * lx + m[3 * k + 1] * ly + m[3 * k + 2] * lz;
 }
 
-/* a body's handles: 0 the middle of its base, 1 its top, 2 and 3 its width and depth */
+/* a body's handles: 0 the middle of its base, 1 its top, 2 and 3 its width and depth.
+   A wheel (it alone has a hole, t[12]): 2 its outer edge and 3 the edge of its hole, both on its top */
 static void h3_handle(const float *t, int v, float *p)
 {
+    if (t[12] > 0 && (v == 2 || v == 3)) { h3_world(t, v == 2 ? t[3] * 0.5f : t[12], t[4], 0, p); return; }
     h3_world(t, v == 2 ? t[3] * 0.5f : 0, v == 1 ? t[4] : 0, v == 3 ? t[5] * 0.5f : 0, p);
 }
 
@@ -3221,7 +3225,7 @@ static int h3_turn_grip(const H3Cam *c, const float *t, int held, float penx, fl
  * a cylinder or a ball (each may be squashed), with its middle, how it is
  * turned, and half its sizes.
  */
-typedef struct { int kind; float c[3], m[9], s[3], r; } H3Occ;
+typedef struct { int kind; float c[3], m[9], s[3], r, hole; } H3Occ; /* hole: of a cylinder, in parts of its radius */
 #define H3_OCC_MAX (MAX_FRAMES * 8)
 static H3Occ h3_occ[H3_OCC_MAX];
 static int h3_nocc, h3_hide, h3_fresh;
@@ -3269,17 +3273,32 @@ static int h3_hidden(const H3Cam *c, const float *p)
                 if (a > t0) t0 = a;
                 if (b < t1) t1 = b;
             }
+            if (q->kind == 1 && q->hole > 0) { /* a wheel: what passes through its hole is not blocked there */
+                float Ch = o[0] * o[0] + o[2] * o[2] - q->hole * q->hole;
+                if (A < 1e-12f) { if (Ch < 0) continue; }
+                else {
+                    float dh = B * B - A * Ch;
+                    if (dh > 0) {
+                        dh = sqrtf(dh);
+                        float ha = (-B - dh) / A, hb = (-B + dh) / A; /* in the hole from ha to hb */
+                        float e0 = ha < t1 ? ha : t1, s1 = hb > t0 ? hb : t0;
+                        if (e0 - t0 > 0.002f || t1 - s1 > 0.002f) return 1;
+                        continue;
+                    }
+                }
+            }
         }
         if (t1 - t0 > 0.002f) return 1;
     }
     return 0;
 }
 
-static void h3_occ_add(int kind, const float *t)
+static void h3_occ_add(int kind, const float *t, float hole)
 {
     if (h3_nocc >= H3_OCC_MAX) return;
     H3Occ *q = &h3_occ[h3_nocc++];
     q->kind = kind;
+    q->hole = hole;
     h3_mat(t, q->m);
     q->s[0] = t[3] * 0.5f; q->s[1] = t[4] * 0.5f; q->s[2] = t[5] * 0.5f;
     for (int k = 0; k < 3; k++) {
@@ -3392,7 +3411,7 @@ static const float h3_fig[7][6] = {
     { 0,  0.19f, 0.000f, 0.470f, 0.15f, 0.30f },
     { 0, -0.56f, 0.450f, 0.830f, 0.10f, 0.22f },   /* arms */
     { 0,  0.56f, 0.450f, 0.830f, 0.10f, 0.22f } };
-enum { H3_FLOOR = 1, H3_CUBE, H3_CYL, H3_BALL, H3_FIGURE, H3_TEXT };
+enum { H3_FLOOR = 1, H3_CUBE, H3_CYL, H3_BALL, H3_FIGURE, H3_TEXT, H3_WHEEL };
 
 /* part i of a figure, as a body of its own */
 static void h3_fig_part(const float *t, int i, float *out)
@@ -3438,20 +3457,24 @@ static void h3_body(const Obj *o, const H3Cam *c, int kind, const float *t, int 
                 v[(d + 2) % 3] = s[(d + 2) % 3];
                 h3_oval(o, c, t, m, u, v, hw, col[2], sid);
             }
-    } else if (kind == H3_CYL) {
-        float u[3] = { a, 0, 0 }, v[3] = { 0, 0, b }, m0[3] = { 0, 0, 0 }, m1[3] = { 0, h, 0 }, e[3], off = 1.5707963f;
-        h3_oval(o, c, t, m0, u, v, hw * 1.8f, col[3], sid);
-        h3_oval(o, c, t, m1, u, v, hw * 1.8f, col[3], sid);
-        /* its two sides, where the camera's sight just touches it */
+    } else if (kind == H3_CYL || kind == H3_WHEEL) {
+        float e[3], hole = kind == H3_WHEEL && a > 0.05f ? t[12] / a : 0; /* the hole, in parts of the radius */
         h3_eye(c, t, e);
         float d = sqrtf(e[0] * e[0] + e[2] * e[2]);
-        if (c->kind != 1) off = d > 1.001f ? acosf(1.0f / d) : -1;
-        if (off > 0 && d > 1e-5f)
-            for (int k = -1; k <= 1; k += 2) {
-                float th = atan2f(e[2], e[0]) + k * off;
-                h3_world(t, a * cosf(th), 0, b * sinf(th), p); h3_world(t, a * cosf(th), h, b * sinf(th), q);
-                h3_line(o, c, p, q, n, hw * 1.8f, col[3], sid);
-            }
+        for (int ring = 0; ring < (hole > 0 ? 2 : 1); ring++) { /* the outside, then the wall of the hole */
+            float k0 = ring ? hole : 1, off = 1.5707963f;
+            float u[3] = { a * k0, 0, 0 }, v[3] = { 0, 0, b * k0 }, m0[3] = { 0, 0, 0 }, m1[3] = { 0, h, 0 };
+            h3_oval(o, c, t, m0, u, v, hw * 1.8f, col[3], sid);
+            h3_oval(o, c, t, m1, u, v, hw * 1.8f, col[3], sid);
+            /* its two sides, where the camera's sight just touches it */
+            if (c->kind != 1) off = d > k0 * 1.001f ? acosf(k0 / d) : -1;
+            if (off > 0 && d > 1e-5f)
+                for (int k = -1; k <= 1; k += 2) {
+                    float th = atan2f(e[2], e[0]) + k * off;
+                    h3_world(t, a * k0 * cosf(th), 0, b * k0 * sinf(th), p); h3_world(t, a * k0 * cosf(th), h, b * k0 * sinf(th), q);
+                    h3_line(o, c, p, q, n, hw * 1.8f, col[3], sid);
+                }
+        }
         h3_world(t, 0, 0, 0, p); h3_world(t, 0, h, 0, q); /* and its axis */
         h3_line(o, c, p, q, n, hw, col[0], ++osid);
     } else if (kind == H3_BALL) {
@@ -3638,9 +3661,10 @@ static void h3_segs(const Obj *o)
                 for (int i = 0; i < 7; i++) {
                     float part[16];
                     h3_fig_part(t, i, part);
-                    h3_occ_add(h3_fig[i][0] ? 2 : 0, part);
+                    h3_occ_add(h3_fig[i][0] ? 2 : 0, part, 0);
                 }
-            else if (kind >= H3_FLOOR && kind <= H3_BALL) h3_occ_add(kind == H3_CYL ? 1 : kind == H3_BALL ? 2 : 0, t);
+            else if (kind >= H3_FLOOR && kind <= H3_BALL) h3_occ_add(kind == H3_CYL ? 1 : kind == H3_BALL ? 2 : 0, t, 0);
+            else if (kind == H3_WHEEL) h3_occ_add(1, t, t[3] > 0.1f ? t[12] / (t[3] * 0.5f) : 0);
         }
     for (int f = 0; f < o->nfr; f++) {
         if (o->fr[f].n == H3_TEXT) h3_text_body(o, &c, f, o->fr[f].xy, hw, col[7]);
@@ -3661,6 +3685,11 @@ static int h3_add(Obj *o, int kind)
     t[4] = kind == H3_FLOOR ? 0 : 60;
     if (kind == H3_FIGURE) { t[3] = 45; t[4] = 170; t[5] = 25; } /* a grown person, in cm if the cube is a 60 cm box */
     if (kind == H3_TEXT) { t[3] = 120; t[4] = 50; t[5] = 16; }
+    if (kind == H3_WHEEL) { /* it stands as a wheel does: its hole looks to the front */
+        t[3] = t[5] = 60; t[4] = 20; t[12] = 15;
+        t[7] = t[8] = 0.70710678f;
+        t[1] = 30; t[2] = -10;
+    }
     return o->nfr++;
 }
 
@@ -3732,19 +3761,27 @@ static void h3_drag(Obj *o, const Obj *o0, int g, float px, float py, float dx, 
     }
     /* its height, width or depth: how far along that edge of the body the pen is, where the line of sight passes it nearest */
     float m[9], O[3], d[3], e[3], w[3], B = 0, Cc = 0, D = 0, E = 0;
-    int col = v == 1 ? 1 : v == 2 ? 0 : 2;
+    int wheel = o0->fr[f].n == H3_WHEEL && v >= 2; /* its outer edge and the edge of its hole: both lie on its top, to the right */
+    int col = v == 1 ? 1 : v == 2 || wheel ? 0 : 2;
     h3_mat(t0, m);
     h3_ray(&c, px, py, O, d);
     for (int k = 0; k < 3; k++) {
         e[k] = m[3 * k + col];
-        w[k] = t0[k] - O[k];
+        w[k] = t0[k] + (wheel ? m[3 * k + 1] * t0[4] : 0) - O[k];
         B += e[k] * d[k]; Cc += d[k] * d[k]; D += e[k] * w[k]; E += d[k] * w[k];
     }
     float den = Cc - B * B;
     if (den < 1e-3f * Cc) return; /* seen end on: nothing to pull */
     float len = (B * E - Cc * D) / den;
     if (v == 1) t[4] = len < 1 ? 1 : len > 2000 ? 2000 : len;
-    else { len = 2 * fabsf(len); t[v == 2 ? 3 : 5] = len < 2 ? 2 : len > 2000 ? 2000 : len; }
+    else if (wheel && v == 2) { /* it stays round, and wider than its hole */
+        len = fabsf(len);
+        len = len < t0[12] + 1 ? t0[12] + 1 : len > 1000 ? 1000 : len;
+        t[3] = t[5] = 2 * len;
+    } else if (wheel) {
+        len = fabsf(len);
+        t[12] = len < 1 ? 1 : len > t0[3] * 0.5f - 1 ? t0[3] * 0.5f - 1 : len;
+    } else { len = 2 * fabsf(len); t[v == 2 ? 3 : 5] = len < 2 ? 2 : len > 2000 ? 2000 : len; }
 }
 
 /* the camera's buttons, in a row along the bottom of the screen while a 3D helper is worked on */
@@ -7349,6 +7386,238 @@ static void curve_to(float x, float y)
     need_present = 1;
 }
 
+/*
+ * Shapes: a stroke that comes back to where it began and is then held still becomes the clean shape it was meant to
+ * be: an oval (a circle if it is nearly one) or a figure of straight sides (a rectangle if it has four corners that
+ * are nearly square). As long as the pen stays down the shape grows and shrinks about its middle as the pen goes
+ * away from it or towards it. line_mode is 3 then.
+ */
+#define SHAPE_PTS 96   /* the stroke is looked at as so many points, evenly along it */
+#define SHAPE_CORNERS 12
+static int shape_kind;                /* 1 an oval, 2 straight sides */
+static float shape_cx, shape_cy;      /* its middle on the page */
+static float shape_a, shape_b, shape_co, shape_si; /* the oval: its two half widths and how it is turned */
+static float shape_px[SHAPE_CORNERS], shape_py[SHAPE_CORNERS]; /* the corners, from the middle */
+static int shape_n;
+static float shape_g0, shape_p;       /* how far from the middle the pen took it; how heavy its line is */
+
+/* the straight line that lies best through the points ia+2 .. ib-2 of a closed row (a side without its two ends):
+   a point on it and its way; 0 if there are too few points */
+static int shape_side(const float *x, const float *y, int ia, int ib, float *px, float *py, float *dx, float *dy)
+{
+    int n = SHAPE_PTS, steps = (ib - ia + n) % n, cnt = 0, skip = steps >= 8 ? 2 : 1;
+    float mx = 0, my = 0, sxx = 0, syy = 0, sxy = 0;
+    for (int k = skip; k <= steps - skip; k++) { int i = (ia + k) % n; mx += x[i]; my += y[i]; cnt++; }
+    if (cnt < 2) return 0;
+    mx /= cnt; my /= cnt;
+    for (int k = skip; k <= steps - skip; k++) { int i = (ia + k) % n; float u = x[i] - mx, v = y[i] - my; sxx += u * u; syy += v * v; sxy += u * v; }
+    float th = 0.5f * atan2f(2 * sxy, sxx - syy);
+    *px = mx; *py = my; *dx = cosf(th); *dy = sinf(th);
+    return 1;
+}
+
+/* is the stroke being drawn a closed shape? If so, what it is is noted in shape_... */
+static int shape_fit(void)
+{
+    if (!cur || cur->n < 12) return 0;
+    const Pt *p = cur->pts;
+    int n = cur->n;
+    float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f, len = 0, pw = 0;
+    for (int i = 0; i < n; i++) {
+        if (p[i].x < minx) minx = p[i].x;
+        if (p[i].y < miny) miny = p[i].y;
+        if (p[i].x > maxx) maxx = p[i].x;
+        if (p[i].y > maxy) maxy = p[i].y;
+        if (i) { float st = hypotf(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y); len += st; pw += st * (p[i].p + p[i - 1].p) * 0.5f; }
+    }
+    float D = hypotf(maxx - minx, maxy - miny);
+    if (D * zoom < 30 || len < 2.0f * D) return 0; /* too small to tell, or it did not go round */
+    /* it is closed if its end lies near its beginning: or, having gone past it, near the first part of the way */
+    float gap = hypotf(p[n - 1].x - p[0].x, p[n - 1].y - p[0].y), at = 0;
+    for (int i = 1; i < n && at < len * 0.2f; i++) {
+        float g = hypotf(p[n - 1].x - p[i].x, p[n - 1].y - p[i].y);
+        at += hypotf(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y);
+        if (g < gap) gap = g;
+    }
+    if (gap > 0.22f * D) return 0;
+    /* evenly along it */
+    float x[SHAPE_PTS], y[SHAPE_PTS], cx = 0, cy = 0, run = 0;
+    int j = 1;
+    for (int k = 0; k < SHAPE_PTS; k++) {
+        float want = len * k / SHAPE_PTS, st = 0;
+        while (j < n - 1 && run + (st = hypotf(p[j].x - p[j - 1].x, p[j].y - p[j - 1].y)) < want) { run += st; j++; }
+        st = hypotf(p[j].x - p[j - 1].x, p[j].y - p[j - 1].y);
+        float t = st > 1e-6f ? (want - run) / st : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        x[k] = p[j - 1].x + (p[j].x - p[j - 1].x) * t;
+        y[k] = p[j - 1].y + (p[j].y - p[j - 1].y) * t;
+        cx += x[k]; cy += y[k];
+    }
+    cx /= SHAPE_PTS; cy /= SHAPE_PTS;
+    /* as an oval: the two ways it is widest and narrowest, and how far its points lie from that oval */
+    float sxx = 0, syy = 0, sxy = 0;
+    for (int k = 0; k < SHAPE_PTS; k++) { float u = x[k] - cx, v = y[k] - cy; sxx += u * u; syy += v * v; sxy += u * v; }
+    sxx /= SHAPE_PTS; syy /= SHAPE_PTS; sxy /= SHAPE_PTS;
+    float th = 0.5f * atan2f(2 * sxy, sxx - syy), co = cosf(th), si = sinf(th);
+    float l1 = sxx * co * co + 2 * sxy * co * si + syy * si * si, l2 = sxx * si * si - 2 * sxy * co * si + syy * co * co;
+    float a = sqrtf(2 * (l1 > 0 ? l1 : 0)), b = sqrtf(2 * (l2 > 0 ? l2 : 0)), eo = 0;
+    if (a < 1e-3f || b < 1e-3f) return 0;
+    for (int k = 0; k < SHAPE_PTS; k++) {
+        float u = ((x[k] - cx) * co + (y[k] - cy) * si) / a, v = (-(x[k] - cx) * si + (y[k] - cy) * co) / b, r = sqrtf(u * u + v * v) - 1;
+        eo += r * r;
+    }
+    eo = sqrtf(eo / SHAPE_PTS);
+    /* as straight sides. A corner is where the way turns sharply in a short stretch: more than it turns anywhere
+       near, and much more than it turns on average (round a circle it turns evenly, everywhere a little) */
+    enum { W = 3 };
+    float turn[SHAPE_PTS], total = 0, ep = 0;
+    int nc = 0, ci[SHAPE_PTS];
+    for (int k = 0; k < SHAPE_PTS; k++) {
+        int ia = (k - W + SHAPE_PTS) % SHAPE_PTS, ib = (k + W) % SHAPE_PTS;
+        float ux = x[k] - x[ia], uy = y[k] - y[ia], vx = x[ib] - x[k], vy = y[ib] - y[k];
+        turn[k] = fabsf(atan2f(ux * vy - uy * vx, ux * vx + uy * vy));
+        total += turn[k];
+    }
+    float mean = total / SHAPE_PTS, least = mean * 1.7f > 0.33f ? mean * 1.7f : 0.33f; /* at least 19 degrees */
+    for (int k = 0; k < SHAPE_PTS; k++) {
+        int peak = turn[k] >= least;
+        for (int d = 1; d <= W && peak; d++)
+            if (turn[(k + d) % SHAPE_PTS] > turn[k] || turn[(k - d + SHAPE_PTS) % SHAPE_PTS] >= turn[k]) peak = 0;
+        if (peak) ci[nc++] = k;
+    }
+    float qx[SHAPE_CORNERS], qy[SHAPE_CORNERS];
+    for (int again = 1; again && nc >= 3 && nc <= SHAPE_CORNERS;) {
+        again = 0;
+        ep = 0;
+        /* the sides as straight lines laid through their points, and the corners where two of them meet: so a corner
+           that the hand rounded off is sharp, and stands where it was meant */
+        float lx[SHAPE_CORNERS], ly[SHAPE_CORNERS], ldx[SHAPE_CORNERS], ldy[SHAPE_CORNERS];
+        int ok[SHAPE_CORNERS];
+        for (int c = 0; c < nc; c++) ok[c] = shape_side(x, y, ci[c], ci[(c + 1) % nc], &lx[c], &ly[c], &ldx[c], &ldy[c]);
+        for (int c = 0; c < nc; c++) { /* corner c lies between the side before it and the side after it */
+            int b4 = (c - 1 + nc) % nc;
+            qx[c] = x[ci[c]]; qy[c] = y[ci[c]];
+            if (!ok[b4] || !ok[c]) continue;
+            float det = ldx[b4] * ldy[c] - ldy[b4] * ldx[c];
+            if (fabsf(det) < 0.2f) continue; /* nearly the same way: no clear meeting */
+            float t = ((lx[c] - lx[b4]) * ldy[c] - (ly[c] - ly[b4]) * ldx[c]) / det;
+            float mx2 = lx[b4] + ldx[b4] * t, my2 = ly[b4] + ldy[b4] * t;
+            if (hypotf(mx2 - qx[c], my2 - qy[c]) < 0.12f * D) { qx[c] = mx2; qy[c] = my2; }
+        }
+        if (nc > 3) { /* a corner at which the way goes on nearly straight is none (a kink of the hand, or where the stroke closed) */
+            int flat = -1;
+            float most = 0.93f; /* less than 22 degrees off straight */
+            for (int c = 0; c < nc; c++) {
+                int b4 = (c - 1 + nc) % nc, c1 = (c + 1) % nc;
+                float ux = qx[c] - qx[b4], uy = qy[c] - qy[b4], vx = qx[c1] - qx[c], vy = qy[c1] - qy[c];
+                float cs = (ux * vx + uy * vy) / (hypotf(ux, uy) * hypotf(vx, vy) + 1e-9f);
+                if (cs > most) { most = cs; flat = c; }
+            }
+            if (flat >= 0) {
+                for (int c = flat; c < nc - 1; c++) ci[c] = ci[c + 1];
+                nc--;
+                again = 1;
+                continue;
+            }
+        }
+        for (int c = 0; c < nc; c++) { /* how far the points lie from these sides */
+            int ia = ci[c], ib = ci[(c + 1) % nc], steps = (ib - ia + SHAPE_PTS) % SHAPE_PTS, c1 = (c + 1) % nc;
+            float dx = qx[c1] - qx[c], dy = qy[c1] - qy[c], l = hypotf(dx, dy);
+            for (int k = 0; k < steps; k++) {
+                int i = (ia + k) % SHAPE_PTS;
+                float d = l > 1e-6f ? ((x[i] - qx[c]) * dy - (y[i] - qy[c]) * dx) / l : 0;
+                ep += d * d;
+            }
+        }
+        ep = sqrtf(ep / SHAPE_PTS) / (0.5f * (a + b));
+    }
+    shape_cx = cx; shape_cy = cy;
+    shape_p = len > 0 ? pw / len : p[0].p;
+    if (nc >= 3 && nc <= SHAPE_CORNERS && ep < 0.07f && ep < 0.75f * eo) { /* straight sides, and they fit better than an oval does */
+        shape_kind = 2;
+        shape_n = nc;
+        for (int c = 0; c < nc; c++) { shape_px[c] = qx[c] - cx; shape_py[c] = qy[c] - cy; }
+        if (nc == 4) { /* four corners, each nearly square: a rectangle, and upright if it nearly stands upright */
+            int square = 1;
+            float vx = 0, vy = 0;
+            for (int c = 0; c < 4; c++) {
+                float ex = shape_px[(c + 1) % 4] - shape_px[c], ey = shape_py[(c + 1) % 4] - shape_py[c];
+                float fx = shape_px[(c + 2) % 4] - shape_px[(c + 1) % 4], fy = shape_py[(c + 2) % 4] - shape_py[(c + 1) % 4];
+                float cosang = (ex * fx + ey * fy) / (hypotf(ex, ey) * hypotf(fx, fy) + 1e-9f), e4 = 4 * atan2f(ey, ex), w = hypotf(ex, ey);
+                if (fabsf(cosang) > 0.42f) square = 0; /* more than 25 degrees off */
+                vx += w * cosf(e4); vy += w * sinf(e4); /* the way of the sides, all four taken as one */
+            }
+            if (square) {
+                float rt = atan2f(vy, vx) * 0.25f;
+                if (fabsf(rt) < 0.12f) rt = 0; /* within 7 degrees of upright */
+                float rc = cosf(rt), rs = sinf(rt), u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f, us[4], vs[4];
+                for (int c = 0; c < 4; c++) { us[c] = shape_px[c] * rc + shape_py[c] * rs; vs[c] = -shape_px[c] * rs + shape_py[c] * rc; }
+                /* each side lies where its two corners lie on average */
+                float um = (us[0] + us[1] + us[2] + us[3]) * 0.25f, vm = (vs[0] + vs[1] + vs[2] + vs[3]) * 0.25f, lo = 0, hi = 0, lv = 0, hv = 0;
+                for (int c = 0; c < 4; c++) { if (us[c] < um) lo += us[c] * 0.5f; else hi += us[c] * 0.5f; if (vs[c] < vm) lv += vs[c] * 0.5f; else hv += vs[c] * 0.5f; }
+                u0 = lo; u1 = hi; v0 = lv; v1 = hv;
+                if (fabsf((u1 - u0) - (v1 - v0)) < 0.08f * ((u1 - u0) + (v1 - v0)) * 0.5f) { /* nearly as wide as high: a square */
+                    float h = ((u1 - u0) + (v1 - v0)) * 0.25f, mu = (u0 + u1) * 0.5f, mv = (v0 + v1) * 0.5f;
+                    u0 = mu - h; u1 = mu + h; v0 = mv - h; v1 = mv + h;
+                }
+                float qu[4] = { u0, u1, u1, u0 }, qv[4] = { v0, v0, v1, v1 };
+                for (int c = 0; c < 4; c++) { shape_px[c] = qu[c] * rc - qv[c] * rs; shape_py[c] = qu[c] * rs + qv[c] * rc; }
+            }
+        }
+        return 1;
+    }
+    if (eo > 0.22f) return 0; /* neither: it stays as it was drawn */
+    shape_kind = 1;
+    if (fabsf(a - b) < 0.10f * (a + b) * 0.5f) { a = b = (a + b) * 0.5f; co = 1; si = 0; } /* nearly round: a circle */
+    else if (fabsf(si) < 0.12f) { co = 1; si = 0; }                                       /* nearly level or upright: so it stands */
+    else if (fabsf(co) < 0.12f) { co = 0; si = 1; }
+    shape_a = a; shape_b = b; shape_co = co; shape_si = si;
+    return 1;
+}
+
+/* the shape, as large as the pen at this place of the page asks for */
+static void shape_to(float x, float y)
+{
+    if (!cur || line_mode != 3) return;
+    float k = shape_g0 > 0.5f ? hypotf(x - shape_cx, y - shape_cy) / shape_g0 : 1;
+    k = k < 0.03f ? 0.03f : k;
+    live_erase();
+    cur->n = 0;
+    cur->minx = cur->miny = 1e9f;
+    cur->maxx = cur->maxy = -1e9f;
+    live_defer = 1;
+    if (shape_kind == 1) {
+        float a = shape_a * k, b = shape_b * k;
+        int n = (int)(3.1416f * (a + b) * zoom / 5);
+        n = n < 24 ? 24 : n > 240 ? 240 : n;
+        for (int i = 0; i <= n; i++) {
+            float t = (i % n) * 6.2831853f / n, u = a * cosf(t), v = b * sinf(t);
+            Pt pt = { shape_cx + u * shape_co - v * shape_si, shape_cy + u * shape_si + v * shape_co, shape_p };
+            stroke_add(cur, pt);
+            draw_segment(cur->pts[i ? i - 1 : 0], pt, cur);
+        }
+    } else {
+        for (int i = 0; i <= shape_n; i++) {
+            Pt pt = { shape_cx + shape_px[i % shape_n] * k, shape_cy + shape_py[i % shape_n] * k, shape_p };
+            stroke_add(cur, pt);
+            draw_segment(cur->pts[i ? i - 1 : 0], pt, cur);
+        }
+    }
+    live_defer = 0;
+    live_flush(cur);
+    need_present = 1;
+}
+
+/* the stroke being drawn becomes the shape it was meant to be; 0 if it is none */
+static int shape_begin(float x, float y)
+{
+    if (!cur || line_mode || !shape_fit()) return 0;
+    line_mode = 3;
+    shape_g0 = hypotf(x - shape_cx, y - shape_cy);
+    shape_to(x, y);
+    return 1;
+}
+
 /* the pen has moved a straight line's end or a curve's middle: the line is made again once per picture, not per pen report */
 static int line_due;
 static float line_dx, line_dy;
@@ -7358,15 +7627,17 @@ static void line_follow(void)
     line_due = 0;
     if (line_mode == 1) line_to(line_dx, line_dy);
     else if (line_mode == 2) curve_to(line_dx, line_dy);
+    else if (line_mode == 3) shape_to(line_dx, line_dy);
 }
 
 /* has the pen rested long enough at the end of a stroke? Looked at with every pen report and every frame */
 static void line_hold_check(void)
 {
-    if (!cur || line_mode == 2 || tool_erase || cur->erase_r > 0 || cur->fill || !pen.touching || mode != MODE_DRAW) return;
+    if (!cur || line_mode >= 2 || tool_erase || cur->erase_r > 0 || cur->fill || !pen.touching || mode != MODE_DRAW) return;
     if (stroke_mod(cur)) return; /* softening and dragging is rubbing to and fro, with rests: no straight lines there */
     if (SDL_GetTicks() - line_t < LINE_HOLD_MS) return;
     if (line_mode == 1) { line_follow(); curve_begin(sp_x(pen.sx, pen.sy), sp_y(pen.sx, pen.sy)); return; } /* rested a second time */
+    if (shape_begin(sp_x(pen.sx, pen.sy), sp_y(pen.sx, pen.sy))) return; /* it came back to where it began: a shape */
     float dx = pen.sx - ps_x(cur->pts[0].x, cur->pts[0].y), dy = pen.sy - ps_y(cur->pts[0].x, cur->pts[0].y);
     if (dx * dx + dy * dy < 20.0f * 20.0f) return; /* a dot that is held stays a dot */
     line_begin(sp_x(pen.sx, pen.sy), sp_y(pen.sx, pen.sy));
@@ -7690,7 +7961,7 @@ static void pen_sample(void)
             line_ax = pen.sx; line_ay = pen.sy; line_t = SDL_GetTicks();
         } else {
             float dx = pen.sx - last_sx, dy = pen.sy - last_sy;
-            if (line_mode == 2) { /* a curve: its middle goes as the pen goes */
+            if (line_mode >= 2) { /* a curve: its middle goes as the pen goes; a shape: it grows and shrinks */
                 if (dx * dx + dy * dy >= 0.25f) { line_dx = pt.x; line_dy = pt.y; line_due = 1; last_sx = pen.sx; last_sy = pen.sy; }
                 return;
             }
@@ -11436,6 +11707,13 @@ static const char HELP_PEN[] =
     "-Hold still once more: the line becomes a curve, and the pen pulls its middle.\n"
     "-Lift the pen: done.\n"
     "With pressure on, the line keeps how hard you pressed at the start, in the middle and at the end. A dot that is held stays a dot.\n"
+    "#Circles, ovals, rectangles\n"
+    "-Draw a round shape or one with corners, back to where you began, and keep the pen down.\n"
+    "-Hold it still for half a second: it becomes a clean oval, or a figure of straight sides with up to twelve corners.\n"
+    "-Corners the hand rounded off come out sharp.\n"
+    "-Nearly round becomes a circle, four nearly square corners a rectangle, nearly upright stands upright.\n"
+    "-Still holding, move the pen away from the middle or towards it: the shape grows and shrinks.\n"
+    "-Lift the pen: done.\n"
     "#The other tools\n"
     "B:-L1: eraser. X: lasso fill. Y: select and transform.\n"
     "T:-Brush key: eraser. The two keys below V: lasso fill, select and transform.\n"
@@ -11646,7 +11924,8 @@ static const char HELP_3D[] =
     "T:-The four view keys on the bar: from the top, the front, the left, and back to the camera.\n"
     "#In the layers menu\n"
     "-Camera: perspective, isometric or spheric, and its focus.\n"
-    "-Add a floor, cube, cylinder, ball, figure or 3D text.\n"
+    "-Add a floor, cube, cylinder, ball, figure, 3D text or a wheel.\n"
+    "-A wheel is a cylinder with a hole: its handles set its outer edge, its hole and how thick it is.\n"
     "-Duplicate or remove the chosen body.\n"
     "-Solid or all lines, and the colour.\n"
     "#Good to know\n"
@@ -12129,7 +12408,7 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 8 : type == OT_BUBBLE ? 9 : type == OT_TEXT ? 8 : type == OT_SOUND ? 8 : type == OT_EFFECT ? 6 : type == OT_GUIDE ? 5 : type == OT_3D ? 13 : type == OT_INK ? 1 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 8 : type == OT_BUBBLE ? 9 : type == OT_TEXT ? 8 : type == OT_SOUND ? 8 : type == OT_EFFECT ? 6 : type == OT_GUIDE ? 5 : type == OT_3D ? 14 : type == OT_INK ? 1 : 0; }
 
 /* small pictures for keys, drawn with the graphics chip: on the tablet's bar and in the layers panel */
 enum { GL_UP, GL_DOWN, GL_LEFT, GL_RIGHT, GL_TICK, GL_CROSS, GL_PENCIL, GL_ORDER, GL_EXPORT, GL_SLIDERS, GL_EYE, GL_OPACITY, GL_RAISE, GL_LOWER, GL_MERGE, GL_WIDER, GL_NARROWER, GL_VTOP, GL_VFRONT, GL_VLEFT, GL_CAMERA, GL_SCALE, GL_DISTORT, GL_BRUSH, GL_MESH, GL_FLIPH, GL_FLIPV };
@@ -12316,7 +12595,8 @@ static SDL_Rect lp_brect(int k)
     int nset = obj_nset(lay_type[lay_order[lp_row_z(lpanel_sel)]]); /* many settings stand closer together */
     if (lay_type[lay_order[lp_row_z(lpanel_sel)]] == OT_3D && k >= LP_ADD + 2) { /* a 3D helper has so many that they stand two in a row */
         int i = k - LP_ADD - 2;
-        SDL_Rect q = { LP_RX + (i % 2) * 190, LP_Y + 274 + (2 + i / 2) * 42, k == LP_ADD + nset - 1 ? LP_RW : 182, 36 }; /* the last one, alone in its row, is wide */
+        int last = k == LP_ADD + nset - 1; /* the last one, alone in a row of its own, is wide */
+        SDL_Rect q = { LP_RX + (last ? 0 : i % 2) * 190, LP_Y + 274 + (2 + (last ? i + 1 : i) / 2) * 42, last ? LP_RW : 182, 36 };
         return q;
     }
     int step = nset <= 5 ? 58 : nset <= 6 ? 54 : nset <= 8 ? 42 : 38;
@@ -13423,12 +13703,12 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
             snprintf(buf, n, "CAMERA   %s", ck[o->style % 3]);
         }
         if (k == 1) { if (act) o->font = (o->font + 1) % 3; snprintf(buf, n, "FOCUS   %s", lens[o->font >= 0 && o->font < 3 ? o->font : 1]); }
-        if (k >= 2 && k <= 7) {
-            static const char *add[6] = { "+ FLOOR", "+ CUBE", "+ CYLINDER", "+ BALL", "+ FIGURE", "+ TEXT" };
+        if (k >= 2 && k <= 8) {
+            static const char *add[7] = { "+ FLOOR", "+ CUBE", "+ CYLINDER", "+ BALL", "+ FIGURE", "+ TEXT", "+ WHEEL" };
             if (act) { int at = h3_add(o, H3_FLOOR + k - 2); if (at >= 0) { pan_sel = at; h3_text_fit(o, at); } }
             snprintf(buf, n, "%s", add[k - 2]);
         }
-        if (k == 8) { /* one more of the chosen body, a little to the side */
+        if (k == 9) { /* one more of the chosen body, a little to the side */
             if (act && sel >= 0 && o->nfr < MAX_FRAMES - 1) {
                 o->fr[o->nfr] = o->fr[sel];
                 o->fr[o->nfr].xy[0] += o->fr[sel].xy[3] * 0.6f;
@@ -13438,7 +13718,7 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
             }
             snprintf(buf, n, sel >= 0 ? "DUPLICATE" : "(tap a dot)");
         }
-        if (k == 9) {
+        if (k == 10) {
             if (act && sel >= 0) {
                 for (int i = sel; i < o->nfr - 1; i++) o->fr[i] = o->fr[i + 1];
                 o->nfr--;
@@ -13446,8 +13726,8 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
             }
             snprintf(buf, n, sel >= 0 ? "REMOVE" : "(tap a dot)");
         }
-        if (k == 10) { if (act) H3_X(o)[5] = H3_X(o)[5] != 0 ? 0 : 1; snprintf(buf, n, "%s", H3_X(o)[5] != 0 ? "SOLID" : "ALL LINES"); }
-        if (k == 11) { if (act) o->look = (o->look + 1) % 3; snprintf(buf, n, "%s", gc[o->look % 3]); }
+        if (k == 11) { if (act) H3_X(o)[5] = H3_X(o)[5] != 0 ? 0 : 1; snprintf(buf, n, "%s", H3_X(o)[5] != 0 ? "SOLID" : "ALL LINES"); }
+        if (k == 12) { if (act) o->look = (o->look + 1) % 3; snprintf(buf, n, "%s", gc[o->look % 3]); }
         break;
     }
     default: break;
@@ -14416,8 +14696,9 @@ static void draw_frame(float dt)
     static int lpanel_was;
     if (lpanel_open != lpanel_was) { lpanel_was = lpanel_open; need_present = 1; }
     if (lpanel_open) { menu_in(); lpanel_draw(); menu_out(); }
-    if (line_mode == 2 && cur) { /* the curve being bent: a dot at its middle, which the pen moves */
-        int mx = (int)(ps_x(line_mx, line_my) / hk), my = (int)(ps_y(line_mx, line_my) / hk);
+    if (line_mode >= 2 && cur) { /* the curve being bent: a dot at its middle, which the pen moves; a shape: at the middle it grows from */
+        float qx = line_mode == 3 ? shape_cx : line_mx, qy = line_mode == 3 ? shape_cy : line_my;
+        int mx = (int)(ps_x(qx, qy) / hk), my = (int)(ps_y(qx, qy) / hk);
         hs_in();
         rbox(mx - 8, my - 8, 17, 17, 8, 255, 255, 255);
         rbox(mx - 6, my - 6, 13, 13, 6, 255, 140, 0);
@@ -15388,7 +15669,7 @@ static void script_step(void)
         break;
     case '0': if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) obj_text_done(lay_active, "BOOM\nZAP!", 4, -1); break; /* words for a 3D helper's letters */
     case 'M': case 'Q': case 'J': /* a 3D helper: letters (J); one more of the chosen body (M); solid or see-through (Q) */
-        if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) { char sb[64]; obj_setting(lay_active, c == 'M' ? 8 : c == 'Q' ? 10 : 7, 1, sb, sizeof(sb)); }
+        if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) { char sb[64]; obj_setting(lay_active, c == 'M' ? 9 : c == 'Q' ? 11 : 7, 1, sb, sizeof(sb)); }
         break;
     case 'p': case 'y': /* the pen taps camera buttons of a 3D helper: tilt and right (p), up and near (y) */
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_3D) {
@@ -15658,8 +15939,47 @@ static void script_step(void)
                 stroke_add(cur, pt);
                 draw_segment(cur->pts[i ? i - 1 : 0], pt, cur);
             }
+            if (lk > 2) { /* from the fourth on: rough closed shapes, held: a circle, an oval, a rectangle, a triangle, a tilted rectangle; every second one is made larger */
+                int kind = (lk - 3) % 7, big = ((lk - 3) / 7) & 1;
+                float ox = 26 + 27 * kind, oy = 50 + 45 * ((lk - 3) / 7), ex = 0, ey = 0;
+                live_erase();
+                cur->n = 0;
+                for (int i = 0; i <= 90; i++) {
+                    float t = i / 88.0f, wob = 1 + 0.06f * sinf(t * 31), px, py;
+                    if (kind == 0) { px = 14 * wob * cosf(t * 6.2832f); py = 13 * wob * sinf(t * 6.2832f); }
+                    else if (kind == 1) { float u = 16 * wob * cosf(t * 6.2832f), v = 8 * wob * sinf(t * 6.2832f); px = u * 0.8f - v * 0.6f; py = u * 0.6f + v * 0.8f; }
+                    else if (kind >= 5) { /* eight corners, and eleven that lie unevenly */
+                        int sides = kind == 5 ? 8 : 11;
+                        float f = (t > 1 ? 1 : t) * sides;
+                        int e = (int)f >= sides ? sides - 1 : (int)f;
+                        float g = f - e, r0 = kind == 5 ? 14 : 12 + 4 * (e & 1), r1 = kind == 5 ? 14 : 12 + 4 * ((e + 1) % sides & 1);
+                        float a0 = e * 6.2832f / sides, a1 = (e + 1) * 6.2832f / sides;
+                        px = r0 * cosf(a0) * (1 - g) + r1 * cosf(a1) * g + 0.4f * sinf(t * 40);
+                        py = r0 * sinf(a0) * (1 - g) + r1 * sinf(a1) * g + 0.4f * cosf(t * 33);
+                    } else {
+                        static const float rq[3][5][2] = { { { -15, -9 }, { 14, -10 }, { 15, 10 }, { -14, 9 }, { -15, -9 } },
+                                                           { { 0, -14 }, { 15, 11 }, { -14, 12 }, { 0, -14 }, { 0, -14 } },
+                                                           { { -12, -2 }, { 4, -13 }, { 12, -1 }, { -4, 10 }, { -12, -2 } } };
+                        int sides = kind == 3 ? 3 : 4;
+                        float f = (t > 1 ? 1 : t) * sides;
+                        int e = (int)f >= sides ? sides - 1 : (int)f;
+                        float g = f - e;
+                        px = rq[kind - 2][e][0] + (rq[kind - 2][e + 1][0] - rq[kind - 2][e][0]) * g + 0.7f * sinf(t * 40);
+                        py = rq[kind - 2][e][1] + (rq[kind - 2][e + 1][1] - rq[kind - 2][e][1]) * g + 0.7f * cosf(t * 33);
+                    }
+                    Pt pt = { ox + px * 0.8f, oy + py * 0.8f, 0.5f };
+                    stroke_add(cur, pt);
+                    draw_segment(cur->pts[i ? i - 1 : 0], pt, cur);
+                    ex = pt.x; ey = pt.y;
+                }
+                int made = getenv("MANGADRAW_SHAPE_RAW") ? 0 : shape_begin(ex, ey); /* (or left as drawn, to see what went in) */
+                printf("shape %d: %s\n", kind, !made ? "none" : shape_kind == 1 ? (shape_a == shape_b ? "circle" : "oval") : "sides");
+                if (made && shape_kind == 2) printf("  %d corners\n", shape_n);
+                if (made && big) shape_to(shape_cx + (ex - shape_cx) * 1.3f, shape_cy + (ey - shape_cy) * 1.3f);
+            } else {
             if (lk) { line_begin(140, 200 + 20 * lk); line_to(165, 235 + 20 * lk); }
             if (lk > 1) { curve_begin(165, 235 + 20 * lk); curve_to(175, 195 + 20 * lk); }
+            }
             stroke_finish();
             lk++;
         }
