@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/select.h>
 #include <time.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -245,6 +246,12 @@ enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE, OT_SOUND, OT_
    and for the rounded one how round its corners are (their radius). */
 #define TAPE_ROUND 20     /* an oval */
 #define TAPE_ROUNDED 21   /* a box with round corners */
+/* Two more are no tape but panels that float: a shape filled with paper white, with the layer's outline, that lies on
+   top of the tape and covers what is below. The box: its four corners, each where one wants it, in xy[8..15]. The oval:
+   middle x, y, half its width and height. (Their xy[4] is 1: a width that means nothing.) */
+#define FLOAT_BOX 22
+#define FLOAT_OVAL 23
+#define IS_FLOAT(n) ((n) == FLOAT_BOX || (n) == FLOAT_OVAL)
 typedef struct {
     float x0, y0, x1, y1;   /* its box on the page, mm (bubble, text, effect) */
     float tx, ty;           /* the tip of a bubble's tail; the centre or direction of an effect */
@@ -529,7 +536,7 @@ static void page_load(int book, int page)
                     if (o.font < 0 || o.font >= LETTER_FONTS) o.font = 0;
                     if (o.nfr < 0 || o.nfr > MAX_FRAMES) o.nfr = 0;
                     for (int i = 0; i < o.nfr; i++) {
-                        if ((o.fr[i].n < 0 || o.fr[i].n > 8) && o.fr[i].n != TAPE_ROUND && o.fr[i].n != TAPE_ROUNDED) o.fr[i].n = 0;
+                        if ((o.fr[i].n < 0 || o.fr[i].n > 8) && o.fr[i].n != TAPE_ROUND && o.fr[i].n != TAPE_ROUNDED && !IS_FLOAT(o.fr[i].n)) o.fr[i].n = 0;
                         for (int k = 0; k < 16; k++)
                             if (!isfinite(o.fr[i].xy[k])) o.fr[i].n = 0;
                     }
@@ -553,7 +560,7 @@ static void page_load(int book, int page)
                     if (h[1] == OT_PANELS) {
                         int tape = o.nfr > 0;
                         for (int i = 0; i < o.nfr; i++)
-                            if ((o.fr[i].n != 2 && o.fr[i].n != TAPE_ROUND && o.fr[i].n != TAPE_ROUNDED) || !(o.fr[i].xy[4] > 0.2f && o.fr[i].xy[4] < 300)) tape = 0;
+                            if ((o.fr[i].n != 2 && o.fr[i].n != TAPE_ROUND && o.fr[i].n != TAPE_ROUNDED && !IS_FLOAT(o.fr[i].n)) || !(o.fr[i].xy[4] > 0.2f && o.fr[i].xy[4] < 300)) tape = 0;
                         if (!tape) panels_default(&o); /* panels of the first kind (cut frames) start again as tape */
                         if (o.style < 0 || o.style > 2) o.style = 0;
                     }
@@ -2829,6 +2836,39 @@ static int ring_handle(int kind, const float *t, int v, float *x, float *y)
     return 0;
 }
 
+/* the outline of a panel that floats, made larger all round by grow mm; how many points */
+static int float_poly(int kind, const float *t, float grow, float *q)
+{
+    if (kind == FLOAT_OVAL) return ring_loop(TAPE_ROUND, t, grow, q);
+    const float *c = t + 8;
+    float area = 0;
+    for (int i = 0; i < 4; i++) { int j = (i + 1) % 4; area += c[2 * i] * c[2 * j + 1] - c[2 * j] * c[2 * i + 1]; }
+    float sg = area < 0 ? -1.0f : 1.0f;
+    for (int i = 0; i < 4; i++) { /* each corner goes outwards along the middle between its two sides */
+        int a = (i + 3) % 4, b = (i + 1) % 4;
+        float e1x = c[2 * i] - c[2 * a], e1y = c[2 * i + 1] - c[2 * a + 1], e2x = c[2 * b] - c[2 * i], e2y = c[2 * b + 1] - c[2 * i + 1];
+        float l1 = sqrtf(e1x * e1x + e1y * e1y), l2 = sqrtf(e2x * e2x + e2y * e2y);
+        if (l1 < 1e-4f) { e1x = 1; e1y = 0; } else { e1x /= l1; e1y /= l1; }
+        if (l2 < 1e-4f) { e2x = 1; e2y = 0; } else { e2x /= l2; e2y /= l2; }
+        float n1x = sg * e1y, n1y = -sg * e1x, n2x = sg * e2y, n2y = -sg * e2x, d = 1 + n1x * n2x + n1y * n2y;
+        if (d < 0.3f) d = 0.3f; /* a very sharp corner does not shoot out */
+        q[2 * i] = c[2 * i] + (n1x + n2x) * grow / d;
+        q[2 * i + 1] = c[2 * i + 1] + (n1y + n2y) * grow / d;
+    }
+    return 4;
+}
+/* is the point inside the panel that floats? */
+static int float_inside(int kind, const float *t, float x, float y)
+{
+    float q[RING_PTS * 2];
+    int n = float_poly(kind, t, 0, q), in = 0;
+    for (int i = 0, j = n - 1; i < n; j = i++)
+        if ((q[2 * i + 1] > y) != (q[2 * j + 1] > y) && x < (q[2 * j] - q[2 * i]) * (y - q[2 * i + 1]) / (q[2 * j + 1] - q[2 * i + 1]) + q[2 * i]) in = !in;
+    return in;
+}
+/* the corners of the box are handles 0, 1, 3, 5 (4 is not free: it would read as the cut of a new strip) */
+static const int float_hv[4] = { 0, 1, 3, 5 };
+
 /*
  * Panels are what masking tape leaves open. Every strip of tape covers what
  * lies below it with paper white; all strips together are one shape, and
@@ -2855,6 +2895,15 @@ static void panels_segs(const Obj *o)
             if (o->fr[f].n != 2) continue;
             tape_rect(o->fr[f].xy, grow[k], p);
             oseg_poly(p, 4, color, sid);
+        }
+    }
+    /* the panels that float lie on top of all that, each with its own outline, the later ones over the earlier */
+    for (int f = 0; f < o->nfr; f++) {
+        if (!IS_FLOAT(o->fr[f].n)) continue;
+        for (int k = 0; k < passes; k++) {
+            float q[RING_PTS * 2];
+            uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : 0xffffff;
+            oseg_poly(q, float_poly(o->fr[f].n, o->fr[f].xy, grow[k], q), color, ++osid);
         }
     }
 }
@@ -7735,6 +7784,7 @@ static void pen_panels(void)
 }
 
 static void fineliner_toggle(void);
+static void l2_press(void);
 static void layer_select(int id);
 
 /* the next brush: those of the colour menu, then one's own, and round again */
@@ -8386,6 +8436,41 @@ static BookRow *rows;
 static int nrows;
 static int lib_top;    /* first row on screen */
 static int grid_top;   /* the same for the pages of a book: the first row of places on screen */
+/*
+ * The pages of a book are shown in one of two ways. As a book: page 1 alone on the right, then pairs that face each
+ * other, each pair in a frame. Or page by page: every page in a frame of its own, with its number, one close beside
+ * the other. L2 (on a tablet a key of the bar) changes between them; which it was is kept.
+ */
+static int page_view; /* 0 as a book, 1 page by page */
+static int grid_off(void) { return page_view ? 0 : 1; } /* as a book the first place stays empty: page 1 is a right-hand page */
+#define FRAME_PAD 10
+static void grid_box(int slot, int top, int *bx, int *by)
+{
+    int col = slot % GRID_COLS;
+    if (page_view) {
+        const int pitch = THUMB_W + 2 * FRAME_PAD + 6;
+        *bx = (W - (GRID_COLS * pitch - 6)) / 2 + FRAME_PAD + col * pitch;
+    } else {
+        const int pair_w = 2 * THUMB_W + PAIR_GAP, pairs = GRID_COLS / 2, pair_room = (W - pairs * pair_w) / (pairs + 1);
+        *bx = pair_room + (col / 2) * (pair_w + pair_room) + (col % 2) * (THUMB_W + PAIR_GAP);
+    }
+    *by = GRID_Y + (slot / GRID_COLS - top) * CELL_H + 12;
+}
+static void page_view_load(void)
+{
+    char p[600];
+    snprintf(p, sizeof(p), "%s/pageview.txt", data_dir);
+    FILE *f = fopen(p, "r");
+    if (f) { if (fscanf(f, "%d", &page_view) != 1) page_view = 0; page_view = page_view != 0; fclose(f); }
+}
+static void page_view_toggle(void)
+{
+    char p[600];
+    page_view = !page_view;
+    snprintf(p, sizeof(p), "%s/pageview.txt", data_dir);
+    FILE *f = fopen(p, "w");
+    if (f) { fprintf(f, "%d\n", page_view); fclose(f); }
+}
 
 static void library_scan(void)
 {
@@ -8817,7 +8902,7 @@ static void move_button(int b)
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: to = sel_page + 1; break;
     case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (sel_page >= GRID_COLS) to = sel_page - GRID_COLS; break;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
-        if ((sel_page + 1) / GRID_COLS < npages / GRID_COLS) to = sel_page + GRID_COLS;
+        if ((sel_page + grid_off()) / GRID_COLS < (npages - 1 + grid_off()) / GRID_COLS) to = sel_page + GRID_COLS;
         break;
     case SDL_CONTROLLER_BUTTON_A:
     case SDL_CONTROLLER_BUTTON_B:
@@ -9797,6 +9882,20 @@ static int pdf_page(int parent)
 }
 
 static char export_msg[900]; /* what the last export did, shown at the bottom of the library */
+/* What is said is a window over the list. While work is going on it shows how
+   far that is: busy_msg says what is being done, busy_done of busy_all pages are through. */
+static char busy_msg[200];
+static int busy_done, busy_all;
+static float busy_frac; /* of the page in hand */
+static int busy_slide;  /* the bar runs, for there is no end to show */
+static Uint32 busy_last;
+static void busy_begin(void);
+static void busy_step(int done, int all);
+static void busy_end(void);
+static void busy_part(float f); /* so much of the page in hand is through */
+static void busy_spin(void);       /* no end is known (the net, a pile of files): the bar runs */
+static void msg_draw(void);
+static int shot_pending;
 
 /* ---------- a QR code, for an address to be opened on a phone ---------- */
 
@@ -10038,11 +10137,22 @@ static int gd_call(const char *settings, int seconds, char *out, size_t n)
     fclose(f);
     FILE *p = popen("curl -K " GD_CFG " 2>/dev/null", "r");
     size_t k = 0;
-    if (p) {
-        size_t r;
-        while (k + 1 < n && (r = fread(out + k, 1, n - 1 - k, p)) > 0) k += r;
-        char sink[512];
-        while (fread(sink, 1, sizeof(sink), p) > 0) {}
+    if (p) { /* while it is under way the window stays alive: its bar runs */
+        int pfd = fileno(p);
+        char part[4096];
+        for (;;) {
+            fd_set rd;
+            struct timeval tv = { 0, 100000 };
+            FD_ZERO(&rd);
+            FD_SET(pfd, &rd);
+            int got = select(pfd + 1, &rd, NULL, NULL, &tv);
+            if (got == 0) { busy_spin(); continue; }
+            if (got < 0) { if (errno == EINTR) continue; break; }
+            ssize_t r = read(pfd, part, sizeof(part));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            for (ssize_t i = 0; i < r && k + 1 < n; i++) out[k++] = part[i]; /* what does not fit is let go */
+        }
         pclose(p);
     }
     out[k] = 0;
@@ -10396,6 +10506,7 @@ static void export_pdf(int book, const int *pages, int n, int first_no, int mini
     paper_use(book);
     pn_load(book, &pn);
     for (int i = 0; i < n; i++) {
+        busy_step(i, n);
         page_load(book, pages[i]);
         pn_show(&pn, (first_no > 0 ? first_no - 1 : 0) + i); /* a single page keeps the number of its place in the book */
         if (mini) { mform[i] = pdf_page(0); mw[i] = PDF_W; mh[i] = PDF_H; }
@@ -10525,6 +10636,7 @@ static int page_strips(float dpi, int only, StripFn fn, void *ctx)
         CH = th;
         min_radius_px = 0;
         for (int y0 = 0; ok && y0 < h; y0 += th) {
+            busy_part((float)y0 / h);
             int rows = h - y0 < th ? h - y0 : th;
             for (int x0 = 0; x0 < w; x0 += tw) {
                 int cols = w - x0 < tw ? w - x0 : tw;
@@ -10816,6 +10928,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
     pn_load(book, &pn);
     for (int i = 0; i < n; i++) {
         int no = (first_no > 0 ? first_no : 1) + i;
+        busy_step(i, n);
         snprintf(last, sizeof(last), "%s_p%02d.png", name, no);
         snprintf(path, sizeof(path), "%s/%s", dir, last);
         page_load(book, pages[i]);
@@ -10849,8 +10962,9 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.6"
+#define APP_VERSION "0.4.7"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
+static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
 static int ab_open;
 static int ab_up; /* the row that looks for a newer version: 0 not asked, 1 looking, 2 this is the latest, 3 no answer */
@@ -10941,7 +11055,7 @@ static void ab_draw(void)
         rbox(px + 24, ry, pw - 48, 48, 10, 235, 235, 235);
         text(font_small, ab_up == 1 ? "LOOKING ..." : ab_up == 2 ? "THIS IS THE LATEST VERSION" : ab_up == 3 ? "NO ANSWER. IS THE WI-FI ON?" : "CHECK FOR UPDATES", px + 44, ry + 9, 0, dark);
     }
-    if (!bar_w) text(font_small, up_can() ? "A check for updates    Any other button closes" : "Any button closes", W / 2, H - 46, 1, grey);
+    if (!bar_w) guide(up_can() ? "*A* check for updates    Any other button closes" : "Any button closes", W / 2, H - 46, W - 40, grey);
 }
 
 /* the export window, opened with R1: as what the page or the book is to leave */
@@ -10969,6 +11083,7 @@ typedef struct { FILE *f; unsigned char *dir; size_t dn, dcap; int count, bad; u
 /* one file into the zip, under the name given */
 static void zip_file(Zip *z, const char *path, const char *name)
 {
+    busy_spin();
     FILE *in = fopen(path, "rb");
     struct stat st;
     if (!in) { z->bad++; return; }
@@ -11108,10 +11223,11 @@ static void export_backup(void)
     rmdir(dir);
     printf("backup: %d files, %ld KB, %d sent, %u ms\n", z.count, kb, sent, (unsigned)(SDL_GetTicks() - t0));
     fflush(stdout);
-    if (sent) snprintf(export_msg, sizeof(export_msg), "Sent %s (%ld KB) to Google Drive, folder MangaDraw", name, kb);
-    else if (online) snprintf(export_msg, sizeof(export_msg), "Not sent, is the Wi-Fi on? The backup is kept in export/");
-    else if (share_send("application/zip")) snprintf(export_msg, sizeof(export_msg), "Made the backup (%ld KB): choose where it goes", kb);
-    else snprintf(export_msg, sizeof(export_msg), "Saved %s  (%ld KB)", path, kb);
+    if (online && !sent) snprintf(export_msg, sizeof(export_msg), "Not sent, is the Wi-Fi on?\nThe backup is kept in export/");
+    else {
+        if (!online) share_send("application/zip");
+        snprintf(export_msg, sizeof(export_msg), "Done\n%s", name);
+    }
 }
 static int ex_dpi(int row) { return row == EX_PNG600 ? 600 : row == EX_PNG1200 ? 1200 : 300; }
 /*
@@ -11458,7 +11574,7 @@ static void up_draw(void)
         else rbox(px + 24, ry, pw - 48, UP_STEP - 8, 10, 0x2b, 0x2b, 0x2b);
         text(font_small, row[i], px + 44, ry + 9, 0, on ? dark : white);
     }
-    if (!bar_w) text(font_small, up_open == 1 ? "Up / down choose    A does it    B later" : up_open == 2 ? "A stops" : "A closes", W / 2, H - 46, 1, grey);
+    if (!bar_w) guide(up_open == 1 ? "*Up / down* choose    *A* does it    *B* later" : up_open == 2 ? "*A* stops" : "*A* closes", W / 2, H - 46, W - 40, grey);
 }
 
 /* the answer of the row chosen */
@@ -11659,6 +11775,7 @@ static int restore_zip(const char *path, int *books, int *bad)
         mkdir(data_dir, 0755);
         for (size_t e = 0; e < count; e++) {
             if (at + 46 > zn || zip_rd(z + at, 4) != 0x02014b50) { ok = 0; break; }
+            busy_spin();
             unsigned method = zip_rd(z + at + 10, 2), crc = zip_rd(z + at + 16, 4);
             size_t cn = zip_rd(z + at + 20, 4), un = zip_rd(z + at + 24, 4), nl = zip_rd(z + at + 28, 2), loc = zip_rd(z + at + 42, 4);
             const char *name = (const char *)z + at + 46;
@@ -11778,10 +11895,9 @@ static void restore_begin(void)
     char name[200] = "";
     if (!(gd_setup() && gd_refresh[0])) { snprintf(export_msg, sizeof(export_msg), "Not signed in to Google Drive: export something first, then the backup can be fetched."); rmdir(dir); return; }
     snprintf(export_msg, sizeof(export_msg), "Fetching the latest backup from Google Drive ...");
-    ui_draw();
-    present();
-    export_msg[0] = 0;
+    busy_begin();
     int got = gd_fetch_backup(path, name, sizeof(name));
+    busy_end();
     if (got > 0) restore_from(path, name);
     else { unlink(path); snprintf(export_msg, sizeof(export_msg), got == 0 ? "There is no backup in the folder MangaDraw on Google Drive." : "The backup could not be fetched. Is the Wi-Fi on?"); }
     rmdir(dir);
@@ -11851,11 +11967,10 @@ static void ex_button(int b)
     }
     if (!ex_res && ex_row == ex_backup_row()) { /* all the books, as they are */
         ex_open = 0;
-        snprintf(export_msg, sizeof(export_msg), gd_setup() && gd_refresh[0] ? "Packing all books and sending them to Google Drive ..." : "Packing all books ...");
-        ui_draw();
-        present();
-        export_msg[0] = 0;
+        snprintf(export_msg, sizeof(export_msg), "Backup in progress");
+        busy_begin();
         export_backup();
+        busy_end();
         return;
     }
     /* in a book, PDF and PNG are the selected page; the mini manga, and everything in the library, is the whole book */
@@ -11881,19 +11996,19 @@ static void ex_button(int b)
         const char *what = kind == EX_PDF ? "PDF" : kind == EX_MINI ? "mini manga" : dpi <= 300 ? "PNG" : "PNG, this takes a while";
         if (kind < EX_PNG && dpi > 300) what = kind == EX_PDF ? "PDF, this takes a while" : "mini manga, this takes a while";
         snprintf(export_msg, sizeof(export_msg), gd_setup() && gd_refresh[0] ? "Making the %s and sending it to Google Drive ..." : "Making the %s ...", what);
-        ui_draw();
-        present();
-        export_msg[0] = 0;
+        busy_begin();
     }
     if (n < 1) snprintf(export_msg, sizeof(export_msg), "This book has no pages to export.");
     else if (kind >= EX_PNG) export_png(book, pages, n, one ? sel_page + 1 : 0, dpi);
     else export_pdf(book, pages, n, one ? sel_page + 1 : 0, kind == EX_MINI, dpi);
+    busy_end();
     free(ids);
 }
 
 static void ui_button(int b)
 {
     if (up_open) { up_button(b); return; }
+    if (export_msg[0] && !ex_open && !ab_open) { export_msg[0] = 0; ui_dirty = 1; return; } /* the window that says something: gone */
     if (ab_open && up_can() && b == SDL_CONTROLLER_BUTTON_A) { up_ask(); return; } /* its row: look for a newer version */
     if (ab_open) { ab_open = 0; ui_dirty = 1; return; } /* any other button closes the about window */
     if (ex_open) { ex_button(b); return; }
@@ -11920,7 +12035,7 @@ static void ui_button(int b)
     case SDL_CONTROLLER_BUTTON_DPAD_UP:    if (*sel >= GRID_COLS) *sel -= GRID_COLS; break;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN: /* the first place of the list stays empty: page 1 is a right-hand page */
         if (*sel + GRID_COLS <= count) *sel += GRID_COLS;
-        else if ((*sel + 1) / GRID_COLS < (count + 1) / GRID_COLS) *sel = count;
+        else if ((*sel + grid_off()) / GRID_COLS < (count + grid_off()) / GRID_COLS) *sel = count;
         break;
     case SDL_CONTROLLER_BUTTON_A:
         if (!in_book) {
@@ -12082,7 +12197,7 @@ static void ex_draw(void)
         else rbox(px + 24, ry, pw - 48, step - 8, 10, 0x2b, 0x2b, 0x2b);
         text(font_small, row[i], px + 44, ry + 9, 0, i == ex_row ? dark : white);
     }
-    if (!bar_w) text(font_small, "Up / down choose    A export    B back", W / 2, H - 46, 1, grey); /* a tablet has no line of words at the foot */
+    if (!bar_w) guide("*Up / down* choose    *A* export    *B* back", W / 2, H - 46, W - 40, grey); /* a tablet has no line of words at the foot */
 }
 
 static void lib_draw(void)
@@ -12142,11 +12257,12 @@ static void lib_draw(void)
     if (up_open) { up_draw(); return; }
     if (ex_open) { ex_draw(); return; }
     if (ab_open) { ab_draw(); return; }
-    const char *hint = "Up / down move    A open / add    Y title    X delete    R1 export    B about    MENU quit";
+    if (busy_msg[0] || export_msg[0]) { msg_draw(); return; }
+    const char *hint = "*Up / down* move    *A* open / add    *Y* title    *X* delete    *R1* export    *B* about    *MENU* quit";
     if (bar_w) hint = ""; /* a tablet: no words about buttons, only what has to be said */
-    if (del_armed) hint = bar_w ? "" : "Press X again to delete.  Any other button cancels.";
+    if (del_armed) hint = bar_w ? "" : "Press *X* again to delete. Any other button cancels.";
     if (export_msg[0]) hint = export_msg;
-    text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
+    guide(hint, W / 2, H - 46, W - 40, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
                                            : export_msg[0] ? (SDL_Color){ 130, 220, 150, 255 } : grey);
 }
 
@@ -12223,8 +12339,8 @@ static void title_draw(void)
         SDL_RenderDrawLine(ren, ix, iy - 14, ix, iy + 14);
     }
     if (!bar_w)
-        text(font_small, title_obj ? "Arrows + A or pen: type     B delete     L1 / R1 size     X style     Y done"
-                                   : "Arrows + A type, or tap keys with the pen      B delete      Y done", W / 2, H - 46, 1, grey);
+        guide(title_obj ? "*Arrows + A* or pen: type     *B* delete     *L1 / R1* size     *X* style     *Y* done"
+                        : "*Arrows + A* type, or tap keys with the pen      *B* delete      *Y* done", W / 2, H - 46, W - 40, grey);
 }
 
 /* the screen on which Google Drive is connected: where to go on the phone, and the code to type there */
@@ -12249,12 +12365,12 @@ static void link_draw(void)
         text(font_small, "3.  Choose your Google account and allow.", tx, 430, 0, white);
         text(font_small, "Mangaka can then only reach the files", tx, 490, 0, grey);
         text(font_small, "it has sent itself, nothing else in your Drive.", tx, 522, 0, grey);
-        text(font_small, bar_w ? "Waiting for you to finish on the phone ..." : "Waiting for you to finish on the phone ...          B  not now", W / 2, H - 46, 1, grey);
+        guide(bar_w ? "Waiting for you to finish on the phone ..." : "Waiting for you to finish on the phone ...          *B* not now", W / 2, H - 46, W - 40, grey);
     } else {
         text(font_small, link_note, W / 2, H / 2 - 30, 1, link_state == LINK_DONE ? (SDL_Color){ 130, 220, 150, 255 } : white);
         if (!bar_w)
-            text(font_small, link_state == LINK_DONE ? "A or B  back.  Then R1 again to export." : "A  try again          B  not now (exports stay on the SD card)",
-                 W / 2, H - 46, 1, grey);
+            guide(link_state == LINK_DONE ? "*A* or *B* back. Then *R1* again to export." : "*A* try again          *B* not now (exports stay on the SD card)",
+                  W / 2, H - 46, W - 40, grey);
     }
 }
 
@@ -12277,6 +12393,165 @@ static void ui_draw(void)
     ui_draw_body();
     ui_units(0);
     app_view();
+}
+
+/*
+ * The line that says what the Brick's buttons do. The names of the buttons, written between two stars, stand in bold.
+ * What is said about one button stays together; two or more blanks part one from the next. If there is much of it
+ * (five or more, or more than fits the room), it stands in two lines, about equally long. cx: the middle; y: where
+ * one line would stand.
+ */
+static int guide_part(const char *s, int n, int x, int y, int draw, SDL_Color c)
+{
+    int w = 0, bold = 0;
+    for (int i = 0; i < n;) {
+        char seg[160];
+        int k = 0;
+        if (s[i] == '*') { bold = !bold; i++; continue; }
+        while (i < n && s[i] != '*' && k < (int)sizeof(seg) - 1) seg[k++] = s[i++];
+        seg[k] = 0;
+        TTF_SetFontStyle(font_small, bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
+        /* a blank at the end of a piece is not counted by the font: its width is that of a letter less */
+        int sw = text_w(font_small, seg), lead = 0, trail = 0;
+        while (seg[lead] == ' ') lead++;
+        while (k - trail > lead && seg[k - 1 - trail] == ' ') trail++;
+        int blank = text_w(font_small, "a a") - text_w(font_small, "aa");
+        seg[k - trail] = 0;
+        sw = text_w(font_small, seg + lead) + (lead + trail) * blank;
+        if (draw && seg[lead]) text(font_small, seg + lead, x + w + lead * blank, y, 0, c);
+        w += sw;
+    }
+    TTF_SetFontStyle(font_small, TTF_STYLE_NORMAL);
+    return w;
+}
+static void guide(const char *s, int cx, int y, int room, SDL_Color c)
+{
+    enum { MAXI = 16, GAP = 26 };
+    const char *at[MAXI];
+    int len[MAXI], wid[MAXI], n = 0, total = 0;
+    for (const char *p = s; *p && n < MAXI;) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && !(e[0] == ' ' && e[1] == ' ')) e++;
+        at[n] = p; len[n] = (int)(e - p);
+        wid[n] = guide_part(p, len[n], 0, 0, 0, c);
+        total += wid[n] + (n ? GAP : 0);
+        n++;
+        p = e;
+    }
+    if (!n) return;
+    int first = n; /* how many stand in the first line */
+    if (n >= 5 || (n > 1 && total > room)) {
+        int best = 1 << 30, run = 0;
+        for (int k = 1; k < n; k++) {
+            run += wid[k - 1] + (k > 1 ? GAP : 0);
+            int rest = total - run - GAP, longer = run > rest ? run : rest;
+            if (longer < best) { best = longer; first = k; }
+        }
+    }
+    for (int line = 0, i = 0; line < 2 && i < n; line++) {
+        int to = line ? n : first, w = 0, x;
+        for (int k = i; k < to; k++) w += wid[k] + (k > i ? GAP : 0);
+        x = cx - w / 2;
+        for (; i < to; i++) { guide_part(at[i], len[i], x, first < n ? y - 20 + line * 28 : y, 1, c); x += wid[i] + GAP; }
+    }
+}
+
+/* what is being done, and how far it is */
+static void busy_begin(void)
+{
+    busy_done = busy_all = 0;
+    busy_frac = 0;
+    busy_slide = 1;
+    snprintf(busy_msg, sizeof(busy_msg), "%s", export_msg);
+    ui_draw();
+    present();
+    export_msg[0] = 0;
+}
+static void busy_show(int now)
+{
+    Uint32 t = SDL_GetTicks();
+    if (!now && t - busy_last < 70) return;
+    busy_last = t;
+    ui_draw();
+    present();
+}
+static void busy_step(int done, int all)
+{
+    if (!busy_msg[0]) return;
+    busy_done = done;
+    busy_all = all;
+    busy_frac = 0;
+    busy_slide = 0;
+    if (getenv("MANGADRAW_BUSYSHOT") && done == atoi(getenv("MANGADRAW_BUSYSHOT"))) shot_pending = 1; /* (to see it: a picture of this step) */
+    busy_show(1);
+}
+static void busy_part(float f)
+{
+    if (!busy_msg[0] || busy_all <= 0) return;
+    busy_frac = f < 0 ? 0 : f > 1 ? 1 : f;
+    busy_slide = 0;
+    busy_show(0);
+}
+static void busy_spin(void)
+{
+    if (!busy_msg[0]) return;
+    busy_slide = 1;
+    busy_show(0);
+}
+static void busy_end(void)
+{
+    busy_msg[0] = 0;
+    ui_dirty = 1;
+}
+
+/* what is to be said, as a window over the list. While work goes on, with a bar that fills; after it,
+   with a row to tap (a tap anywhere will do) */
+static void msg_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, dark = { 20, 20, 20, 255 };
+    const char *m = busy_msg[0] ? busy_msg : export_msg;
+    const int pw = 620, room = pw - 60, busy = busy_msg[0] != 0;
+    char line[6][160];
+    int nl = 0;
+    line[0][0] = 0;
+    for (const char *p = m; *p && nl < 6;) { /* word by word into lines that fit */
+        char word[120], trial[300];
+        int k = 0;
+        while (*p == ' ') p++;
+        if (*p == '\n') { p++; if (++nl < 6) line[nl][0] = 0; continue; } /* a new line was asked for */
+        while (*p && *p != ' ' && *p != '\n' && k < (int)sizeof(word) - 1) word[k++] = *p++;
+        word[k] = 0;
+        if (!k) break;
+        while (k > 4 && text_w(font_small, word) > room) { word[--k] = 0; word[k - 1] = word[k - 2] = word[k - 3] = '.'; } /* a word longer than the window: cut */
+        snprintf(trial, sizeof(trial), "%s%s%s", line[nl], line[nl][0] ? " " : "", word);
+        if (line[nl][0] && (text_w(font_small, trial) > room || strlen(trial) >= sizeof(line[0]))) {
+            if (++nl >= 6) break;
+            snprintf(line[nl], sizeof(line[0]), "%s", word);
+        } else snprintf(line[nl], sizeof(line[0]), "%.*s", (int)sizeof(line[0]) - 1, trial);
+    }
+    if (nl < 6) nl++;
+    const int ph = 28 + nl * 34 + (busy ? 44 : 76), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+    rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
+    rbox(px, py, pw, ph, 18, 0, 0, 0);
+    for (int i = 0; i < nl; i++) text(font_small, line[i], px + 30, py + 22 + i * 34, 0, white);
+    int y = py + 28 + nl * 34;
+    if (busy) {
+        rbox(px + 30, y + 6, pw - 60, 14, 7, 0x2b, 0x2b, 0x2b);
+        if (busy_slide || busy_all <= 0) { /* no end known: a piece of the bar runs along it */
+            int seg = 120, way = pw - 60 - seg, at = (int)(SDL_GetTicks() / 5 % (unsigned)(2 * way));
+            rbox(px + 30 + (at < way ? at : 2 * way - at), y + 6, seg, 14, 7, 255, 170, 0);
+        } else {
+            float part = (busy_done + busy_frac) / busy_all;
+            rbox(px + 30, y + 6, 14 + (int)((pw - 74) * (part > 1 ? 1 : part)), 14, 7, 255, 170, 0);
+        }
+    } else {
+        rbox(px + 21, y + 3, pw - 42, 54, 13, 255, 170, 0);
+        rbox(px + 24, y + 6, pw - 48, 48, 10, 235, 235, 235);
+        text(font_small, "OK", px + 44, y + 15, 0, dark);
+        if (!bar_w) guide("Any button closes", W / 2, H - 46, W - 40, (SDL_Color){ 150, 150, 150, 255 });
+    }
 }
 
 /* a screen that says to wait, shown before work during which nothing else happens */
@@ -12337,22 +12612,30 @@ static void ui_draw_body(void)
      * pairs that face each other, close together, with room between pairs.
      */
     int *top = &grid_top;
-    int row = (sel + 1) / GRID_COLS;
+    const int off = grid_off();
+    int row = (sel + off) / GRID_COLS;
     if (row < *top) *top = row;
     if (row >= *top + GRID_ROWS) *top = row - GRID_ROWS + 1;
-    const int pair_w = 2 * THUMB_W + PAIR_GAP, pairs = GRID_COLS / 2, pair_room = (W - pairs * pair_w) / (pairs + 1);
     int fw, fh;
     thumb_fit(THUMB_W, THUMB_H, &fw, &fh);
 
+    /* the frames first: one round each pair, or one round each page, the number inside */
+    for (int slot = *top * GRID_COLS; slot < (*top + GRID_ROWS) * GRID_COLS; slot += page_view ? 1 : 2) {
+        int i = slot - off, bx, by, fwid = page_view ? THUMB_W : 2 * THUMB_W + PAIR_GAP;
+        if (page_view ? (i < 0 || i > count) : (i > count || i + 1 < 0)) continue;
+        grid_box(slot, *top, &bx, &by);
+        rbox(bx - FRAME_PAD - 2, by - FRAME_PAD - 2, fwid + 2 * FRAME_PAD + 4, THUMB_H + 46 + 2 * FRAME_PAD + 4, 12, 0x55, 0x55, 0x55);
+        rbox(bx - FRAME_PAD, by - FRAME_PAD, fwid + 2 * FRAME_PAD, THUMB_H + 46 + 2 * FRAME_PAD, 10, 0x1f, 0x1f, 0x1f);
+    }
     for (int slot = *top * GRID_COLS; slot < (*top + GRID_ROWS) * GRID_COLS; slot++) {
-        int i = slot - 1, col = slot % GRID_COLS;
+        int i = slot - off, col = slot % GRID_COLS, bx, by;
         if (i < 0 || i > count) continue;
-        int bx = pair_room + (col / 2) * (pair_w + pair_room) + (col % 2) * (THUMB_W + PAIR_GAP); /* the place's box */
-        int by = GRID_Y + (slot / GRID_COLS - *top) * CELL_H + 12;
+        grid_box(slot, *top, &bx, &by); /* the place's box */
         int tw = fw, th = fh;
         if (i == count) thumb_fit(THUMB_W * 3 / 4, THUMB_H * 3 / 4, &tw, &th);
         else if (thumbs[i]) { SDL_QueryTexture(thumbs[i], NULL, NULL, &tw, &th); tw /= PS; th /= PS; } /* a page may have a paper of its own */
-        int tx = col % 2 ? bx : bx + THUMB_W - tw, ty = by + (THUMB_H - th) / 2; /* at the fold, in the middle of the height */
+        /* as a book at the fold, page by page in the middle of its frame; in the middle of the height */
+        int tx = page_view ? bx + (THUMB_W - tw) / 2 : col % 2 ? bx : bx + THUMB_W - tw, ty = by + (THUMB_H - th) / 2;
         int armed = (i == sel && del_armed);
 
         if (i == sel) { /* selection frame; red while a delete waits for confirmation */
@@ -12364,7 +12647,7 @@ static void ui_draw_body(void)
             box(tx, ty, tw, th, 0x3c, 0x3c, 0x3c);
             box(tx + tw / 2 - 20, ty + th / 2 - 3, 40, 6, 170, 170, 170);
             box(tx + tw / 2 - 3, ty + th / 2 - 20, 6, 40, 170, 170, 170);
-            text(font_small, "New page", bx + (col % 2 ? tw / 2 : THUMB_W - tw / 2), by + THUMB_H + 12, 1, grey);
+            text(font_small, "New page", tx + tw / 2, by + THUMB_H + 12, 1, grey);
         } else {
             box(tx, ty, tw, th, 255, 255, 255);
             if (thumbs[i]) {
@@ -12416,16 +12699,17 @@ static void ui_draw_body(void)
             int live = i < 3 || (i < 6 ? book_pn.on : i == 6 || pn_page.fmt >= 0);
             text(font_small, row[i], px + 44, ry + 9, 0, i == pn_row ? dark : live ? white : grey);
         }
-        if (!bar_w) text(font_small, "Up / down choose    Left / right change    B done", W / 2, H - 46, 1, grey);
+        if (!bar_w) guide("*Up / down* choose    *Left / right* change    *B* done", W / 2, H - 46, W - 40, grey);
         return;
     }
-    const char *hint = in_book ? "Arrows move   A open / add   B back   X delete   Y move   L1 settings   R1 export   MENU quit"
-                               : "Arrows move      A open / add      X delete      R1 export      MENU quit";
+    if (busy_msg[0] || export_msg[0]) { msg_draw(); return; }
+    const char *hint = in_book ? "*Arrows* move  *A* open / add  *B* back  *X* delete  *Y* move  *L1* settings  *L2* view  *R1* export  *MENU* quit"
+                               : "*Arrows* move      *A* open / add      *X* delete      *R1* export      *MENU* quit";
     if (bar_w) hint = "";
-    if (del_armed) hint = bar_w ? "" : "Press X again to delete.  Any other button cancels.";
-    if (moving && !bar_w) hint = "Arrows move the page.  A or Y puts it down.";
+    if (del_armed) hint = bar_w ? "" : "Press *X* again to delete. Any other button cancels.";
+    if (moving && !bar_w) hint = "*Arrows* move the page. *A* or *Y* puts it down.";
     if (export_msg[0]) hint = export_msg;
-    text(font_small, hint, W / 2, H - 46, 1, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
+    guide(hint, W / 2, H - 46, W - 40, del_armed ? (SDL_Color){ 255, 120, 120, 255 }
                                            : export_msg[0] ? (SDL_Color){ 130, 220, 150, 255 }
                                            : moving ? (SDL_Color){ 130, 190, 255, 255 } : grey);
 }
@@ -12449,6 +12733,7 @@ static void list_open(int i)
 static void list_tap(float x, float y)
 {
     if (up_open) { up_tap(x, y); return; }
+    if (export_msg[0] && !ex_open && !ab_open) { export_msg[0] = 0; ui_dirty = 1; return; } /* the window that says something: gone */
     if (ab_open && up_can()) { /* its row that looks for a newer version */
         const int pw = 620, ph = 84 + 7 * 44 + 20 + 64, px = (W - pw) / 2, py = (H - 50 - ph) / 2, ry = py + ph - 68;
         if (x >= px + 24 && x < px + pw - 24 && y >= ry - 4 && y < ry + 52) { up_ask(); return; }
@@ -12493,12 +12778,10 @@ static void list_tap(float x, float y)
             return;
         }
     } else if (mode == MODE_BOOK) {
-        const int pair_w = 2 * THUMB_W + PAIR_GAP, pairs = GRID_COLS / 2, pair_room = (W - pairs * pair_w) / (pairs + 1);
         for (int slot = grid_top * GRID_COLS; slot < (grid_top + GRID_ROWS) * GRID_COLS; slot++) {
-            int i = slot - 1, col = slot % GRID_COLS;
+            int i = slot - grid_off(), bx, by;
             if (i < 0 || i > npages) continue;
-            int bx = pair_room + (col / 2) * (pair_w + pair_room) + (col % 2) * (THUMB_W + PAIR_GAP);
-            int by = GRID_Y + (slot / GRID_COLS - grid_top) * CELL_H + 12;
+            grid_box(slot, grid_top, &bx, &by);
             if (x < bx || x >= bx + THUMB_W || y < by || y >= by + THUMB_H) continue;
             sel_page = i;
             del_armed = 0;
@@ -12735,6 +13018,8 @@ static const char HELP_PANELS[] =
     "-Width of the chosen tape, or of the next ones.\n"
     "-Remove the chosen tape.\n"
     "-Add an oval frame or a frame with round corners, and size it with its handles.\n"
+    "-Add a floating panel or a floating oval: a shape of its own with the same border, filled, lying on top of the tape and covering what is below.\n"
+    "-A floating panel has a handle at each corner: put each where you want it. Drag inside it to move it.\n"
     "-Start again with the margins only.\n"
     "#Good to know\n"
     "-Put the panels layer above the ink it should cover, and below bubbles that may stick out of a panel.\n";
@@ -12862,7 +13147,9 @@ static const char HELP_BOOKS[] =
 
 static const char HELP_PAGES[] =
     "#Pages\n"
-    "The pages lie in pairs, as in an open book.\n"
+    "The pages lie in pairs, as in an open book, each pair in a frame. Or page by page, each in a frame of its own.\n"
+    "B:-L2 changes between the two views.\n"
+    "T:-The key with the pages on the bar changes between the two views.\n"
     "-Tap a page to open it.\n"
     "-The last place adds a page.\n"
     "B:-A open or add. X delete: press it twice. B back to the books.\n"
@@ -13103,9 +13390,9 @@ static void help_draw(void)
             if (bh < 30) bh = 30;
             box(w.x + w.w - 22, top + (int)((th - bh) * help_scroll / help_max), 6, bh, 255, 140, 0);
         }
-        text(font_small, help_max <= 0 ? (bar_w ? "Tap beside the window to close" : "B close")
-                         : bar_w ? "Drag to read on      tap beside the window to close" : "Drag, D-pad or left stick to read on      B close",
-             w.x + w.w / 2, bot + 9, 1, grey);
+        guide(help_max <= 0 ? (bar_w ? "Tap beside the window to close" : "*B* close")
+                            : bar_w ? "Drag to read on      tap beside the window to close" : "Drag, *D-pad* or *left stick* to read on      *B* close",
+              w.x + w.w / 2, bot + 9, 4000, grey);
     }
     /* the question mark: lit while the window is open */
     rbox(q.x, q.y, q.w, q.h, rad, 0, 0, 0);
@@ -13323,10 +13610,10 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 8 : type == OT_BUBBLE ? 9 : type == OT_TEXT ? 8 : type == OT_SOUND ? 8 : type == OT_EFFECT ? 6 : type == OT_GUIDE ? 5 : type == OT_3D ? 14 : type == OT_INK ? 1 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 10 : type == OT_BUBBLE ? 9 : type == OT_TEXT ? 8 : type == OT_SOUND ? 8 : type == OT_EFFECT ? 6 : type == OT_GUIDE ? 5 : type == OT_3D ? 14 : type == OT_INK ? 1 : 0; }
 
 /* small pictures for keys, drawn with the graphics chip: on the tablet's bar and in the layers panel */
-enum { GL_UP, GL_DOWN, GL_LEFT, GL_RIGHT, GL_TICK, GL_CROSS, GL_PENCIL, GL_ORDER, GL_EXPORT, GL_SLIDERS, GL_EYE, GL_OPACITY, GL_RAISE, GL_LOWER, GL_MERGE, GL_WIDER, GL_NARROWER, GL_VTOP, GL_VFRONT, GL_VLEFT, GL_CAMERA, GL_SCALE, GL_DISTORT, GL_BRUSH, GL_MESH, GL_FLIPH, GL_FLIPV };
+enum { GL_UP, GL_DOWN, GL_LEFT, GL_RIGHT, GL_TICK, GL_CROSS, GL_PENCIL, GL_ORDER, GL_EXPORT, GL_SLIDERS, GL_EYE, GL_OPACITY, GL_RAISE, GL_LOWER, GL_MERGE, GL_WIDER, GL_NARROWER, GL_VTOP, GL_VFRONT, GL_VLEFT, GL_CAMERA, GL_SCALE, GL_DISTORT, GL_BRUSH, GL_MESH, GL_FLIPH, GL_FLIPV, GL_ASBOOK, GL_BYPAGE };
 static SDL_Color glyph_ink;
 static float gl_x, gl_y, gl_s;
 static void g_line(float ax, float ay, float bx, float by, float w)
@@ -13384,6 +13671,16 @@ static void glyph(int kind, float mx, float my, float s, SDL_Color ink)
         g_line(-5, 5, 7, -7, 8);
         g_line(9, -9, 12, -12, 8);
         g_tri(-14, 14, -9.4f, 3.8f, -3.8f, 9.4f);
+        break;
+    case GL_ASBOOK: /* two pages that face each other */
+        for (int k = -1; k <= 1; k += 2) {
+            g_line(k * 2.0f, -12, k * 14.0f, -12, 3.5f); g_line(k * 2.0f, 12, k * 14.0f, 12, 3.5f);
+            g_line(k * 2.0f, -12, k * 2.0f, 12, 3.5f);   g_line(k * 14.0f, -12, k * 14.0f, 12, 3.5f);
+        }
+        break;
+    case GL_BYPAGE: /* one page */
+        g_line(-9, -13, 9, -13, 3.5f); g_line(-9, 13, 9, 13, 3.5f);
+        g_line(-9, -13, -9, 13, 3.5f); g_line(9, -13, 9, 13, 3.5f);
         break;
     case GL_ORDER: /* up and down */
         g_tri(0, -16, -10, -4, 10, -4);
@@ -13949,6 +14246,11 @@ static int obj_hit(float sx, float sy)
         for (int pass = 0; pass < 2; pass++)
             for (int f = o->nfr - 1; f >= 0; f--) {
                 if ((pass == 0) != (f == pan_sel)) continue;
+                if (o->fr[f].n == FLOAT_BOX) { /* its four corners */
+                    for (int i = 0; i < 4; i++)
+                        if (near_px(o->fr[f].xy[8 + 2 * i], o->fr[f].xy[9 + 2 * i], sx, sy)) return 100 + f * 8 + float_hv[i];
+                    continue;
+                }
                 if (o->fr[f].n != 2) { /* a frame: its handles */
                     static const int hv[3] = { 6, 3, 5 };
                     for (int i = 0; i < 3; i++) {
@@ -13960,8 +14262,14 @@ static int obj_hit(float sx, float sy)
                 for (int v = 0; v < 2; v++)
                     if (near_px(o->fr[f].xy[2 * v], o->fr[f].xy[2 * v + 1], sx, sy)) return 100 + f * 8 + v;
             }
+        for (int f = o->nfr - 1; f >= 0; f--) /* the panels that float lie on top: they are asked first */
+            if (IS_FLOAT(o->fr[f].n) && float_inside(o->fr[f].n, o->fr[f].xy, mx, my)) return 100 + f * 8 + 2;
         for (int f = o->nfr - 1; f >= 0; f--) {
             const float *t = o->fr[f].xy;
+            if (IS_FLOAT(o->fr[f].n)) { /* a panel that floats is taken hold of anywhere inside it */
+                if (float_inside(o->fr[f].n, t, mx, my)) return 100 + f * 8 + 2;
+                continue;
+            }
             if (o->fr[f].n != 2) { /* a frame is taken hold of by its tape */
                 float reach = t[4] * 0.5f;
                 if (reach < 8.0f / zoom) reach = 8.0f / zoom;
@@ -14087,6 +14395,25 @@ static int panels_add_ring(Obj *o, int kind)
     return 1;
 }
 
+/* lay a panel that floats, a box or an oval, in the middle of what the screen shows */
+static int panels_add_float(Obj *o, int kind)
+{
+    if (o->nfr >= MAX_FRAMES) return 0;
+    float vw = W / zoom, vh = H / zoom, m = clampf((vw < vh ? vw : vh) * 0.22f, 8, 60);
+    float cx = clampf(view_cx, 0, PAGE_W_MM), cy = clampf(view_cy, 0, PAGE_H_MM);
+    float *t = o->fr[o->nfr].xy;
+    memset(&o->fr[o->nfr], 0, sizeof(o->fr[0]));
+    o->fr[o->nfr].n = kind;
+    t[4] = 1;
+    if (kind == FLOAT_OVAL) { t[0] = cx; t[1] = cy; t[2] = m * 1.2f; t[3] = m * 0.9f; }
+    else {
+        const float c[8] = { cx - m * 1.3f, cy - m, cx + m * 1.3f, cy - m, cx + m * 1.3f, cy + m, cx - m * 1.3f, cy + m };
+        memcpy(t + 8, c, sizeof(c));
+    }
+    pan_sel = o->nfr++;
+    return 1;
+}
+
 static void panels_remove(Obj *o, int f)
 {
     if (f < 0 || f >= o->nfr) return;
@@ -14201,7 +14528,12 @@ static void obj_pen(void)
         int f = (og - 100) / 8, v = (og - 100) % 8;
         float *t = o->fr[f].xy;
         const float *t0 = og_o0.fr[f].xy;
-        if (o->fr[f].n != 2) { /* a frame: all of it, or one of its handles */
+        if (o->fr[f].n == FLOAT_BOX) { /* all of it, or one corner to where the pen is */
+            for (int i = 0; i < 4; i++) {
+                if (v == 2) { t[8 + 2 * i] = t0[8 + 2 * i] + dx; t[9 + 2 * i] = t0[9 + 2 * i] + dy; }
+                else if (v == float_hv[i]) { t[8 + 2 * i] = px; t[9 + 2 * i] = py; }
+            }
+        } else if (o->fr[f].n != 2) { /* a frame: all of it, or one of its handles */
             if (v == 2) { t[0] = t0[0] + dx; t[1] = t0[1] + dy; }
             if (v == 3) t[2] = clampf(fabsf(px - t[0]), 2, 600);
             if (v == 5) t[3] = clampf(fabsf(py - t[1]), 2, 600);
@@ -14309,6 +14641,25 @@ static void obj_overlay(void)
     if (type == OT_PANELS) {
         for (int f = 0; f < o->nfr; f++) { /* every strip: a line down its middle and a handle at each end */
             const float *t = o->fr[f].xy;
+            if (IS_FLOAT(o->fr[f].n)) { /* a panel that floats: its edge (the chosen one in orange) and its handles */
+                float q[RING_PTS * 2], hx, hy;
+                int n = float_poly(o->fr[f].n, t, 0, q);
+                if (f == pan_sel) SDL_SetRenderDrawColor(ren, 255, 140, 0, 255);
+                else SDL_SetRenderDrawColor(ren, 40, 120, 255, 255);
+                for (int i = 0; i < n; i++) {
+                    int j = (i + 1) % n;
+                    oline((int)lroundf(ps_x(q[2 * i], q[2 * i + 1])), (int)lroundf(ps_y(q[2 * i], q[2 * i + 1])),
+                          (int)lroundf(ps_x(q[2 * j], q[2 * j + 1])), (int)lroundf(ps_y(q[2 * j], q[2 * j + 1])));
+                }
+                for (int i = 0; i < 4; i++) {
+                    if (o->fr[f].n == FLOAT_BOX) { hx = t[8 + 2 * i]; hy = t[9 + 2 * i]; }
+                    else if (i > 1 || !ring_handle(TAPE_ROUND, t, i ? 5 : 3, &hx, &hy)) continue;
+                    int x = (int)lroundf(ps_x(hx, hy)), y = (int)lroundf(ps_y(hx, hy));
+                    if (f == pan_sel) handle_at(x, y, 23, 15, 0, 255, 140, 0);
+                    else handle_at(x, y, 23, 15, 0, 40, 120, 255);
+                }
+                continue;
+            }
             if (o->fr[f].n != 2) { /* a frame: the middle of its tape (the chosen one: both its edges, in orange) and its handles */
                 static const int hv[3] = { 3, 5, 6 };
                 float q[RING_PTS * 2];
@@ -14541,13 +14892,14 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         if (k == 0) { if (act) o->line = cyc(o->line, lines_p, 5); snprintf(buf, n, "OUTLINE   %g mm", o->line); }
         if (k == 1) { if (act) o->style = (o->style + 1) % 3; snprintf(buf, n, "LINE STYLE   %s", pstyle[o->style % 3]); }
         if (k == 2) { /* the width of the chosen strip, and of the strips laid from now on */
-            float *w = pan_sel >= 0 ? &o->fr[pan_sel].xy[4] : &o->size;
+            int fl = pan_sel >= 0 && IS_FLOAT(o->fr[pan_sel].n); /* a panel that floats has no width: the button is for new tape */
+            float *w = pan_sel >= 0 && !fl ? &o->fr[pan_sel].xy[4] : &o->size;
             if (act) { *w = cyc(*w, gut, 9); o->size = *w; }
-            snprintf(buf, n, "%s   %g mm", pan_sel >= 0 ? "WIDTH OF THIS TAPE" : "WIDTH OF NEW TAPE", (double)*w);
+            snprintf(buf, n, "%s   %g mm", pan_sel >= 0 && !fl ? "WIDTH OF THIS TAPE" : "WIDTH OF NEW TAPE", (double)*w);
         }
         if (k == 3) {
             if (act) panels_remove(o, pan_sel);
-            snprintf(buf, n, pan_sel >= 0 ? "REMOVE THIS TAPE" : "(tap a tape to choose it)");
+            snprintf(buf, n, pan_sel < 0 ? "(tap a tape to choose it)" : IS_FLOAT(o->fr[pan_sel].n) ? "REMOVE THIS PANEL" : "REMOVE THIS TAPE");
         }
         if (k == 4) {
             if (act) { panels_default(o); pan_sel = -1; }
@@ -14555,6 +14907,8 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
         }
         if (k == 5) { if (act) panels_add_ring(o, TAPE_ROUND); snprintf(buf, n, "+ OVAL FRAME"); }
         if (k == 6) { if (act) panels_add_ring(o, TAPE_ROUNDED); snprintf(buf, n, "+ ROUND-CORNER FRAME"); }
+        if (k == 7) { if (act) panels_add_float(o, FLOAT_BOX); snprintf(buf, n, "+ FLOATING PANEL"); }
+        if (k == 8) { if (act) panels_add_float(o, FLOAT_OVAL); snprintf(buf, n, "+ FLOATING OVAL"); }
         break;
     case OT_BUBBLE:
         if (k == 0) { if (act) o->style = (o->style + 1) % 4; snprintf(buf, n, "SHAPE   %s", shape[o->style & 3]); }
@@ -14924,15 +15278,15 @@ static void lpanel_draw(void)
         glyph(pic[i], q.x + q.w * 0.5f, q.y + q.h * 0.5f, 0.72f, ink);
     }
     if (!bar_w) /* the Brick's buttons do the same */
-        text(font_small, "A work on it   Y name   X delete   L1 show / hide   L2 opacity   R1 / R2 up / down   B close",
-             LP_X + LP_W / 2, LP_Y + LP_H - 42, 1, grey);
+        guide("*A* work on it   *Y* name   *X* delete   *L1* show / hide   *L2* opacity   *R1 / R2* up / down   *B* close",
+              LP_X + LP_W / 2, LP_Y + LP_H - 42, LP_W - 30, grey);
 }
 
 /* the width in mm of the chosen strip of tape, or of the strips laid next */
 static float tape_width(void)
 {
     const Obj *o = &lay_obj[lay_active];
-    return (pan_sel >= 0 && pan_sel < o->nfr) ? o->fr[pan_sel].xy[4] : o->size;
+    return (pan_sel >= 0 && pan_sel < o->nfr && !IS_FLOAT(o->fr[pan_sel].n)) ? o->fr[pan_sel].xy[4] : o->size;
 }
 
 /* arrow up / down on a panels layer: that width, one mm at a time */
@@ -14942,7 +15296,7 @@ static void tape_width_step(int dir)
     float w = clampf(floorf(tape_width() + 0.5f) + dir, 1, 60);
     if (w == tape_width()) return;
     ohist_push(lay_active);
-    if (pan_sel >= 0 && pan_sel < o->nfr) o->fr[pan_sel].xy[4] = w;
+    if (pan_sel >= 0 && pan_sel < o->nfr && !IS_FLOAT(o->fr[pan_sel].n)) o->fr[pan_sel].xy[4] = w;
     o->size = w;
     obj_save(lay_active);
 }
@@ -15417,9 +15771,9 @@ static void draw_frame(float dt)
         if (panel_obj) { /* what is being set, and how to get back */
             int pw = l.x + l.w - f.x + 2 * PANEL_PAD;
             rbox(f.x - PANEL_PAD, f.y - PANEL_PAD - 58, pw, 48, 14, 0, 0, 0);
-            text(font_small, bar_w ? (panel_part == 1 ? "FILL OF THE LETTERS: colour and tone" : "OUTLINE OF THE LETTERS: colour and tone")
-                                   : panel_part == 1 ? "FILL OF THE LETTERS: colour and tone      B done" : "OUTLINE OF THE LETTERS: colour and tone      B done",
-                 f.x - PANEL_PAD + pw / 2, f.y - PANEL_PAD - 48, 1, (SDL_Color){ 235, 235, 235, 255 });
+            guide(bar_w ? (panel_part == 1 ? "FILL OF THE LETTERS: colour and tone" : "OUTLINE OF THE LETTERS: colour and tone")
+                                   : panel_part == 1 ? "FILL OF THE LETTERS: colour and tone      *B* done" : "OUTLINE OF THE LETTERS: colour and tone      *B* done",
+                 f.x - PANEL_PAD + pw / 2, f.y - PANEL_PAD - 48, 4000, (SDL_Color){ 235, 235, 235, 255 });
         }
         for (int j = 0; j < PANEL_BRUSHES && !panel_obj && !panel_sec; j++) { /* the brushes: what each leaves, black on paper */
             SDL_Rect q = swatch_rect(PANEL_BRUSH + j);
@@ -15838,6 +16192,20 @@ static void pen_variant_next(void)
 }
 
 /* the next way the pen draws; the line being drawn is finished first */
+/* L2: among the pages of a book, the other way to show them; on a page, the tool's other way */
+static void l2_press(void)
+{
+    if (mode == MODE_BOOK) {
+        if (ex_open || pn_open || moving || export_msg[0]) return;
+        page_view_toggle();
+        grid_top = 0;
+        del_armed = 0;
+        ui_dirty = 1;
+        return;
+    }
+    fineliner_toggle();
+}
+
 static void fineliner_toggle(void)
 {
     if (mode != MODE_DRAW) return;
@@ -15944,7 +16312,7 @@ static int bar_key0(int slot)
             if (ex_open) keep = k == BK_UP || k == BK_DOWN || k == BK_A || k == BK_R1;     /* the export window */
             else if (pn_open) keep = arrow || k == BK_A || k == BK_L1;                     /* the page numbers */
             else if (moving) keep = arrow || k == BK_A || k == BK_Y;                       /* a page is being moved */
-            else keep = k == BK_X || k == BK_Y || k == BK_R1 || (k == BK_L1 && mode == MODE_BOOK);
+            else keep = k == BK_X || k == BK_Y || k == BK_R1 || ((k == BK_L1 || k == BK_L2) && mode == MODE_BOOK);
             if (keep && at++ == slot) return k;
         }
         return BK_NONE;
@@ -15996,7 +16364,7 @@ static void bar_do(int k)
     case BK_COLOR: if (panel_open && panel_sec) panel_toggle(); top_button(0); break; /* from the second colour's panel straight over */
     case BK_LAYERS: top_button(1); break;
     case BK_TOOL: case BK_L1: button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
-    case BK_VARIANT: case BK_L2: fineliner_toggle(); break;
+    case BK_VARIANT: case BK_L2: l2_press(); break;
     case BK_X: if (mode == MODE_DRAW && sel_active && !panel_open && !lpanel_open) { button(SDL_CONTROLLER_BUTTON_B); break; } /* the cross of a selection: cancel */
         /* fall through */
     case BK_FILL: button(SDL_CONTROLLER_BUTTON_X); break;
@@ -16085,7 +16453,7 @@ static void list_glyph(int k, float mx, float my)
     case BK_R1:    glyph(lp ? GL_RAISE : GL_EXPORT, mx, my, 1, black); break;
     case BK_R2:    glyph(GL_LOWER, mx, my, 1, black); break;
     case BK_L1:    glyph(lp ? GL_EYE : GL_SLIDERS, mx, my, 1, black); break;                       /* show / hide; the book's settings */
-    case BK_L2:    glyph(sl ? (sel_distort == 2 ? GL_MESH : sel_distort ? GL_DISTORT : GL_SCALE) : GL_OPACITY, mx, my, 1, black); break;
+    case BK_L2:    glyph(mode == MODE_BOOK ? (page_view ? GL_BYPAGE : GL_ASBOOK) : sl ? (sel_distort == 2 ? GL_MESH : sel_distort ? GL_DISTORT : GL_SCALE) : GL_OPACITY, mx, my, 1, black); break;
     case BK_FLIPH: glyph(GL_FLIPH, mx, my, 1, black); break;
     case BK_FLIPV: glyph(GL_FLIPV, mx, my, 1, black); break;
     default: break;
@@ -16438,9 +16806,10 @@ static void script_step(void)
         if (script[script_pos] && (mode == MODE_LIBRARY || mode == MODE_BOOK)) {
             ui_units(1);
             int n = script[script_pos++] - '0';
-            const int pair_w = 2 * THUMB_W + PAIR_GAP, pair_room = (W - GRID_COLS / 2 * pair_w) / (GRID_COLS / 2 + 1);
-            pen.sx = mode == MODE_LIBRARY ? W / 2 : pair_room + (n % GRID_COLS / 2) * (pair_w + pair_room) + (n % 2) * (THUMB_W + PAIR_GAP) + THUMB_W / 2;
-            pen.sy = mode == MODE_LIBRARY ? ROW_Y + n * (ROW_H + ROW_GAP) + ROW_H / 2 : GRID_Y + n / GRID_COLS * CELL_H + 12 + THUMB_H / 2;
+            int gx, gy;
+            grid_box(n, 0, &gx, &gy);
+            pen.sx = mode == MODE_LIBRARY ? W / 2 : gx + THUMB_W / 2;
+            pen.sy = mode == MODE_LIBRARY ? ROW_Y + n * (ROW_H + ROW_GAP) + ROW_H / 2 : gy + THUMB_H / 2;
             if (pn_open && mode == MODE_BOOK) { /* the row of the book's settings instead */
                 int has = sel_page < npages, ph = 84 + (has ? 8 : 6) * 56 + (has ? 34 : 14);
                 pen.sx = W / 2;
@@ -16487,7 +16856,7 @@ static void script_step(void)
     case 'X': button(SDL_CONTROLLER_BUTTON_X); break;
     case 'Y': button(SDL_CONTROLLER_BUTTON_Y); break;
     case 'E': button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
-    case 'F': fineliner_toggle(); break;
+    case 'F': l2_press(); break;
     case 'C': top_button(0); break;
     case 'G': top_button(1); break;
     case '1': case '2': case '3': case '4': if (mode == MODE_DRAW) layer_new(c - '0'); break; /* a new object layer */
@@ -16669,6 +17038,14 @@ static void script_step(void)
     case 'e': case 'f': /* a round frame / a frame with round corners on the panels */
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_PANELS) {
             ohist_push(lay_active);
+            if (getenv("MANGADRAW_FLOAT")) { /* (to try them out: the two panels that float instead, the box with one corner pulled) */
+                panels_add_float(&lay_obj[lay_active], c == 'e' ? FLOAT_BOX : FLOAT_OVAL);
+                float *t = lay_obj[lay_active].fr[pan_sel].xy;
+                if (c == 'e') { for (int i = 0; i < 4; i++) { t[8 + 2 * i] -= 30; t[9 + 2 * i] -= 50; } t[12] += 25; t[13] += 30; }
+                else { t[0] += 35; t[1] += 60; }
+                obj_save(lay_active);
+                break;
+            }
             panels_add_ring(&lay_obj[lay_active], c == 'e' ? TAPE_ROUND : TAPE_ROUNDED);
             if (c == 'f') { float *t = lay_obj[lay_active].fr[pan_sel].xy; t[0] += 40; t[1] += 70; t[4] = 8; }
             else { float *t = lay_obj[lay_active].fr[pan_sel].xy; t[0] -= 35; t[1] -= 60; t[2] = 45; t[3] = 30; }
@@ -16814,7 +17191,7 @@ static void script_step(void)
         break;
     case 'z': if (mode == MODE_DRAW) { zoom *= 3; view_cx = 110; view_cy = 150; view_clamp(); } break;
     case 'u': undo_tap(0); break; /* the pen taps the undo / the redo icon */
-    case 'r': undo_tap(1); break;
+    case 'r': if (mode == MODE_LIBRARY || mode == MODE_BOOK) button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER); else undo_tap(1); break; /* (in the lists: R1, the export window) */
     case '$': if (mode == MODE_DRAW) { stroke_finish(); pen_variant_next(); } break; /* the next way the pen draws */
     case '%': /* a shaky hand: a slanted line and a quarter circle with jitter, lower each time */
         if (mode == MODE_DRAW) {
@@ -17193,6 +17570,7 @@ int main(int argc, char **argv)
     stylus_ready = 1;
 #endif
 
+    page_view_load();
     while (!quit_flag) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -17222,7 +17600,7 @@ int main(int argc, char **argv)
             if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) {
                 /* the second left shoulder button (L2) reports as a trigger: act once per press */
                 static int l2_down;
-                if (!l2_down && e.caxis.value > 16000) { l2_down = 1; fineliner_toggle(); }
+                if (!l2_down && e.caxis.value > 16000) { l2_down = 1; l2_press(); }
                 else if (l2_down && e.caxis.value < 8000) l2_down = 0;
             }
             if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
@@ -17240,7 +17618,7 @@ int main(int argc, char **argv)
                 case SDLK_BACKSPACE: button(SDL_CONTROLLER_BUTTON_B); break;
                 case SDLK_x: button(SDL_CONTROLLER_BUTTON_X); break;
                 case SDLK_e: button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER); break;
-                case SDLK_f: fineliner_toggle(); break;
+                case SDLK_f: l2_press(); break;
                 case SDLK_c: top_button(0); break;
                 case SDLK_g: top_button(1); break;
                 case SDLK_ESCAPE: quit_flag = 1; break;
