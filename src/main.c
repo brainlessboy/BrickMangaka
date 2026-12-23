@@ -3620,7 +3620,8 @@ static void h3_body(const Obj *o, const H3Cam *c, int kind, const float *t, int 
  * Letters as bodies: a line of text standing upright on its base, as wide
  * as the body, its capitals as high, and as deep. The words are the layer's
  * text: the first body of this kind shows its first line, the second its
- * second line, and so on.
+ * second line, and so on; the last one shows all the lines that are left, one
+ * above the other.
  */
 #define H3_TEXT_FONT 3
 /* the font of a text body: kept with it as its number + 1, so that one without a choice has the comic font */
@@ -3635,11 +3636,24 @@ static void h3_text_of(const Obj *o, int f, char *out)
     for (int i = 0; i < f && i < o->nfr; i++) line += o->fr[i].n == H3_TEXT;
     const char *p = o->text;
     while (line > 0 && *p) { if (*p == '\n') line--; p++; }
-    int n = 0;
-    while (line == 0 && p[n] && p[n] != '\n' && n < OBJ_TEXT_MAX - 1) { out[n] = p[n]; n++; }
+    int n = 0, last = 1;
+    for (int i = f + 1; i < o->nfr; i++) last &= o->fr[i].n != H3_TEXT;
+    while (line == 0 && p[n] && (last || p[n] != '\n') && n < OBJ_TEXT_MAX - 1) { out[n] = p[n]; n++; }
+    while (n > 0 && out[n - 1] == '\n') n--; /* empty lines at the end are none */
     out[n] = 0;
-    for (int i = 0; out[i]; i++) if (out[i] != ' ') return;
+    for (int i = 0; out[i]; i++) if (out[i] != ' ' && out[i] != '\n') return;
     snprintf(out, OBJ_TEXT_MAX, "TEXT"); /* nothing written for it yet */
+}
+/* line k of what a text body shows (0 if there is none), and how many lines there are */
+static int h3_text_line(const char *all, int k, char *out)
+{
+    int n = 1, at = 0, m = 0;
+    for (const char *p = all; *p; p++) {
+        if (*p == '\n') { n++; at++; continue; }
+        if (at == k && m < OBJ_TEXT_MAX - 1) out[m++] = *p;
+    }
+    out[m] = 0;
+    return n;
 }
 
 /* how high the font's capitals are, in heights of the text */
@@ -3658,8 +3672,14 @@ static void h3_text_fit(Obj *o, int f)
     VFont *vf = vfont_get(h3_font(o, f));
     char line[OBJ_TEXT_MAX];
     if (!vf || f < 0 || f >= o->nfr || o->fr[f].n != H3_TEXT) return;
-    h3_text_of(o, f, line);
-    float w = vtext_width(vf, line) / h3_text_cap(vf) * o->fr[f].xy[4];
+    char all[OBJ_TEXT_MAX];
+    float w = 0;
+    h3_text_of(o, f, all);
+    for (int k = 0, n = h3_text_line(all, 0, line); k < n; k++) { /* as wide as its longest line */
+        h3_text_line(all, k, line);
+        float lw = vtext_width(vf, line) / h3_text_cap(vf) * o->fr[f].xy[4];
+        if (lw > w) w = lw;
+    }
     o->fr[f].xy[3] = w < 2 ? 2 : w > 2000 ? 2000 : w;
 }
 
@@ -3695,12 +3715,23 @@ static void h3_text_body(const Obj *o, const H3Cam *c, int f, const float *t, fl
     float lean = letter_lean(h3_font(o, f)) ? 0.21f : 0; /* italic, where the font has no file for it */
     char line[OBJ_TEXT_MAX];
     if (!vf) return;
-    h3_text_of(o, f, line);
-    float wn = vtext_width(vf, line) / vf->em; /* in the font's own units */
-    if (wn < 1) return;
-    float sx = t[3] / wn, sy = t[4] / (h3_text_cap(vf) / vf->em), x = -wn * 0.5f;
+    char all[OBJ_TEXT_MAX];
+    h3_text_of(o, f, all);
+    int lines = h3_text_line(all, 0, line), sid = ++osid;
+    float wmax = 0, top = h3_text_cap(vf) / vf->em; /* in the font's own units */
+    for (int k = 0; k < lines; k++) {
+        h3_text_line(all, k, line);
+        float lw = vtext_width(vf, line) / vf->em;
+        if (lw > wmax) wmax = lw;
+    }
+    if (wmax < 1) return;
+    for (int ln = 0; ln < lines; ln++) { /* the lines one above the other, each in the middle, the first at the top */
+    h3_text_line(all, ln, line);
+    float wn = vtext_width(vf, line) / vf->em, up = (lines - 1 - ln) * 1.35f * top;
+    if (wn < 1) continue;
+    float sx = t[3] / wmax, sy = t[4] / top, x = -wn * 0.5f;
     const char *p = line;
-    int prev = 0, cp, adv, sid = ++osid;
+    int prev = 0, cp, adv;
     while ((cp = u8next(&p)) != 0) {
         const stbtt_vertex *v;
         int nv, g = vglyph(vf, cp, &adv, &v, &nv), n = 0;
@@ -3725,7 +3756,7 @@ static void h3_text_body(const Obj *o, const H3Cam *c, int f, const float *t, fl
                     py = m * m * ly + 2 * m * u * v[i].cy + u * u * vy;
                 }
                 pt[n][0] = (x + px + lean * py) * sx;
-                pt[n][1] = py * sy;
+                pt[n][1] = (py + up) * sy;
                 mark[n] = k == steps;
                 n++;
             }
@@ -3733,6 +3764,7 @@ static void h3_text_body(const Obj *o, const H3Cam *c, int f, const float *t, fl
         }
         x += adv;
         prev = g;
+    }
     }
 }
 
@@ -3775,6 +3807,10 @@ static void h3_segs(const Obj *o)
     for (int f = 0; f < o->nfr; f++) {
         if (o->fr[f].n == H3_TEXT) h3_text_body(o, &c, f, o->fr[f].xy, hw, col[7]);
         else h3_body(o, &c, o->fr[f].n, o->fr[f].xy, 0, hw, col);
+    }
+    {   /* the box the view ends at, in black: so the view has an edge when the layer is not the one worked on */
+        const float q[8] = { o->x0, o->y0, o->x1, o->y0, o->x1, o->y1, o->x0, o->y1 };
+        oseg_outline(q, 4, o->line * 2 < 0.5f ? 0.5f : o->line * 2, 0x000000, ++osid);
     }
     h3_nocc = 0;
     h3_hide = 0;
@@ -11018,7 +11054,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.11"
+#define APP_VERSION "0.4.12"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
