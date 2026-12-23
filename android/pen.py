@@ -77,6 +77,111 @@ share = head + """
         });
     }
 """
+# and the way to a newer version: which one the project's page of releases names as the latest (the page answers with
+# the place of that release, the version is the end of it: nothing is sent but the question), and, if the user wants
+# it, the package of that release, fetched and handed to Android's own installer.
+update = """
+    private static volatile String mangakaUp = "";
+    private static volatile boolean mangakaUpStop;
+    private static final String MANGAKA_RELEASES = "https://github.com/brainlessboy/BrickMangaka/releases/";
+
+    /** "" not known yet, "none" no answer, "tag v1.2.3" the latest, "load 40" so much fetched, "ready", "fail" */
+    public static String mangakaUpdateState() {
+        return mangakaUp;
+    }
+
+    private static java.io.File mangakaUpdateFile(boolean part) {
+        java.io.File dir = new java.io.File(mSingleton.getExternalFilesDir(null), "MangaDraw/update");
+        dir.mkdirs();
+        return new java.io.File(dir, part ? "Mangaka.apk.part" : "Mangaka.apk");
+    }
+
+    public static void mangakaUpdateCheck() {
+        if (mSingleton == null) { mangakaUp = "none"; return; }
+        mangakaUp = "";
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String found = "none";
+                try {
+                    mangakaUpdateFile(false).delete(); /* the package of the last time is not needed any more */
+                    mangakaUpdateFile(true).delete();
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(MANGAKA_RELEASES + "latest").openConnection();
+                    c.setInstanceFollowRedirects(false);
+                    c.setRequestMethod("HEAD");
+                    c.setRequestProperty("User-Agent", "Mangaka");
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(8000);
+                    String to = c.getHeaderField("Location");
+                    c.disconnect();
+                    int at = to == null ? -1 : to.lastIndexOf("/tag/");
+                    String tag = at < 0 ? "" : to.substring(at + 5);
+                    if (tag.matches("v?[0-9]+[.][0-9]+([.][0-9]+)?")) found = "tag " + tag;
+                } catch (Exception e) {
+                    /* no way out, or no answer: nothing is offered */
+                }
+                mangakaUp = found;
+            }
+        }).start();
+    }
+
+    public static void mangakaUpdateStop() {
+        mangakaUpStop = true;
+    }
+
+    public static void mangakaUpdateGet(final String tag) {
+        final Activity act = mSingleton;
+        if (act == null || !tag.matches("v?[0-9]+[.][0-9]+([.][0-9]+)?")) { mangakaUp = "fail"; return; }
+        mangakaUpStop = false;
+        mangakaUp = "load 0";
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                java.io.File part = mangakaUpdateFile(true), whole = mangakaUpdateFile(false);
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(MANGAKA_RELEASES + "download/" + tag + "/Mangaka.apk").openConnection();
+                    c.setRequestProperty("User-Agent", "Mangaka");
+                    c.setConnectTimeout(10000);
+                    c.setReadTimeout(20000);
+                    if (c.getResponseCode() != 200) throw new java.io.IOException("no package");
+                    long all = c.getContentLength(), got = 0;
+                    java.io.InputStream in = c.getInputStream();
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(part);
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while (!mangakaUpStop && (n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        got += n;
+                        mangakaUp = "load " + (all > 0 ? Math.min(99, got * 100 / all) : 1);
+                    }
+                    out.close();
+                    in.close();
+                    c.disconnect();
+                    if (mangakaUpStop) { part.delete(); return; }
+                    if (got < 100000 || (all > 0 && got != all) || !part.renameTo(whole)) throw new java.io.IOException("not whole");
+                    final Intent put = new Intent(Intent.ACTION_VIEW);
+                    put.setDataAndType(android.net.Uri.parse("content://" + act.getPackageName() + ".files/update/Mangaka.apk"),
+                                       "application/vnd.android.package-archive");
+                    put.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    act.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                act.startActivity(put);
+                                mangakaUp = "ready";
+                            } catch (Exception e) {
+                                mangakaUp = "fail";
+                            }
+                        }
+                    });
+                } catch (Exception e) {
+                    part.delete();
+                    mangakaUp = "fail";
+                }
+            }
+        }).start();
+    }
+"""
 if s.count(head) != 1:
     sys.exit('SDLActivity.java is not as expected: the share lines were not added')
-open(path, 'w').write(s.replace(head, share))
+open(path, 'w').write(s.replace(head, share + update))

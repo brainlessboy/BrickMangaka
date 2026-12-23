@@ -10848,15 +10848,18 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.2"
+#define APP_VERSION "0.4.3"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
 static int ab_open;
+static int ab_up; /* the row that looks for a newer version: 0 not asked, 1 looking, 2 this is the latest, 3 no answer */
+static int up_can(void);
 static int ab_books, ab_pages;
 static double ab_used, ab_free; /* bytes; ab_free below 0: not known */
 
 static void about_open(void)
 {
+    ab_up = 0;
     ab_books = ab_pages = 0;
     ab_used = 0;
     ab_free = -1;
@@ -10902,7 +10905,7 @@ static void size_words(char *out, size_t n, double bytes)
 static void ab_draw(void)
 {
     const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 };
-    const int pw = 620, step = 44, ph = 84 + 7 * step + 20, px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+    const int pw = 620, step = 44, ph = 84 + 7 * step + 20 + (up_can() ? 64 : 0), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
     char v[96], sz[32];
     int y = py + 84;
     rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
@@ -10930,6 +10933,13 @@ static void ab_draw(void)
     text(font_small, sz, px + 250, y, 0, white); y += step + 14;
     text(font_small, "brainlessboy.github.io/BrickMangaka", px + 30, y, 0, white); y += step;
     text(font_small, "Free software under the MIT licence", px + 30, y, 0, grey);
+    if (up_can()) { /* a tablet: a row to tap, which looks for a newer version */
+        const SDL_Color dark = { 20, 20, 20, 255 };
+        int ry = py + ph - 68;
+        rbox(px + 21, ry - 3, pw - 42, 54, 13, 255, 170, 0);
+        rbox(px + 24, ry, pw - 48, 48, 10, 235, 235, 235);
+        text(font_small, ab_up == 1 ? "LOOKING ..." : ab_up == 2 ? "THIS IS THE LATEST VERSION" : ab_up == 3 ? "NO ANSWER. IS THE WI-FI ON?" : "CHECK FOR UPDATES", px + 44, ry + 9, 0, dark);
+    }
     if (!bar_w) text(font_small, "Any button closes", W / 2, H - 46, 1, grey);
 }
 
@@ -10938,7 +10948,200 @@ enum { EX_PDF, EX_MINI, EX_PNG, EX_PNG600, EX_PNG1200, EX_MAX };
 /* how many of them there are to choose from: the finest picture is too much for the Brick */
 static int ex_kinds(void) { return bar_w ? EX_MAX : EX_MAX - 1; }
 static int ex_dpi(int row) { return row == EX_PNG600 ? 600 : row == EX_PNG1200 ? 1200 : 300; }
+/*
+ * A newer version, on an Android tablet. When the list of books comes up for the first time, the program asks the
+ * project's page of releases which version is the latest (nothing about the tablet or its user goes along). If that
+ * one is newer, a window offers it: the package is fetched, and handed to Android, which asks once more and puts it
+ * in place of this one. The books stay where they are. Asked once each time the program is started.
+ */
+static int up_open;     /* 0 no window; 1 a newer version is offered; 2 it is being fetched; 3 it did not arrive */
+static int up_row;      /* of the two answers to the offer: 0 update, 1 later */
+static int up_over;     /* nothing more to ask or to wait for */
+static int up_pct;      /* how much of it has arrived */
+static char up_new[24]; /* the newer version, as the page names it */
+#ifdef __ANDROID__
+/* the Java side: begin something, or (with out) ask how far it is */
+static void up_java(const char *method, const char *arg, char *out, int n)
+{
+    JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    jobject act = (jobject)SDL_AndroidGetActivity();
+    if (out) out[0] = 0;
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, method, out ? "()Ljava/lang/String;" : arg ? "(Ljava/lang/String;)V" : "()V");
+    if (m && out) {
+        jstring r = (jstring)(*env)->CallStaticObjectMethod(env, c, m);
+        if (r && !(*env)->ExceptionCheck(env)) {
+            const char *t = (*env)->GetStringUTFChars(env, r, NULL);
+            if (t) { snprintf(out, (size_t)n, "%s", t); (*env)->ReleaseStringUTFChars(env, r, t); }
+        }
+        if (r) (*env)->DeleteLocalRef(env, r);
+    } else if (m && arg) {
+        jstring a = (*env)->NewStringUTF(env, arg);
+        (*env)->CallStaticVoidMethod(env, c, m, a);
+        (*env)->DeleteLocalRef(env, a);
+    } else if (m) (*env)->CallStaticVoidMethod(env, c, m);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+}
+static int up_can(void) { return 1; }
+#else /* elsewhere there is nothing to ask; to try the window out, MANGADRAW_UPDATE says what the page would answer */
+static void up_java(const char *method, const char *arg, char *out, int n)
+{
+    const char *e = getenv("MANGADRAW_UPDATE");
+    (void)arg;
+    if (out) snprintf(out, (size_t)n, "%s", e && !strcmp(method, "mangakaUpdateState") && up_open != 2 ? e : "");
+}
+static int up_can(void) { return getenv("MANGADRAW_UPDATE") != NULL; }
+#endif
+
+/* is the version named so newer than this one? */
+static int up_newer(const char *v)
+{
+    int a[3] = { 0, 0, 0 }, b[3] = { 0, 0, 0 };
+    if (*v == 'v') v++;
+    if (sscanf(v, "%d.%d.%d", &a[0], &a[1], &a[2]) < 2) return 0;
+    sscanf(APP_VERSION, "%d.%d.%d", &b[0], &b[1], &b[2]);
+    for (int i = 0; i < 3; i++) if (a[i] != b[i]) return a[i] > b[i];
+    return 0;
+}
+
 static int ex_open, ex_row;
+
+/* called again and again while the list of books is shown; 1: the picture has to be made again */
+static int up_begun;
+static Uint32 up_next;
+static int up_tick(void)
+{
+#define begun up_begun
+#define next up_next
+    char st[64];
+    Uint32 now = SDL_GetTicks();
+    if (up_over) return 0;
+    if (!begun) {
+        begun = 1;
+        if (!up_can()) { up_over = 1; return 0; }
+        up_java("mangakaUpdateCheck", NULL, NULL, 0);
+        next = now + 300;
+        return 0;
+    }
+    if (!SDL_TICKS_PASSED(now, next)) return 0;
+    next = now + 300;
+    up_java("mangakaUpdateState", NULL, st, sizeof(st));
+    if (up_open == 0) {
+        if (!strcmp(st, "none")) { /* no answer: the Wi-Fi is off, perhaps */
+            up_over = 1;
+            if (ab_up == 1) { ab_up = 3; return 1; }
+        } else if (!strncmp(st, "tag ", 4)) {
+            if (!up_newer(st + 4)) {
+                up_over = 1;
+                if (ab_up == 1) { ab_up = 2; return 1; }
+                return 0;
+            }
+            if (ab_up == 1) ab_open = 0; /* asked for in the about window: the offer takes its place */
+            if (ex_open || ab_open || moving) return 0; /* another window is open: after it */
+            snprintf(up_new, sizeof(up_new), "%s", st + 4);
+            up_open = 1;
+            up_row = 0;
+            return 1;
+        }
+    } else if (up_open == 2) {
+        if (!strncmp(st, "load ", 5)) {
+            int pct = atoi(st + 5);
+            if (pct != up_pct) { up_pct = pct; return 1; }
+        } else if (!strcmp(st, "ready")) { up_open = 0; up_over = 1; return 1; } /* Android has it now */
+        else if (!strcmp(st, "fail")) { up_open = 3; return 1; }
+    }
+    return 0;
+#undef begun
+#undef next
+}
+
+/* the row of the about window: look again, now */
+static void up_ask(void)
+{
+    if (ab_up == 1) return;
+    ab_up = 1;
+    up_begun = 1;
+    up_over = 0;
+    up_next = SDL_GetTicks() + 300;
+    up_java("mangakaUpdateCheck", NULL, NULL, 0);
+    ui_dirty = 1;
+}
+
+#define UP_W 620
+#define UP_STEP 56
+static int up_rows(void) { return up_open == 1 ? 2 : 1; }
+static int up_h(void) { return 84 + 48 + up_rows() * UP_STEP + 14; }
+
+static void up_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 }, dark = { 20, 20, 20, 255 };
+    const int pw = UP_W, ph = up_h(), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+    char line[96];
+    const char *row[2] = { "UPDATE NOW", "LATER" };
+    rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
+    rbox(px, py, pw, ph, 18, 0, 0, 0);
+    if (up_open == 1) {
+        snprintf(line, sizeof(line), "Version %s is out", up_new[0] == 'v' ? up_new + 1 : up_new);
+        text(font_big, line, px + 30, py + 20, 0, white);
+        text(font_small, "This one is " APP_VERSION ". Your books stay as they are.", px + 30, py + 82, 0, grey);
+    } else if (up_open == 2) {
+        text(font_big, "Fetching it", px + 30, py + 20, 0, white);
+        rbox(px + 30, py + 92, pw - 60, 14, 7, 0x2b, 0x2b, 0x2b);
+        if (up_pct > 0) rbox(px + 30, py + 92, 14 + (pw - 74) * (up_pct > 100 ? 100 : up_pct) / 100, 14, 7, 255, 170, 0);
+        row[0] = "STOP";
+    } else {
+        text(font_big, "It did not arrive", px + 30, py + 20, 0, white);
+        text(font_small, "Is the Wi-Fi on? Nothing was changed.", px + 30, py + 82, 0, grey);
+        row[0] = "CLOSE";
+    }
+    for (int i = 0; i < up_rows(); i++) {
+        int ry = py + 78 + 48 + i * UP_STEP, on = (i == up_row || up_open != 1);
+        if (on) rbox(px + 21, ry - 3, pw - 42, UP_STEP - 2, 13, 255, 170, 0);
+        if (on) rbox(px + 24, ry, pw - 48, UP_STEP - 8, 10, 235, 235, 235);
+        else rbox(px + 24, ry, pw - 48, UP_STEP - 8, 10, 0x2b, 0x2b, 0x2b);
+        text(font_small, row[i], px + 44, ry + 9, 0, on ? dark : white);
+    }
+}
+
+/* the answer of the row chosen */
+static void up_do(void)
+{
+    ui_dirty = 1;
+    if (up_open == 1 && up_row == 0) { /* fetch it */
+        up_open = 2;
+        up_pct = 0;
+        up_java("mangakaUpdateGet", up_new, NULL, 0);
+        return;
+    }
+    if (up_open == 2) up_java("mangakaUpdateStop", NULL, NULL, 0);
+    up_open = 0; /* later, stop, close */
+    up_over = 1;
+}
+
+static void up_button(int b)
+{
+    ui_dirty = 1;
+    if (b == SDL_CONTROLLER_BUTTON_A) up_do();
+    else if (b == SDL_CONTROLLER_BUTTON_B) { up_row = 1; up_do(); }
+    else if (up_open == 1 && (b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) up_row = !up_row;
+}
+
+/* a tap on a row is its answer */
+static void up_tap(float x, float y)
+{
+    const int pw = UP_W, ph = up_h(), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+    for (int i = 0; i < up_rows(); i++) {
+        int ry = py + 78 + 48 + i * UP_STEP;
+        if (x < px + 24 || x >= px + pw - 24 || y < ry - 4 || y >= ry + UP_STEP - 4) continue;
+        up_row = i;
+        up_do();
+        return;
+    }
+}
+
 /* A PDF needs no fineness, unless a layer of it holds softening or dragging lines: then the window asks, in a
    second step. ex_res: that step is shown, for the kind ex_kind; its rows are 300, 600 and, on a tablet, 1200. */
 static int ex_res, ex_kind;
@@ -11010,6 +11213,7 @@ static void ex_button(int b)
 
 static void ui_button(int b)
 {
+    if (up_open) { up_button(b); return; }
     if (ab_open) { ab_open = 0; ui_dirty = 1; return; } /* any button closes the about window */
     if (ex_open) { ex_button(b); return; }
     if (moving) { ui_dirty = 1; move_button(b); return; }
@@ -11252,6 +11456,7 @@ static void lib_draw(void)
     if (nbooks == 0)
         text(font_small, bar_w ? "No books yet." : "No books yet. Press A to make one.", ROW_X + 24, ROW_Y + ROW_H + 30, 0, grey);
 
+    if (up_open) { up_draw(); return; }
     if (ex_open) { ex_draw(); return; }
     if (ab_open) { ab_draw(); return; }
     const char *hint = "Up / down move    A open / add    Y title    X delete    R1 export    B about    MENU quit";
@@ -11560,6 +11765,11 @@ static void list_open(int i)
 /* a second tap on the same one right after opens it, as A does */
 static void list_tap(float x, float y)
 {
+    if (up_open) { up_tap(x, y); return; }
+    if (ab_open && up_can()) { /* its row that looks for a newer version */
+        const int pw = 620, ph = 84 + 7 * 44 + 20 + 64, px = (W - pw) / 2, py = (H - 50 - ph) / 2, ry = py + ph - 68;
+        if (x >= px + 24 && x < px + pw - 24 && y >= ry - 4 && y < ry + 52) { up_ask(); return; }
+    }
     if (ab_open) { ab_open = 0; ui_dirty = 1; return; } /* a tap anywhere closes the about window */
     if (pn_open && mode == MODE_BOOK && !ex_open) { /* the book's settings: a tap chooses a row, a tap on the chosen row changes it */
         const int pw = 620, step = 56, has = sel_page < npages, nrow = has ? 8 : 6;
@@ -11943,7 +12153,13 @@ static const char HELP_BOOKS[] =
     "B:-A open or add. Y the title. X delete: press it twice.\n"
     "B:-R1 export. MENU quits.\n"
     "T:-The keys on the bar: delete (tap twice), title, export.\n"
-    "-Nothing needs saving. Quit whenever you like.\n";
+    "-Nothing needs saving. Quit whenever you like.\n"
+    "T:#A newer version\n"
+    "T:When Mangaka starts and the Wi-Fi is on, it looks whether a newer version is out, and offers it.\n"
+    "T:-UPDATE NOW fetches it. Android then asks once more, and puts it in place of this one.\n"
+    "T:-The first time Android wants to be allowed to: switch on \"allow from this source\", then go back.\n"
+    "T:-Your books stay as they are. LATER asks again the next time Mangaka starts.\n"
+    "T:-To look yourself: the about window (the back key here) has a row CHECK FOR UPDATES.\n";
 
 static const char HELP_PAGES[] =
     "#Pages\n"
@@ -16363,6 +16579,7 @@ int main(int argc, char **argv)
         if (mode == MODE_BOOK && thumb_make_next(at_rest)) ui_dirty = 1;
         if (mode == MODE_LIBRARY && lib_thumb_make_next(at_rest)) ui_dirty = 1;
         if (mode == MODE_LINK && link_tick()) ui_dirty = 1;
+        if (mode == MODE_LIBRARY && up_tick()) ui_dirty = 1;
         {   /* keep reading the pen so nothing piles up; on the title screen it moves a pointer */
             static float px, py;
             static int pr;

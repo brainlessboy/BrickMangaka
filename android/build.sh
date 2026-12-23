@@ -59,7 +59,10 @@ python3 android/pen.py "$OUT/java/org/libsdl/app/SDLSurface.java"
 cp app/*.ttf app/*.otf app/*-OFL.txt "$OUT/pkg/assets/"
 cp app/icon.png "$OUT/pkg/res/mipmap/ic_launcher.png"
 "$BT/aapt2" compile --dir "$OUT/pkg/res" -o "$OUT/res.zip"
-"$BT/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest android/AndroidManifest.xml -A "$OUT/pkg/assets" "$OUT/res.zip"
+# the version is the program's own; its number for Android grows with it (0.4.2 is 402), or Android takes no update
+VER=$(sed -n 's/^#define APP_VERSION "\(.*\)"/\1/p' src/main.c)
+CODE=$(echo "$VER" | awk -F. '{ print $1 * 10000 + $2 * 100 + $3 }')
+"$BT/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest android/AndroidManifest.xml --version-name "$VER" --version-code "$CODE" -A "$OUT/pkg/assets" "$OUT/res.zip"
 cp "$OUT"/libs/arm64-v8a/*.so "$OUT/pkg/lib/arm64-v8a/"
 cp "$OUT/dex/classes.dex" "$OUT/pkg/"
 (cd "$OUT/pkg" && zip -q -r ../base.apk classes.dex lib)

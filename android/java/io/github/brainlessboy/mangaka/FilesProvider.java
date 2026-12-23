@@ -14,11 +14,17 @@ import java.io.FileNotFoundException;
 /**
  * Lets the app that the user picks in Android's "share" window (Drive, mail, ...) read an exported file.
  * Only the files of the export folder can be read, only by name, and only by the app the user picked.
+ * Android's installer reads the package of a newer version in the same way: that one file, under update/.
  */
 public class FilesProvider extends ContentProvider {
     private File file(Uri uri) throws FileNotFoundException {
         File dir = new File(getContext().getExternalFilesDir(null), "MangaDraw/export");
         String name = uri.getLastPathSegment();
+        java.util.List<String> seg = uri.getPathSegments();
+        if (seg.size() == 2) { /* update/Mangaka.apk and nothing else */
+            if (!"update".equals(seg.get(0)) || !"Mangaka.apk".equals(name)) throw new FileNotFoundException();
+            dir = new File(getContext().getExternalFilesDir(null), "MangaDraw/update");
+        } else if (seg.size() != 1) throw new FileNotFoundException();
         if (name == null || name.contains("/") || name.startsWith(".")) throw new FileNotFoundException();
         File f = new File(dir, name);
         if (!f.isFile()) throw new FileNotFoundException(name);
@@ -33,7 +39,7 @@ public class FilesProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         String n = String.valueOf(uri.getLastPathSegment());
-        return n.endsWith(".pdf") ? "application/pdf" : n.endsWith(".png") ? "image/png" : "application/octet-stream";
+        return n.endsWith(".apk") ? "application/vnd.android.package-archive" : n.endsWith(".pdf") ? "application/pdf" : n.endsWith(".png") ? "image/png" : "application/octet-stream";
     }
 
     @Override
