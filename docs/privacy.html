@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="favicon.png">
+<title>BrickMangaka: privacy policy</title>
+<meta name="description" content="What the Mangaka drawing app does with your data: it keeps your books on your device, has no accounts, ads or tracking, and uses Google Drive only for the files you export.">
+<style>
+@font-face { font-family: "Bangers"; src: url("fonts/Bangers.ttf") format("truetype"); font-display: swap; }
+:root { --ink: #111; --paper: #fff; --pop: #ff8c00; --grey: #555; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); background: var(--paper);
+       font: 18px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+a { color: inherit; }
+header { background: var(--ink); color: var(--paper); text-align: center; padding: 30px 24px 26px; }
+header h1 { margin: 0; font: normal clamp(38px, 7vw, 64px)/1 "Bangers", "Arial Black", Impact, sans-serif; letter-spacing: 0.03em; }
+header h1 span { color: var(--pop); }
+header p { margin: 10px 0 0; color: #ccc; }
+header a { color: var(--pop); }
+main { max-width: 760px; margin: 0 auto; padding: 34px 24px 10px; }
+h2 { margin: 38px 0 8px; font: normal 30px/1.1 "Bangers", "Arial Black", Impact, sans-serif; letter-spacing: 0.03em; }
+p, ul { margin: 0 0 14px; }
+ul { padding-left: 22px; list-style: square; }
+li { margin: 6px 0 0; }
+li::marker { color: var(--pop); }
+.date { color: var(--grey); }
+footer { margin-top: 50px; background: var(--ink); color: #bbb; text-align: center; padding: 26px 24px; font-size: 15px; }
+footer a { color: var(--pop); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Privacy <span>policy</span></h1>
+  <p><a href="./">Back to BrickMangaka</a></p>
+</header>
+
+<main>
+
+<p class="date">Last updated: 23 December 2026</p>
+
+<p>This policy covers Mangaka (also called BrickMangaka), the drawing app for the Trimui Brick Pro and for Android tablets,
+and this website. Mangaka is free, open-source software made by the BrickMangaka project. In short: your drawings stay on
+your device, and the app has no accounts, no ads and no tracking.</p>
+
+<h2>What the app keeps, and where</h2>
+<ul>
+  <li>Your books, pages, brushes and settings are files on your own device: on the SD card of the Brick, or in the
+      folder <code>Documents/Mangaka</code> (or the app's own folder) on an Android tablet.</li>
+  <li>The project does not receive these files. There is no server of ours that the app talks to, and nothing you draw
+      is sent anywhere unless you export or back it up yourself.</li>
+  <li>The app has no user accounts, no advertising, no analytics and no crash reporting.</li>
+</ul>
+
+<h2>When the app uses the network</h2>
+<ul>
+  <li><strong>Looking for a newer version.</strong> The app asks GitHub which release of Mangaka is the latest and, if you
+      agree, downloads it from GitHub. Nothing about you or your drawings is sent, but GitHub sees the request as it
+      sees any visit, including your IP address. GitHub's privacy statement applies to that.</li>
+  <li><strong>Exporting to Google Drive</strong> (Trimui Brick Pro only, and only if you sign in). See the next section.</li>
+  <li><strong>Sharing from an Android tablet.</strong> An export or backup is handed to Android's share window. It goes to
+      the app you pick there, and that app's own policy applies from then on.</li>
+</ul>
+
+<h2>Google Drive and your Google account</h2>
+<p>On the Brick you can connect Mangaka to your Google account so that exports and backups are saved to your Google
+Drive. This is optional; the app works without it.</p>
+<ul>
+  <li><strong>What the app asks for.</strong> One permission only: to see, create and change the Google Drive files that
+      Mangaka itself has made (the <code>drive.file</code> scope). The app cannot see any other file in your Drive, and
+      it does not read your name, email address, contacts or anything else from your Google account.</li>
+  <li><strong>What it does with it.</strong> It creates a folder named "MangaDraw" in your Drive, uploads there the
+      PDF, PNG and backup files you choose to export, and, when you choose "restore", downloads your latest Mangaka
+      backup from that folder back to the device.</li>
+  <li><strong>Where the sign-in is kept.</strong> The access tokens Google issues are stored in a file on the SD card of
+      your Brick and are sent only to Google, to carry out the uploads and downloads above. They are not sent to the
+      project or to anyone else.</li>
+  <li><strong>Sharing and transfer.</strong> The project never receives your Google data, so it does not share, sell or
+      transfer it, does not use it for advertising, and no person reads it.</li>
+  <li><strong>How to remove access.</strong> Delete the file <code>gdrive_token.txt</code> from the Mangaka folder on the
+      SD card, or remove Mangaka under "Third-party apps with account access" in your Google account. The files already
+      uploaded stay in your Drive until you delete them there.</li>
+</ul>
+<p>Mangaka's use and transfer of information received from Google APIs adheres to the
+<a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+including the Limited Use requirements.</p>
+
+<h2>Permissions on Android</h2>
+<ul>
+  <li><strong>All files access</strong>, if you allow it: used only to keep your books in <code>Documents/Mangaka</code>,
+      so that they stay when the app is removed and installed again. The app does not read your other files.</li>
+  <li><strong>Internet</strong> and <strong>install packages</strong>: used only to look for and install a newer version
+      of Mangaka, when you ask for it.</li>
+</ul>
+
+<h2>This website</h2>
+<p>This site is hosted by GitHub Pages. It sets no cookies of its own and uses no analytics. GitHub, as the host, may
+log visits (such as IP addresses) as described in its privacy statement. The downloads are served by GitHub as well.</p>
+
+<h2>Children</h2>
+<p>Mangaka can be used by anyone. As it collects no personal data, it collects none from children either.</p>
+
+<h2>Changes</h2>
+<p>If the app starts to work differently, this page is updated and the date at the top changes. Earlier versions can be
+seen in the project's public history on GitHub.</p>
+
+<h2>Contact</h2>
+<p>Questions about this policy or about your data: open an issue at <a href="https://github.com/brainlessboy/BrickMangaka/issues">github.com/brainlessboy/BrickMangaka/issues</a>.</p>
+</main>
+
+<footer>
+  BrickMangaka is open source under the MIT License.<br>
+  <a href="./">Home</a> &middot; <a href="privacy.html">Privacy policy</a> &middot; <a href="terms.html">Terms of service</a> &middot;
+  <a href="https://github.com/brainlessboy/BrickMangaka">github.com/brainlessboy/BrickMangaka</a>
+</footer>
+
+</body>
+</html>
