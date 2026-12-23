@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -10205,7 +10206,7 @@ static int gd_upload(const char *path, const char *name)
     char set[5000], id[160], loc[1200];
     Uint32 t0 = SDL_GetTicks();
     size_t nl = strlen(name);
-    const char *mime = nl > 4 && strcmp(name + nl - 4, ".png") == 0 ? "image/png" : "application/pdf";
+    const char *mime = nl > 4 && strcmp(name + nl - 4, ".png") == 0 ? "image/png" : nl > 4 && strcmp(name + nl - 4, ".zip") == 0 ? "application/zip" : "application/pdf";
     if (!gd_safe(path) || !gd_safe(name)) return -1;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!gd_token()) return -1;
@@ -10848,7 +10849,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.4"
+#define APP_VERSION "0.4.5"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
 static int ab_open;
@@ -10946,7 +10947,135 @@ static void ab_draw(void)
 /* the export window, opened with R1: as what the page or the book is to leave */
 enum { EX_PDF, EX_MINI, EX_PNG, EX_PNG600, EX_PNG1200, EX_MAX };
 /* how many of them there are to choose from: the finest picture is too much for the Brick */
-static int ex_kinds(void) { return bar_w ? EX_MAX : EX_MAX - 1; }
+static int ex_kinds(void) { return (bar_w ? EX_MAX : EX_MAX - 1) + (mode == MODE_LIBRARY); } /* in the list of books one row more: the backup */
+static int ex_backup_row(void) { return mode == MODE_LIBRARY ? ex_kinds() - 1 : -1; }
+
+/*
+ * The backup: every book, with all its pages, and the brushes of one's own, as one zip file. It goes the way an
+ * export goes: to Google Drive from the Brick, to Android's share window on a tablet. Unpacked, it is the folder
+ * MangaDraw as it lies on the device: put back in its place, everything is there again.
+ */
+static unsigned zip_crc(const unsigned char *d, size_t n)
+{
+    static unsigned tab[256];
+    unsigned c = 0xffffffffu;
+    if (!tab[1]) for (unsigned i = 0; i < 256; i++) { unsigned v = i; for (int k = 0; k < 8; k++) v = v & 1 ? 0xedb88320u ^ (v >> 1) : v >> 1; tab[i] = v; }
+    for (size_t i = 0; i < n; i++) c = tab[(c ^ d[i]) & 255] ^ (c >> 8);
+    return ~c;
+}
+static void zip_le(unsigned char *p, unsigned v, int n) { for (int i = 0; i < n; i++) p[i] = (unsigned char)(v >> (8 * i)); }
+typedef struct { FILE *f; unsigned char *dir; size_t dn, dcap; int count, bad; unsigned date, tm; } Zip;
+/* one file into the zip, under the name given */
+static void zip_file(Zip *z, const char *path, const char *name)
+{
+    FILE *in = fopen(path, "rb");
+    struct stat st;
+    if (!in) { z->bad++; return; }
+    if (fstat(fileno(in), &st) != 0 || st.st_size > 0x3fffffff || z->count >= 65000) { fclose(in); z->bad++; return; }
+    size_t n = (size_t)st.st_size, nl = strlen(name);
+    unsigned char *d = malloc(n ? n : 1), *zd = NULL, head[30], rec[46];
+    if (!d || fread(d, 1, n, in) != n) { free(d); fclose(in); z->bad++; return; }
+    fclose(in);
+    int zn = 0, method = 0;
+    const unsigned char *body = d;
+    size_t bn = n;
+    if (n > 64) zd = stbi_zlib_compress(d, (int)n, &zn, 8); /* what comes back is wrapped: two bytes before, four after */
+    if (zd && zn > 6 && (size_t)(zn - 6) < n) { method = 8; body = zd + 2; bn = (size_t)zn - 6; }
+    long at = ftell(z->f);
+    unsigned crc = zip_crc(d, n);
+    memset(head, 0, sizeof(head));
+    zip_le(head, 0x04034b50, 4); zip_le(head + 4, 20, 2); zip_le(head + 8, (unsigned)method, 2);
+    zip_le(head + 10, z->tm, 2); zip_le(head + 12, z->date, 2); zip_le(head + 14, crc, 4);
+    zip_le(head + 18, (unsigned)bn, 4); zip_le(head + 22, (unsigned)n, 4); zip_le(head + 26, (unsigned)nl, 2);
+    if (fwrite(head, 1, 30, z->f) != 30 || fwrite(name, 1, nl, z->f) != nl || fwrite(body, 1, bn, z->f) != bn) z->bad++;
+    memset(rec, 0, sizeof(rec));
+    zip_le(rec, 0x02014b50, 4); zip_le(rec + 4, 20, 2); zip_le(rec + 6, 20, 2); zip_le(rec + 10, (unsigned)method, 2);
+    zip_le(rec + 12, z->tm, 2); zip_le(rec + 14, z->date, 2); zip_le(rec + 16, crc, 4);
+    zip_le(rec + 20, (unsigned)bn, 4); zip_le(rec + 24, (unsigned)n, 4); zip_le(rec + 28, (unsigned)nl, 2); zip_le(rec + 42, (unsigned)at, 4);
+    if (z->dn + 46 + nl > z->dcap) {
+        size_t cap = (z->dn + 46 + nl) * 2 + 4096;
+        unsigned char *nd = realloc(z->dir, cap);
+        if (!nd) { z->bad++; free(d); free(zd); return; }
+        z->dir = nd; z->dcap = cap;
+    }
+    memcpy(z->dir + z->dn, rec, 46); memcpy(z->dir + z->dn + 46, name, nl);
+    z->dn += 46 + nl;
+    z->count++;
+    free(d);
+    free(zd);
+}
+/* a folder and what lies in it; what is only made for an export or an update, and half-written files, stay out */
+static void zip_tree(Zip *z, const char *path, const char *name, int depth)
+{
+    DIR *d = opendir(path);
+    char p[800], nm[400];
+    struct stat st;
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d)) != NULL;) {
+        size_t l = strlen(e->d_name);
+        if (e->d_name[0] == '.') continue;
+        if (depth == 0 && (!strcmp(e->d_name, "export") || !strcmp(e->d_name, "update"))) continue;
+        if ((l > 5 && !strcmp(e->d_name + l - 5, ".part")) || (l > 4 && !strcmp(e->d_name + l - 4, ".tmp"))) continue;
+        if (snprintf(p, sizeof(p), "%s/%s", path, e->d_name) >= (int)sizeof(p) || snprintf(nm, sizeof(nm), "%s/%s", name, e->d_name) >= (int)sizeof(nm)) continue;
+        if (stat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { if (depth < 4) zip_tree(z, p, nm, depth + 1); }
+        else if (S_ISREG(st.st_mode)) zip_file(z, p, nm);
+    }
+    closedir(d);
+}
+static void export_backup(void)
+{
+    char dir[600], name[64], path[700], tmp[720];
+    unsigned char end[22];
+    Zip z;
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    Uint32 t0 = SDL_GetTicks();
+    memset(&z, 0, sizeof(z));
+    snprintf(dir, sizeof(dir), "%s/export", data_dir);
+    mkdir(data_dir, 0755);
+    mkdir(dir, 0755);
+    share_clean(dir);
+    if (t) {
+        snprintf(name, sizeof(name), "Mangaka_backup_%04d-%02d-%02d.zip", t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
+        z.date = (unsigned)(((t->tm_year - 80) << 9) | ((t->tm_mon + 1) << 5) | t->tm_mday);
+        z.tm = (unsigned)((t->tm_hour << 11) | (t->tm_min << 5) | (t->tm_sec / 2));
+    } else snprintf(name, sizeof(name), "Mangaka_backup.zip");
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    snprintf(tmp, sizeof(tmp), "%s.part", path);
+    z.f = fopen(tmp, "wb");
+    if (!z.f) { snprintf(export_msg, sizeof(export_msg), "Could not write the backup to %s", dir); return; }
+    zip_tree(&z, data_dir, "MangaDraw", 0);
+    long at = ftell(z.f);
+    if (z.dn && fwrite(z.dir, 1, z.dn, z.f) != z.dn) z.bad++;
+    memset(end, 0, sizeof(end));
+    zip_le(end, 0x06054b50, 4); zip_le(end + 8, (unsigned)z.count, 2); zip_le(end + 10, (unsigned)z.count, 2);
+    zip_le(end + 12, (unsigned)z.dn, 4); zip_le(end + 16, (unsigned)at, 4);
+    if (fwrite(end, 1, 22, z.f) != 22) z.bad++;
+    if (at < 0 || at > 0x7fffffffL) z.bad++; /* too large for a plain zip */
+    if (fflush(z.f) != 0) z.bad++;
+    fsync(fileno(z.f));
+    if (fclose(z.f) != 0) z.bad++;
+    free(z.dir);
+    if (z.bad || !z.count || rename(tmp, path) != 0) {
+        unlink(tmp);
+        rmdir(dir);
+        snprintf(export_msg, sizeof(export_msg), z.count || z.bad ? "The backup could not be written. Is there room left?" : "There is nothing to back up yet.");
+        return;
+    }
+    struct stat st;
+    long kb = stat(path, &st) == 0 ? ((long)st.st_size + 1023) / 1024 : 0;
+    int online = gd_setup() && gd_refresh[0], sent = 0;
+    if (online && gd_upload(path, name) > 0) { sent = 1; unlink(path); } /* the copy on Google Drive is the backup */
+    else if (!online) share_add(path);
+    rmdir(dir);
+    printf("backup: %d files, %ld KB, %d sent, %u ms\n", z.count, kb, sent, (unsigned)(SDL_GetTicks() - t0));
+    fflush(stdout);
+    if (sent) snprintf(export_msg, sizeof(export_msg), "Sent %s (%ld KB) to Google Drive, folder MangaDraw", name, kb);
+    else if (online) snprintf(export_msg, sizeof(export_msg), "Not sent, is the Wi-Fi on? The backup is kept in export/");
+    else if (share_send("application/zip")) snprintf(export_msg, sizeof(export_msg), "Made the backup (%ld KB): choose where it goes", kb);
+    else snprintf(export_msg, sizeof(export_msg), "Saved %s  (%ld KB)", path, kb);
+}
 static int ex_dpi(int row) { return row == EX_PNG600 ? 600 : row == EX_PNG1200 ? 1200 : 300; }
 /*
  * A newer version, on an Android tablet. When the list of books comes up for the first time, the program asks the
@@ -11367,6 +11496,15 @@ static void ex_button(int b)
     case SDL_CONTROLLER_BUTTON_A: break;
     default: return;
     }
+    if (!ex_res && ex_row == ex_backup_row()) { /* all the books, as they are */
+        ex_open = 0;
+        snprintf(export_msg, sizeof(export_msg), gd_setup() && gd_refresh[0] ? "Packing all books and sending them to Google Drive ..." : "Packing all books ...");
+        ui_draw();
+        present();
+        export_msg[0] = 0;
+        export_backup();
+        return;
+    }
     /* in a book, PDF and PNG are the selected page; the mini manga, and everything in the library, is the whole book */
     int kind = ex_res ? ex_kind : ex_row, dpi = ex_res ? ex_res_dpi(ex_row) : ex_dpi(ex_row);
     int one = in_book && sel_page < npages && kind != EX_MINI;
@@ -11570,7 +11708,7 @@ static void ex_draw(void)
     int in_book = (mode == MODE_BOOK);
     const int pw = 620, step = 56, ph = 84 + EX_KINDS * step + 14, px = (W - pw) / 2, py = (H - 50 - ph) / 2;
     int page = in_book && sel_page < npages;
-    char row[EX_MAX][64];
+    char row[EX_MAX + 1][64];
     rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
     rbox(px, py, pw, ph, 18, 0, 0, 0);
     text(font_big, ex_res ? "Blur and smear: how fine?" : "Export", px + 30, py + 20, 0, white);
@@ -11581,6 +11719,7 @@ static void ex_draw(void)
         if (page) snprintf(row[i], sizeof(row[0]), "PNG %d DPI   PAGE %d", ex_dpi(i), sel_page + 1);
         else snprintf(row[i], sizeof(row[0]), "PNG %d DPI   EVERY PAGE", ex_dpi(i));
     }
+    if (!ex_res && ex_backup_row() >= 0) snprintf(row[ex_backup_row()], sizeof(row[0]), "BACKUP   ALL BOOKS AS ONE ZIP");
     for (int i = 0; ex_res && i < 3; i++) snprintf(row[i], sizeof(row[0]), "%d DPI%s", ex_res_dpi(i), i == 0 ? "" : i == 1 ? "   FINER, TAKES LONGER" : "   FINEST, TAKES A WHILE");
     for (int i = 0; i < EX_KINDS; i++) {
         int ry = py + 78 + i * step;
@@ -12343,6 +12482,12 @@ static const char HELP_BOOKS[] =
     "B:-A open or add. Y the title. X delete: press it twice.\n"
     "B:-R1 export. MENU quits.\n"
     "T:-The keys on the bar: delete (tap twice), title, export.\n"
+    "#Backup\n"
+    "The last row of the export window here packs all books into one zip file.\n"
+    "B:-It goes to Google Drive, folder MangaDraw, like an export.\n"
+    "T:-Android asks where it goes: Drive, mail, files.\n"
+    "T:-Do it before you uninstall Mangaka: Android removes the books along with the program.\n"
+    "-Unpacked, it is the folder MangaDraw as it lies on the device.\n"
     "-Nothing needs saving. Quit whenever you like.\n"
     "B:#A newer version\n"
     "B:When Mangaka starts and the Wi-Fi is on, it looks whether a newer version is out, and offers it.\n"
