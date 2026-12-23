@@ -11018,7 +11018,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.10"
+#define APP_VERSION "0.4.11"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
@@ -12602,12 +12602,18 @@ static void link_draw(void)
 
 /* A tablet held upright is too narrow for the lists and the keyboard: they are drawn smaller then. While they are
    drawn, and while the pen is looked up in them, the screen counts as wider and higher by as much. */
-static int ui_w0, ui_h0;
+static int ui_w0, ui_h0, ui_on;
 static void ui_units(int on)
 {
-    if (ui_k == 1) return;
-    if (on) { ui_w0 = W; ui_h0 = H; W = (int)(W / ui_k); H = (int)(H / ui_k); }
-    else { W = ui_w0; H = ui_h0; }
+    /* it may be asked for while it is on already (a tap in a list that starts work which draws the list): only the
+       outermost one changes the measures, or the screen would stay too wide for good */
+    if (on) {
+        if (ui_on++ || ui_k == 1) return;
+        ui_w0 = W; ui_h0 = H; W = (int)(W / ui_k); H = (int)(H / ui_k);
+    } else {
+        if (ui_on > 0 && --ui_on) return;
+        if (ui_w0) { W = ui_w0; H = ui_h0; ui_w0 = 0; }
+    }
 }
 
 static void ui_draw_body(void);
