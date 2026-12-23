@@ -11054,7 +11054,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.12"
+#define APP_VERSION "0.4.13"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
@@ -17752,7 +17752,7 @@ int main(int argc, char **argv)
         return 1;
     }
     SDL_DisplayMode dm;
-    int tablet = 0, tw = 0, th = 0;
+    int tablet = 0, tw = 0, th = 0, full_lng = 0, full_sht = 0;
     Uint32 wflags = SDL_WINDOW_SHOWN;
     const char *tab = getenv("MANGADRAW_TABLET"); /* for trying a tablet's screen on a computer: its size in pixels, "2200x1440" */
 #ifdef __ANDROID__
@@ -17782,7 +17782,19 @@ int main(int argc, char **argv)
 #endif
         /* as many of the screen's pixels to a unit as leave about the Brick's screen beside the bar */
         int lng = ow > oh ? ow : oh, sht = ow > oh ? oh : ow; /* the same whichever way it is held */
-        PS = lng / 1000 < sht / 700 ? lng / 1000 : sht / 700;
+        {   /* The picture may be smaller than the screen for a moment (opened from Android's installer after an
+               update, the strips of the system still taking room): measured by that, a screen of 1440 pixels across
+               came out as one pixel to a unit instead of two, and everything stood small and far apart until the
+               program was started again. So it is the screen itself that is measured, with a little to spare. */
+            SDL_DisplayMode full;
+            if (!tab && SDL_GetDesktopDisplayMode(0, &full) == 0 && full.w > 0 && full.h > 0) {
+                int fl = full.w > full.h ? full.w : full.h, fs = full.w > full.h ? full.h : full.w;
+                if (fl > lng) lng = fl;
+                if (fs > sht) sht = fs;
+            }
+            full_lng = lng; full_sht = sht;
+        }
+        PS = (lng + lng / 20) / 1000 < (sht + sht / 20) / 700 ? (lng + lng / 20) / 1000 : (sht + sht / 20) / 700;
         if (PS < 1) PS = 1;
         /* the bar is as wide as its keys are high (see bar_step), with a small margin at each side */
         bar_w = (sht / PS - BAR_GRIP) / BAR_SLOTS + 10;
@@ -17844,7 +17856,13 @@ int main(int argc, char **argv)
     if (tablet) { /* turned, the picture is about as large the other way round */
         size_t other = (size_t)((H - bar_w + 2 * margin) * PS) * (size_t)((W + bar_w + 2 * margin) * PS);
         canvas_px = (size_t)CW * CH > other ? (size_t)CW * CH : other;
-        canvas_px += (size_t)(CW > CH ? CW : CH) * 64;
+        if (full_lng) { /* and room for the whole screen, should the picture have started smaller than it */
+            size_t a = (size_t)((full_lng / PS - bar_w + 2 * margin) * PS) * (size_t)((full_sht / PS + 2 * margin) * PS);
+            size_t b = (size_t)((full_sht / PS - bar_w + 2 * margin) * PS) * (size_t)((full_lng / PS + 2 * margin) * PS);
+            if (a > canvas_px) canvas_px = a;
+            if (b > canvas_px) canvas_px = b;
+        }
+        canvas_px += (size_t)MAX_CW * 64;
     }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); /* smooth scaling while zooming */
     tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, CW, CH);
