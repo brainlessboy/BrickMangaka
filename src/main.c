@@ -11018,7 +11018,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.8"
+#define APP_VERSION "0.4.9"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
@@ -11076,7 +11076,7 @@ static void size_words(char *out, size_t n, double bytes)
 static void ab_draw(void)
 {
     const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 };
-    const int pw = 620, step = 44, ph = 84 + 7 * step + 20 + (up_can() ? 64 : 0), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
+    const int pw = 620, step = 44, ph = 84 + 9 * step + 20 + (up_can() ? 64 : 0), px = (W - pw) / 2, py = (H - 50 - ph) / 2;
     char v[96], sz[32];
     int y = py + 84;
     rbox(px - 3, py - 3, pw + 6, ph + 6, 21, 90, 90, 90);
@@ -11101,7 +11101,16 @@ static void ab_draw(void)
     text(font_small, sz, px + 250, y, 0, white); y += step;
     text(font_small, "SPACE FREE", px + 30, y, 0, grey);
     if (ab_free >= 0) size_words(sz, sizeof(sz), ab_free); else snprintf(sz, sizeof(sz), "not known");
-    text(font_small, sz, px + 250, y, 0, white); y += step + 14;
+    text(font_small, sz, px + 250, y, 0, white); y += step;
+    {   /* where the books and their pages lie: the folder, on a tablet as its file manager names it; too long, its end */
+        const char *dir = data_dir, *in = "/storage/emulated/0/";
+        char line[560];
+        if (!strncmp(dir, in, strlen(in))) dir += strlen(in);
+        snprintf(line, sizeof(line), "%s", dir);
+        for (const char *d = dir; text_w(font_small, line) > pw - 60 && *d; d++) snprintf(line, sizeof(line), "...%s", d + 1);
+        text(font_small, "BOOKS AND PAGES ARE STORED IN", px + 30, y, 0, grey); y += step - 8;
+        text(font_small, line, px + 30, y, 0, white); y += step + 8 + 14;
+    }
     text(font_small, "brainlessboy.github.io/BrickMangaka", px + 30, y, 0, white); y += step;
     text(font_small, "Free software under the MIT licence", px + 30, y, 0, grey);
     if (up_can()) { /* a tablet: a row to tap, which looks for a newer version */
@@ -12955,7 +12964,7 @@ static void list_tap(float x, float y)
     if (up_open) { up_tap(x, y); return; }
     if (export_msg[0] && !ex_open && !ab_open) { export_msg[0] = 0; ui_dirty = 1; return; } /* the window that says something: gone */
     if (ab_open && up_can()) { /* its row that looks for a newer version */
-        const int pw = 620, ph = 84 + 7 * 44 + 20 + 64, px = (W - pw) / 2, py = (H - 50 - ph) / 2, ry = py + ph - 68;
+        const int pw = 620, ph = 84 + 9 * 44 + 20 + 64, px = (W - pw) / 2, py = (H - 50 - ph) / 2, ry = py + ph - 68;
         if (x >= px + 24 && x < px + pw - 24 && y >= ry - 4 && y < ry + 52) { up_ask(); return; }
     }
     if (ab_open) { ab_open = 0; ui_dirty = 1; return; } /* a tap anywhere closes the about window */
