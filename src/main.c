@@ -251,7 +251,15 @@ enum { OT_INK, OT_PANELS, OT_BUBBLE, OT_TEXT, OT_EFFECT, OT_GUIDE, OT_SOUND, OT_
    middle x, y, half its width and height. (Their xy[4] is 1: a width that means nothing.) */
 #define FLOAT_BOX 22
 #define FLOAT_OVAL 23
-#define IS_FLOAT(n) ((n) == FLOAT_BOX || (n) == FLOAT_OVAL)
+/* The same two with nothing in them: only the outline, what is below shows through. */
+#define FLOAT_BOX_CLEAR 24
+#define FLOAT_OVAL_CLEAR 25
+/* And the free panel: a box of four corners that is tape like the strips, only of any shape. It is one with the tape
+   and the other free panels it touches: one white shape with one outline. */
+#define FREE_BOX 26
+#define IS_FLOAT(n) ((n) >= FLOAT_BOX && (n) <= FREE_BOX)
+#define FLOAT_ROUND(n) ((n) == FLOAT_OVAL || (n) == FLOAT_OVAL_CLEAR)
+#define FLOAT_CLEAR(n) ((n) == FLOAT_BOX_CLEAR || (n) == FLOAT_OVAL_CLEAR)
 typedef struct {
     float x0, y0, x1, y1;   /* its box on the page, mm (bubble, text, effect) */
     float tx, ty;           /* the tip of a bubble's tail; the centre or direction of an effect */
@@ -364,6 +372,10 @@ static int layer_exists(int id)
                                   REC_LAYERS, for a page that does not use the book's paper. */
 #define REC_WIDTH  0xFFFFFFFDu /* + the ink line's width in mm, then a normal record; without it the width is 1 mm */
 static char data_dir[512] = "/mnt/SDCARD/MangaDraw";
+/* On a tablet the books may lie apart from the program's own folder (see store_take): this is the own one, which
+   keeps what is passed to and from other programs: export/, import/, update/. Empty: it is data_dir. */
+static char work_dir[512];
+static const char *work(void) { return work_dir[0] ? work_dir : data_dir; }
 static FILE *page_fp; /* the open page, for appending */
 static long page_len; /* length of the open page's file */
 static int page_legacy; /* the file holds records in older forms: rewrite it before editing */
@@ -2839,7 +2851,7 @@ static int ring_handle(int kind, const float *t, int v, float *x, float *y)
 /* the outline of a panel that floats, made larger all round by grow mm; how many points */
 static int float_poly(int kind, const float *t, float grow, float *q)
 {
-    if (kind == FLOAT_OVAL) return ring_loop(TAPE_ROUND, t, grow, q);
+    if (FLOAT_ROUND(kind)) return ring_loop(TAPE_ROUND, t, grow, q);
     const float *c = t + 8;
     float area = 0;
     for (int i = 0; i < 4; i++) { int j = (i + 1) % 4; area += c[2 * i] * c[2 * j + 1] - c[2 * j] * c[2 * i + 1]; }
@@ -2869,6 +2881,42 @@ static int float_inside(int kind, const float *t, float x, float y)
 /* the corners of the box are handles 0, 1, 3, 5 (4 is not free: it would read as the cut of a new strip) */
 static const int float_hv[4] = { 0, 1, 3, 5 };
 
+/* The pieces laid down since first (as ink: the strokes since first_st) show only where the cut-outs allow. c: one
+   after the other, each as 1 (it shows outside the shape), the number of its corners, their x and y in page mm. */
+static void oseg_cut(int first, int first_st, const float *c, int len)
+{
+    if (len <= 0) return;
+    if (oseg_ink) {
+        for (int i = first_st; i < nstrokes; i++) {
+            float *m = malloc((size_t)len * sizeof(float));
+            if (!m) return;
+            memcpy(m, c, (size_t)len * sizeof(float));
+            free(strokes[i].clip);
+            strokes[i].clip = m;
+            strokes[i].clip_len = len;
+        }
+        return;
+    }
+    if (first >= nsegs) return;
+    if (npoly + (size_t)len > cappoly) {
+        cappoly = (npoly + (size_t)len) * 2;
+        polybuf = realloc(polybuf, cappoly * sizeof(float));
+        if (!polybuf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    float *d = polybuf + npoly;
+    for (int k = 0; k + 2 <= len;) {
+        int n = (int)c[k + 1];
+        d[k] = c[k]; d[k + 1] = c[k + 1];
+        for (int v = 0; v < n; v++) {
+            d[k + 2 + 2 * v] = rv_px(c[k + 2 + 2 * v], c[k + 3 + 2 * v]);
+            d[k + 3 + 2 * v] = rv_py(c[k + 2 + 2 * v], c[k + 3 + 2 * v]);
+        }
+        k += 2 + 2 * n;
+    }
+    for (int k = first; k < nsegs; k++) { segs[k].clip_off = npoly; segs[k].clip_len = len; }
+    npoly += (size_t)len;
+}
+
 /*
  * Panels are what masking tape leaves open. Every strip of tape covers what
  * lies below it with paper white; all strips together are one shape, and
@@ -2892,6 +2940,7 @@ static void panels_segs(const Obj *o)
                 oseg_poly(q, ring_poly(o->fr[f].n, o->fr[f].xy, grow[k], q), color, sid);
                 continue;
             }
+            if (o->fr[f].n == FREE_BOX) { float_poly(FREE_BOX, o->fr[f].xy, grow[k], p); oseg_poly(p, 4, color, sid); continue; } /* tape of a free shape */
             if (o->fr[f].n != 2) continue;
             tape_rect(o->fr[f].xy, grow[k], p);
             oseg_poly(p, 4, color, sid);
@@ -2899,11 +2948,18 @@ static void panels_segs(const Obj *o)
     }
     /* the panels that float lie on top of all that, each with its own outline, the later ones over the earlier */
     for (int f = 0; f < o->nfr; f++) {
-        if (!IS_FLOAT(o->fr[f].n)) continue;
-        for (int k = 0; k < passes; k++) {
-            float q[RING_PTS * 2];
+        int clear = FLOAT_CLEAR(o->fr[f].n);
+        if (!IS_FLOAT(o->fr[f].n) || o->fr[f].n == FREE_BOX) continue;
+        for (int k = 0; k < passes - clear; k++) { /* one with nothing in it: no white at the end, and all of it cut open */
+            float q[RING_PTS * 2], c[2 + RING_PTS * 2];
             uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : 0xffffff;
+            int first = nsegs, first_st = nstrokes;
             oseg_poly(q, float_poly(o->fr[f].n, o->fr[f].xy, grow[k], q), color, ++osid);
+            if (clear) {
+                c[0] = 1;
+                c[1] = (float)float_poly(o->fr[f].n, o->fr[f].xy, 0, c + 2);
+                oseg_cut(first, first_st, c, 2 + 2 * (int)c[1]);
+            }
         }
     }
 }
@@ -10485,8 +10541,8 @@ static void export_pdf(int book, const int *pages, int n, int first_no, int mini
         name[k++] = isalnum((unsigned char)*p) ? *p : '_';
     name[k] = 0;
     if (!k) snprintf(name, sizeof(name), "book_%04d", book);
-    snprintf(dir, sizeof(dir), "%s/export", data_dir);
-    mkdir(data_dir, 0755);
+    snprintf(dir, sizeof(dir), "%s/export", work());
+    mkdir(work(), 0755);
     mkdir(dir, 0755);
     share_clean(dir);
     if (mini) snprintf(path, sizeof(path), "%s/%s_mini.pdf", dir, name);
@@ -10917,8 +10973,8 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
         name[k++] = isalnum((unsigned char)*p) ? *p : '_';
     name[k] = 0;
     if (!k) snprintf(name, sizeof(name), "book_%04d", book);
-    snprintf(dir, sizeof(dir), "%s/export", data_dir);
-    mkdir(data_dir, 0755);
+    snprintf(dir, sizeof(dir), "%s/export", work());
+    mkdir(work(), 0755);
     mkdir(dir, 0755);
     share_clean(dir);
     Uint32 t0 = SDL_GetTicks();
@@ -10962,7 +11018,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.7"
+#define APP_VERSION "0.4.8"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
@@ -11184,8 +11240,8 @@ static void export_backup(void)
     struct tm *t = localtime(&now);
     Uint32 t0 = SDL_GetTicks();
     memset(&z, 0, sizeof(z));
-    snprintf(dir, sizeof(dir), "%s/export", data_dir);
-    mkdir(data_dir, 0755);
+    snprintf(dir, sizeof(dir), "%s/export", work());
+    mkdir(work(), 0755);
     mkdir(dir, 0755);
     share_clean(dir);
     if (t) {
@@ -11542,7 +11598,160 @@ static void up_ask(void)
 
 #define UP_W 620
 #define UP_STEP 56
-static int up_rows(void) { return up_open == 1 ? 2 : 1; }
+/*
+ * Where the books are kept on a tablet. Android gives a program a folder of its own, and takes that folder away with
+ * the program: who removes Mangaka (as one must when a package does not fit the one installed) would lose the books.
+ * So they are kept in Documents/Mangaka instead, which stays. Android lets a program in there only if the user allows
+ * it, in the settings: the program asks once each time it is started until that is done, and works in its own folder
+ * meanwhile. When it is allowed, what is in the own folder moves over: books whose number is taken there already
+ * get the next free one, the brushes, the mixing pad and the settings only where there are none yet.
+ * (To try it out elsewhere: MANGADRAW_STORE names the folder; it counts as allowed once it is there.)
+ */
+static int st_state; /* 0 not asked yet; 1 asked, waiting; 2 the books are there; 3 not on this device */
+static void store_now(char *out, int n)
+{
+    out[0] = 0;
+#ifdef __ANDROID__
+    up_java("mangakaStore", NULL, out, n);
+#else
+    const char *t = getenv("MANGADRAW_STORE");
+    struct stat sb;
+    if (!t) snprintf(out, (size_t)n, "old");
+    else if (stat(t, &sb) == 0) snprintf(out, (size_t)n, "%s", t);
+#endif
+}
+static void store_ask(void)
+{
+#ifdef __ANDROID__
+    up_java("mangakaStoreAsk", NULL, NULL, 0);
+#else
+    if (getenv("MANGADRAW_STORE")) mkdir(getenv("MANGADRAW_STORE"), 0755);
+#endif
+}
+static int tree_copy(const char *from, const char *to)
+{
+    struct stat sb;
+    if (stat(from, &sb) != 0) return 0;
+    if (S_ISDIR(sb.st_mode)) {
+        DIR *d = opendir(from);
+        struct dirent *e;
+        int ok = 1;
+        if (!d) return 0;
+        mkdir(to, 0755);
+        while (ok && (e = readdir(d))) {
+            char a[900], b[900];
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            snprintf(a, sizeof(a), "%s/%s", from, e->d_name);
+            snprintf(b, sizeof(b), "%s/%s", to, e->d_name);
+            ok = tree_copy(a, b);
+        }
+        closedir(d);
+        return ok;
+    }
+    FILE *in = fopen(from, "rb"), *out = in ? fopen(to, "wb") : NULL;
+    static char buf[65536];
+    size_t n;
+    int ok = out != NULL;
+    while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0) ok = fwrite(buf, 1, n, out) == n;
+    if (in) fclose(in);
+    if (out && fclose(out) != 0) ok = 0;
+    return ok;
+}
+static void tree_remove(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char a[900];
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(a, sizeof(a), "%s/%s", path, e->d_name);
+        tree_remove(a);
+    }
+    if (d) closedir(d);
+    remove(path);
+}
+/* from goes to to, which is not there yet; 0 if it could not (then from is as it was, and to is not there) */
+static int tree_move(const char *from, const char *to)
+{
+    if (rename(from, to) == 0) return 1;
+    if (!tree_copy(from, to)) { tree_remove(to); return 0; }
+    tree_remove(from);
+    struct stat sb;
+    if (stat(from, &sb) == 0) { /* it could not be taken away: under another name it is not read as a book again */
+        char aside[900];
+        const char *sl = strrchr(from, '/');
+        snprintf(aside, sizeof(aside), "%.*s/moved_%s", sl ? (int)(sl - from) : 0, from, sl ? sl + 1 : from);
+        rename(from, aside);
+    }
+    return 1;
+}
+/* the books are kept in dir from now on; what the own folder holds moves there */
+static void store_take(const char *dir)
+{
+    static const char *one[] = { "brushes.bin", "mixer.bin", "pageview.txt", "tablet.txt" };
+    char own[512], a[900], b[900];
+    int *ids = NULL, *have = NULL, n, nh, next = 1, moved = 0;
+    struct stat sb;
+    snprintf(own, sizeof(own), "%s", data_dir);
+    if (!strcmp(own, dir)) { st_state = 2; return; }
+    mkdir(dir, 0755);
+    n = scan_ids(own, "book_", "", &ids);
+    nh = scan_ids(dir, "book_", "", &have);
+    for (int i = 0; i < nh; i++) if (have[i] >= next) next = have[i] + 1;
+    for (int i = 0; i < n; i++) {
+        int id = ids[i];
+        snprintf(a, sizeof(a), "%s/book_%04d", own, ids[i]);
+        snprintf(b, sizeof(b), "%s/book_%04d", dir, id);
+        if (stat(b, &sb) == 0) { id = next; snprintf(b, sizeof(b), "%s/book_%04d", dir, id); }
+        if (id >= next) next = id + 1;
+        moved += tree_move(a, b);
+    }
+    for (int i = 0; i < 4; i++) {
+        snprintf(a, sizeof(a), "%s/%s", own, one[i]);
+        snprintf(b, sizeof(b), "%s/%s", dir, one[i]);
+        if (stat(a, &sb) == 0 && stat(b, &sb) != 0) tree_move(a, b);
+    }
+    free(ids);
+    free(have);
+    snprintf(data_dir, sizeof(data_dir), "%s", dir);
+    st_state = 2;
+    printf("books: now in %s, %d of %d moved there\n", dir, moved, n);
+}
+/* at the start: are the books in the folder that stays already? */
+static void store_begin(void)
+{
+    char dir[512];
+    snprintf(work_dir, sizeof(work_dir), "%s", data_dir);
+    store_now(dir, sizeof(dir));
+    if (!strcmp(dir, "old")) { st_state = 3; work_dir[0] = 0; }
+    else if (dir[0]) store_take(dir);
+}
+static void library_scan(void);
+/* in the list of books: ask once; after that, look whether it was allowed */
+static int store_tick(void)
+{
+    static Uint32 next;
+    Uint32 now = SDL_GetTicks();
+    char dir[512];
+    if (st_state >= 2 || up_open || !SDL_TICKS_PASSED(now, next)) return 0;
+    next = now + 1000;
+    if (st_state == 0) {
+        if (now < 1500 || ex_open || ab_open || moving || busy_msg[0] || export_msg[0]) return 0;
+        up_open = 4;
+        up_row = 0;
+        return 1;
+    }
+    store_now(dir, sizeof(dir));
+    if (!dir[0] || ex_open || moving) return 0;
+    store_take(dir);
+    library_scan();
+    page_view_load();
+    own_loaded = 0;
+    snprintf(export_msg, sizeof(export_msg), "Done\nYour books are in Documents/Mangaka now");
+    return 1;
+}
+
+static int up_rows(void) { return up_open == 1 || up_open == 4 ? 2 : 1; }
 static int up_h(void) { return 84 + 48 + up_rows() * UP_STEP + 14; }
 
 static void up_draw(void)
@@ -11557,6 +11766,11 @@ static void up_draw(void)
         snprintf(line, sizeof(line), "Version %s is out", up_new[0] == 'v' ? up_new + 1 : up_new);
         text(font_big, line, px + 30, py + 20, 0, white);
         text(font_small, "This one is " APP_VERSION ". Your books stay as they are.", px + 30, py + 82, 0, grey);
+    } else if (up_open == 4) {
+        text(font_big, "Keep your books safe", px + 30, py + 20, 0, white);
+        text(font_small, "In Documents/Mangaka they stay if the app is removed.", px + 30, py + 82, 0, grey);
+        row[0] = "ALLOW IT IN THE SETTINGS";
+        row[1] = "NOT NOW";
     } else if (up_open == 2) {
         text(font_big, "Fetching it", px + 30, py + 20, 0, white);
         rbox(px + 30, py + 92, pw - 60, 14, 7, 0x2b, 0x2b, 0x2b);
@@ -11568,19 +11782,25 @@ static void up_draw(void)
         row[0] = "CLOSE";
     }
     for (int i = 0; i < up_rows(); i++) {
-        int ry = py + 78 + 48 + i * UP_STEP, on = (i == up_row || up_open != 1);
+        int ry = py + 78 + 48 + i * UP_STEP, on = (i == up_row || up_rows() == 1);
         if (on) rbox(px + 21, ry - 3, pw - 42, UP_STEP - 2, 13, 255, 170, 0);
         if (on) rbox(px + 24, ry, pw - 48, UP_STEP - 8, 10, 235, 235, 235);
         else rbox(px + 24, ry, pw - 48, UP_STEP - 8, 10, 0x2b, 0x2b, 0x2b);
         text(font_small, row[i], px + 44, ry + 9, 0, on ? dark : white);
     }
-    if (!bar_w) guide(up_open == 1 ? "*Up / down* choose    *A* does it    *B* later" : up_open == 2 ? "*A* stops" : "*A* closes", W / 2, H - 46, W - 40, grey);
+    if (!bar_w) guide(up_rows() == 2 ? "*Up / down* choose    *A* does it    *B* later" : up_open == 2 ? "*A* stops" : "*A* closes", W / 2, H - 46, W - 40, grey);
 }
 
 /* the answer of the row chosen */
 static void up_do(void)
 {
     ui_dirty = 1;
+    if (up_open == 4) { /* where the books are kept: to the settings, or asked again the next time */
+        st_state = up_row == 0 ? 1 : 2;
+        if (up_row == 0) store_ask();
+        up_open = 0;
+        return;
+    }
     if (up_open == 1 && up_row == 0) { /* fetch it */
         up_open = 2;
         up_pct = 0;
@@ -11597,7 +11817,7 @@ static void up_button(int b)
     ui_dirty = 1;
     if (b == SDL_CONTROLLER_BUTTON_A) up_do();
     else if (b == SDL_CONTROLLER_BUTTON_B) { up_row = 1; up_do(); }
-    else if (up_open == 1 && (b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) up_row = !up_row;
+    else if (up_rows() == 2 && (b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) up_row = !up_row;
 }
 
 /* a tap on a row is its answer */
@@ -11871,9 +12091,9 @@ static void restore_begin(void)
 {
     char dir[600], path[700];
     const char *test = getenv("MANGADRAW_RESTORE"); /* (to try it out: the zip to read) */
-    snprintf(dir, sizeof(dir), "%s/import", data_dir);
+    snprintf(dir, sizeof(dir), "%s/import", work());
     snprintf(path, sizeof(path), "%s/restore.zip", dir);
-    mkdir(data_dir, 0755);
+    mkdir(work(), 0755);
     mkdir(dir, 0755);
     if (test) {
         FILE *a = fopen(test, "rb"), *b = a ? fopen(path, "wb") : NULL;
@@ -11915,7 +12135,7 @@ static int rs_tick(void)
     up_java("mangakaPickState", NULL, st, sizeof(st));
     if (!strcmp(st, "ready")) {
         rs_wait = 0;
-        snprintf(path, sizeof(path), "%s/import/restore.zip", data_dir);
+        snprintf(path, sizeof(path), "%s/import/restore.zip", work());
         restore_from(path, "the backup");
         return 1;
     }
@@ -13020,7 +13240,9 @@ static const char HELP_PANELS[] =
     "-Add an oval frame or a frame with round corners, and size it with its handles.\n"
     "-Add a floating panel or a floating oval: a shape of its own with the same border, filled, lying on top of the tape and covering what is below.\n"
     "-A floating panel has a handle at each corner: put each where you want it. Drag inside it to move it.\n"
-    "-Start again with the margins only.\n"
+    "-Choose a floating one and switch it between filled and transparent: transparent is the border alone, the drawing shows through.\n"
+    "-Add a free panel: tape of a free shape, with four corners to put where you want. Like the strips it covers the drawing, and where it touches tape or another free panel they become one shape with one border.\n"
+    "-Start again: only the tape along the four edges is left.\n"
     "#Good to know\n"
     "-Put the panels layer above the ink it should cover, and below bubbles that may stick out of a panel.\n";
 
@@ -13610,7 +13832,7 @@ static SDL_Rect lp_rect(int row)
 }
 
 static void tone_swatch(int t, int x, int y, int n, uint32_t color);
-static int obj_nset(int type) { return type == OT_PANELS ? 10 : type == OT_BUBBLE ? 9 : type == OT_TEXT ? 8 : type == OT_SOUND ? 8 : type == OT_EFFECT ? 6 : type == OT_GUIDE ? 5 : type == OT_3D ? 14 : type == OT_INK ? 1 : 0; }
+static int obj_nset(int type) { return type == OT_PANELS ? 12 : type == OT_BUBBLE ? 9 : type == OT_TEXT ? 8 : type == OT_SOUND ? 8 : type == OT_EFFECT ? 6 : type == OT_GUIDE ? 5 : type == OT_3D ? 14 : type == OT_INK ? 1 : 0; }
 
 /* small pictures for keys, drawn with the graphics chip: on the tablet's bar and in the layers panel */
 enum { GL_UP, GL_DOWN, GL_LEFT, GL_RIGHT, GL_TICK, GL_CROSS, GL_PENCIL, GL_ORDER, GL_EXPORT, GL_SLIDERS, GL_EYE, GL_OPACITY, GL_RAISE, GL_LOWER, GL_MERGE, GL_WIDER, GL_NARROWER, GL_VTOP, GL_VFRONT, GL_VLEFT, GL_CAMERA, GL_SCALE, GL_DISTORT, GL_BRUSH, GL_MESH, GL_FLIPH, GL_FLIPV, GL_ASBOOK, GL_BYPAGE };
@@ -13809,6 +14031,11 @@ static SDL_Rect lp_brect(int k)
         int i = k - LP_ADD - 2;
         int last = k == LP_ADD + nset - 1; /* the last one, alone in a row of its own, is wide */
         SDL_Rect q = { LP_RX + (last ? 0 : i % 2) * 190, LP_Y + 274 + (2 + (last ? i + 1 : i) / 2) * 42, last ? LP_RW : 182, 36 };
+        return q;
+    }
+    if (lay_type[lay_order[lp_row_z(lpanel_sel)]] == OT_PANELS) { /* the panels as well, all of them: two columns, the last one wide below */
+        int i = k - LP_ADD, last = i == nset - 1;
+        SDL_Rect q = { LP_RX + (last ? 0 : i % 2) * 190, LP_Y + 274 + (last ? (nset / 2) : i / 2) * 44, last ? LP_RW : 182, 38 };
         return q;
     }
     int step = nset <= 5 ? 58 : nset <= 6 ? 54 : nset <= 8 ? 42 : 38;
@@ -14246,7 +14473,7 @@ static int obj_hit(float sx, float sy)
         for (int pass = 0; pass < 2; pass++)
             for (int f = o->nfr - 1; f >= 0; f--) {
                 if ((pass == 0) != (f == pan_sel)) continue;
-                if (o->fr[f].n == FLOAT_BOX) { /* its four corners */
+                if (IS_FLOAT(o->fr[f].n) && !FLOAT_ROUND(o->fr[f].n)) { /* its four corners */
                     for (int i = 0; i < 4; i++)
                         if (near_px(o->fr[f].xy[8 + 2 * i], o->fr[f].xy[9 + 2 * i], sx, sy)) return 100 + f * 8 + float_hv[i];
                     continue;
@@ -14405,7 +14632,7 @@ static int panels_add_float(Obj *o, int kind)
     memset(&o->fr[o->nfr], 0, sizeof(o->fr[0]));
     o->fr[o->nfr].n = kind;
     t[4] = 1;
-    if (kind == FLOAT_OVAL) { t[0] = cx; t[1] = cy; t[2] = m * 1.2f; t[3] = m * 0.9f; }
+    if (FLOAT_ROUND(kind)) { t[0] = cx; t[1] = cy; t[2] = m * 1.2f; t[3] = m * 0.9f; }
     else {
         const float c[8] = { cx - m * 1.3f, cy - m, cx + m * 1.3f, cy - m, cx + m * 1.3f, cy + m, cx - m * 1.3f, cy + m };
         memcpy(t + 8, c, sizeof(c));
@@ -14528,7 +14755,7 @@ static void obj_pen(void)
         int f = (og - 100) / 8, v = (og - 100) % 8;
         float *t = o->fr[f].xy;
         const float *t0 = og_o0.fr[f].xy;
-        if (o->fr[f].n == FLOAT_BOX) { /* all of it, or one corner to where the pen is */
+        if (IS_FLOAT(o->fr[f].n) && !FLOAT_ROUND(o->fr[f].n)) { /* all of it, or one corner to where the pen is */
             for (int i = 0; i < 4; i++) {
                 if (v == 2) { t[8 + 2 * i] = t0[8 + 2 * i] + dx; t[9 + 2 * i] = t0[9 + 2 * i] + dy; }
                 else if (v == float_hv[i]) { t[8 + 2 * i] = px; t[9 + 2 * i] = py; }
@@ -14652,7 +14879,7 @@ static void obj_overlay(void)
                           (int)lroundf(ps_x(q[2 * j], q[2 * j + 1])), (int)lroundf(ps_y(q[2 * j], q[2 * j + 1])));
                 }
                 for (int i = 0; i < 4; i++) {
-                    if (o->fr[f].n == FLOAT_BOX) { hx = t[8 + 2 * i]; hy = t[9 + 2 * i]; }
+                    if (!FLOAT_ROUND(o->fr[f].n)) { hx = t[8 + 2 * i]; hy = t[9 + 2 * i]; }
                     else if (i > 1 || !ring_handle(TAPE_ROUND, t, i ? 5 : 3, &hx, &hy)) continue;
                     int x = (int)lroundf(ps_x(hx, hy)), y = (int)lroundf(ps_y(hx, hy));
                     if (f == pan_sel) handle_at(x, y, 23, 15, 0, 255, 140, 0);
@@ -14889,26 +15116,33 @@ static void obj_setting(int id, int k, int act, char *buf, size_t n)
     switch (type) {
     case OT_PANELS:
         if (pan_sel >= o->nfr) pan_sel = -1;
-        if (k == 0) { if (act) o->line = cyc(o->line, lines_p, 5); snprintf(buf, n, "OUTLINE   %g mm", o->line); }
-        if (k == 1) { if (act) o->style = (o->style + 1) % 3; snprintf(buf, n, "LINE STYLE   %s", pstyle[o->style % 3]); }
+        if (k == 0) { if (act) o->line = cyc(o->line, lines_p, 5); snprintf(buf, n, "LINE %g mm", o->line); }
+        if (k == 1) { if (act) o->style = (o->style + 1) % 3; snprintf(buf, n, "STYLE %s", pstyle[o->style % 3]); }
         if (k == 2) { /* the width of the chosen strip, and of the strips laid from now on */
             int fl = pan_sel >= 0 && IS_FLOAT(o->fr[pan_sel].n); /* a panel that floats has no width: the button is for new tape */
             float *w = pan_sel >= 0 && !fl ? &o->fr[pan_sel].xy[4] : &o->size;
             if (act) { *w = cyc(*w, gut, 9); o->size = *w; }
-            snprintf(buf, n, "%s   %g mm", pan_sel >= 0 && !fl ? "WIDTH OF THIS TAPE" : "WIDTH OF NEW TAPE", (double)*w);
+            snprintf(buf, n, "%s %g mm", "TAPE", (double)*w);
         }
         if (k == 3) {
             if (act) panels_remove(o, pan_sel);
-            snprintf(buf, n, pan_sel < 0 ? "(tap a tape to choose it)" : IS_FLOAT(o->fr[pan_sel].n) ? "REMOVE THIS PANEL" : "REMOVE THIS TAPE");
+            snprintf(buf, n, pan_sel < 0 ? "(REMOVE)" : "REMOVE");
         }
         if (k == 4) {
             if (act) { panels_default(o); pan_sel = -1; }
-            snprintf(buf, n, "START AGAIN: MARGINS ONLY");
+            snprintf(buf, n, "START AGAIN");
         }
         if (k == 5) { if (act) panels_add_ring(o, TAPE_ROUND); snprintf(buf, n, "+ OVAL FRAME"); }
-        if (k == 6) { if (act) panels_add_ring(o, TAPE_ROUNDED); snprintf(buf, n, "+ ROUND-CORNER FRAME"); }
-        if (k == 7) { if (act) panels_add_float(o, FLOAT_BOX); snprintf(buf, n, "+ FLOATING PANEL"); }
-        if (k == 8) { if (act) panels_add_float(o, FLOAT_OVAL); snprintf(buf, n, "+ FLOATING OVAL"); }
+        if (k == 6) { if (act) panels_add_ring(o, TAPE_ROUNDED); snprintf(buf, n, "+ ROUNDED"); }
+        if (k == 7) { if (act) panels_add_float(o, FLOAT_BOX); snprintf(buf, n, "+ FLOAT BOX"); }
+        if (k == 8) { if (act) panels_add_float(o, FLOAT_OVAL); snprintf(buf, n, "+ FLOAT OVAL"); }
+        if (k == 9) { /* the chosen floating one: filled, or only its outline */
+            int *kn = pan_sel >= 0 && IS_FLOAT(o->fr[pan_sel].n) && o->fr[pan_sel].n != FREE_BOX ? &o->fr[pan_sel].n : NULL;
+            if (act && kn) *kn = *kn == FLOAT_BOX ? FLOAT_BOX_CLEAR : *kn == FLOAT_BOX_CLEAR ? FLOAT_BOX : *kn == FLOAT_OVAL ? FLOAT_OVAL_CLEAR : FLOAT_OVAL;
+            if (kn) snprintf(buf, n, "%s", FLOAT_CLEAR(*kn) ? "TRANSPARENT" : "FILLED");
+            else snprintf(buf, n, "(FILLED)");
+        }
+        if (k == 10) { if (act) panels_add_float(o, FREE_BOX); snprintf(buf, n, "+ FREE PANEL"); }
         break;
     case OT_BUBBLE:
         if (k == 0) { if (act) o->style = (o->style + 1) % 4; snprintf(buf, n, "SHAPE   %s", shape[o->style & 3]); }
@@ -15164,11 +15398,16 @@ static void lpanel_button(int b)
     lp_clear = 0;
     switch (b) {
     case SDL_CONTROLLER_BUTTON_DPAD_UP:
-        if (lp_focus) { if (lp_item > 0) lp_item -= (lp_item < LP_ADD && lp_item >= 2) ? 2 : 1; }
+        if (lp_focus && lay_type[id] == OT_PANELS && lp_item >= LP_ADD) { /* the panels' two columns */
+            int i = lp_item - LP_ADD;
+            lp_item = lp_item == nitem - 1 ? nitem - 2 : i >= 2 ? lp_item - 2 : LP_ADD - 2 + i;
+        } else if (lp_focus) { if (lp_item > 0) lp_item -= (lp_item < LP_ADD && lp_item >= 2) ? 2 : 1; }
         else if (lpanel_sel > 0) lpanel_sel--;
         break;
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
-        if (lp_focus) {
+        if (lp_focus && lay_type[id] == OT_PANELS && lp_item >= LP_ADD) {
+            if (lp_item < nitem - 1) lp_item = lp_item + 2 < nitem - 1 ? lp_item + 2 : nitem - 1;
+        } else if (lp_focus) {
             int next = lp_item < LP_ADD ? lp_item + 2 : lp_item + 1; /* the "add" buttons stand two in a row */
             if (lp_item < LP_ADD && next > LP_ADD) next = LP_ADD;
             if (next < nitem) lp_item = next;
@@ -15176,10 +15415,12 @@ static void lpanel_button(int b)
         break;
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
         if (!lp_focus) { lp_focus = 1; lp_item = nitem > LP_ADD ? LP_ADD : 0; }
+        else if (lay_type[id] == OT_PANELS && lp_item >= LP_ADD) { if ((lp_item - LP_ADD) % 2 == 0 && lp_item + 1 < nitem - 1) lp_item++; }
         else if (lp_item < LP_ADD - 1 && lp_item % 2 == 0) lp_item++;
         break;
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
-        if (lp_focus && lp_item < LP_ADD && lp_item % 2 == 1) lp_item--;
+        if (lp_focus && lay_type[id] == OT_PANELS && lp_item >= LP_ADD && lp_item < nitem - 1 && (lp_item - LP_ADD) % 2 == 1) lp_item--;
+        else if (lp_focus && lp_item < LP_ADD && lp_item % 2 == 1) lp_item--;
         else lp_focus = 0;
         break;
     case SDL_CONTROLLER_BUTTON_A:
@@ -15254,7 +15495,7 @@ static void lpanel_draw(void)
         rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
         if (k < LP_ADD) snprintf(buf, sizeof(buf), "+ %s", obj_type_name[k]);
         else obj_setting(sel_id, k - LP_ADD, 0, buf, sizeof(buf));
-        text(font_small, buf, q.x + 16, q.y + q.h / 2 - 14, 0, lp_clear && k == LP_ADD + (lp_clear > 1 ? lp_clear - 1 : 0) ? (SDL_Color){ 255, 120, 120, 255 } : can ? white : grey);
+        text(font_small, buf, q.x + (q.w < 200 && k >= LP_ADD ? 10 : 16), q.y + q.h / 2 - 14, 0, lp_clear && k == LP_ADD + (lp_clear > 1 ? lp_clear - 1 : 0) ? (SDL_Color){ 255, 120, 120, 255 } : can ? white : grey);
         if (IS_TEXT(lay_type[sel_id]) && (k == LP_ADD + 1 || k == LP_ADD + 2)) { /* what the fill / the outline is now */
             const Obj *o = &lay_obj[sel_id];
             uint32_t c = k == LP_ADD + 1 ? o->color : o->ocolor;
@@ -17039,7 +17280,8 @@ static void script_step(void)
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_PANELS) {
             ohist_push(lay_active);
             if (getenv("MANGADRAW_FLOAT")) { /* (to try them out: the two panels that float instead, the box with one corner pulled) */
-                panels_add_float(&lay_obj[lay_active], c == 'e' ? FLOAT_BOX : FLOAT_OVAL);
+                int two = atoi(getenv("MANGADRAW_FLOAT")) == 2; /* 2: a free panel and an oval with nothing in it */
+                panels_add_float(&lay_obj[lay_active], c == 'e' ? (two ? FREE_BOX : FLOAT_BOX) : two ? FLOAT_OVAL_CLEAR : FLOAT_OVAL);
                 float *t = lay_obj[lay_active].fr[pan_sel].xy;
                 if (c == 'e') { for (int i = 0; i < 4; i++) { t[8 + 2 * i] -= 30; t[9 + 2 * i] -= 50; } t[12] += 25; t[13] += 30; }
                 else { t[0] += 35; t[1] += 60; }
@@ -17471,7 +17713,11 @@ int main(int argc, char **argv)
     {
         const char *ext = SDL_AndroidGetExternalStoragePath(); /* the program's own folder, which a computer can read too */
         if (ext) snprintf(data_dir, sizeof(data_dir), "%s/MangaDraw", ext);
+        mkdir(data_dir, 0755);
+        store_begin();
     }
+#else
+    if (getenv("MANGADRAW_STORE")) { mkdir(data_dir, 0755); store_begin(); }
 #endif
     if (tab && sscanf(tab, "%dx%d", &tw, &th) == 2 && tw > 0 && th > 0) { tablet = 1; W = tw; H = th; }
     else if (SDL_GetCurrentDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0 && !script) { W = dm.w; H = dm.h; }
@@ -17658,6 +17904,7 @@ int main(int argc, char **argv)
         if (mode == MODE_LINK && link_tick()) ui_dirty = 1;
         if (mode == MODE_LIBRARY && up_tick()) ui_dirty = 1;
         if (mode == MODE_LIBRARY && rs_tick()) ui_dirty = 1;
+        if (mode == MODE_LIBRARY && store_tick()) ui_dirty = 1;
         {   /* keep reading the pen so nothing piles up; on the title screen it moves a pointer */
             static float px, py;
             static int pr;

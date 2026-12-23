@@ -240,6 +240,42 @@ pick = """
         }).start();
     }
 """
+# and the folder that stays when the program is removed: Documents/Mangaka, where the books are kept once the user has
+# allowed the program all files (from Android 11 on; before that the books stay in the program's own folder)
+store = """
+    /** the folder of the books if the program may use it; "" not allowed yet; "old" this Android has no such thing */
+    public static String mangakaStore() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 30) return "old";
+            if (!android.os.Environment.isExternalStorageManager()) return "";
+            java.io.File d = new java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOCUMENTS), "Mangaka");
+            d.mkdirs();
+            return d.isDirectory() ? d.getAbsolutePath() : "";
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    public static void mangakaStoreAsk() {
+        final Activity act = mSingleton;
+        if (act == null || android.os.Build.VERSION.SDK_INT < 30) return;
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    act.startActivity(new Intent("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+                                                 android.net.Uri.parse("package:" + act.getPackageName())));
+                } catch (Exception e) {
+                    try {
+                        act.startActivity(new Intent("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"));
+                    } catch (Exception e2) {
+                        /* no such settings: the books stay where they are */
+                    }
+                }
+            }
+        });
+    }
+"""
 if s.count(head) != 1:
     sys.exit('SDLActivity.java is not as expected: the share lines were not added')
-open(path, 'w').write(s.replace(head, share + update + pick))
+open(path, 'w').write(s.replace(head, share + update + pick + store))
