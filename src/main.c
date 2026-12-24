@@ -403,6 +403,8 @@ static const char *paper_name[PAPER_FMTS] = { "A5", "B5", "A4", "B4", "A3", "SQU
 static const float paper_mm[PAPER_FMTS][2] = { { 148, 210 }, { 182, 257 }, { 210, 297 }, { 257, 364 }, { 297, 420 }, { 210, 210 } };
 static Paper book_paper = { 2, 0 }; /* of the open book */
 static Paper page_paper = { -1, 0 }; /* of the page that is loaded, where it has a paper of its own; fmt -1: the book's */
+static uint32_t page_color = 0xffffff; /* the colour of the paper of the page that is loaded (0xRRGGBB) */
+#define PAPER_COLOR_REC 0xC0000000u /* a REC_PAPER record whose first number has these bits set holds that colour, not a format */
 
 static void paper_apply(const Paper *c)
 {
@@ -458,6 +460,7 @@ static void page_load(int book, int page)
     strokes_clear();
     layers_default();
     page_paper.fmt = -1; /* the book's paper, unless the file says otherwise */
+    page_color = 0xffffff;
     paper_apply(&page_paper);
     page_len = 0;
     page_legacy = 0;
@@ -516,6 +519,7 @@ static void page_load(int book, int page)
                 if (fread(v, 8, cnt, f) != cnt || fread(&act, 4, 1, f) != 1) break;
                 layers_default();
                 page_paper.fmt = -1; /* a paper of the page's own follows this record, if it has one */
+                page_color = 0xffffff; /* and its colour */
                 paper_apply(&page_paper);
                 lay_n = 0;
                 for (uint32_t i = 0; i < cnt; i++)
@@ -601,6 +605,7 @@ static void page_load(int book, int page)
                 uint32_t v[2];
                 if (fread(v, 4, 2, f) != 2) break;
                 if (v[0] < PAPER_FMTS) { page_paper = (Paper){ (int)v[0], v[1] != 0 }; paper_apply(&page_paper); }
+                else if ((v[0] & 0xff000000u) == PAPER_COLOR_REC) page_color = v[0] & 0xffffff; /* (a version that does not know it passes it over) */
                 good = ftell(f);
                 continue;
             }
@@ -799,6 +804,11 @@ static long layers_write(FILE *f)
         fwrite(ph, 4, 3, f);
         len += 12;
     }
+    if (page_color != 0xffffff) { /* the paper's colour */
+        uint32_t ph[3] = { REC_PAPER, PAPER_COLOR_REC | page_color, 0 };
+        fwrite(ph, 4, 3, f);
+        len += 12;
+    }
     for (int z = 0; z < lay_n; z++) /* and the objects */
         if (lay_type[lay_order[z]]) len += obj_write(f, lay_order[z]);
     return len;
@@ -806,7 +816,7 @@ static long layers_write(FILE *f)
 
 static int layers_are_default(void)
 {
-    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_op[0] == 100 && lay_active == 0 && !lay_name[0][0] && page_paper.fmt < 0;
+    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_op[0] == 100 && lay_active == 0 && !lay_name[0][0] && page_paper.fmt < 0 && page_color == 0xffffff;
 }
 
 /* the layers changed: remember that in the page file */
@@ -1684,7 +1694,7 @@ static inline int tone_cov(int c, int x, int y, const Seg *g, View v)
     return (int)((float)c * t + 0.5f);
 }
 
-#define PAPER 0xffffffffu
+#define PAPER (0xff000000u | page_color)
 #define DESK 0xff4a4a4au
 
 /* how much of a pixel of the picture lies on the page, 0..255, in a view that is turned */
@@ -3546,7 +3556,7 @@ static void panels_segs(const Obj *o)
     if (o->style == 1) { passes = 4; grow[0] = 3 * w; grow[1] = 2 * w; grow[2] = w; }
     for (int k = 0; k < passes; k++) {
         int sid = ++osid;
-        uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : 0xffffff; /* the last one is the white tape itself */
+        uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : page_color; /* the last one is the tape itself, of the paper's colour */
         for (int f = 0; f < o->nfr; f++) {
             float p[8];
             if (o->fr[f].n == TAPE_ROUND || o->fr[f].n == TAPE_ROUNDED) {
@@ -3566,7 +3576,7 @@ static void panels_segs(const Obj *o)
         if (!IS_FLOAT(o->fr[f].n) || o->fr[f].n == FREE_BOX) continue;
         for (int k = 0; k < passes - clear; k++) { /* one with nothing in it: no white at the end, and all of it cut open */
             float q[RING_PTS * 2], c[2 + RING_PTS * 2];
-            uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : 0xffffff;
+            uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : page_color;
             int first = nsegs, first_st = nstrokes;
             oseg_poly(q, float_poly(o->fr[f].n, o->fr[f].xy, grow[k], q), color, ++osid);
             if (clear) {
@@ -5442,13 +5452,13 @@ static void render_band(int b)
     fill_rect(job_buf, 0, y0, CW, y1, 0xff4a4a4a, y0, y1);                                  /* desk */
     fill_rect(job_buf, pg_x0 + 4, pg_y0 + 4, pg_x1 + 4, pg_y1 + 4, 0xff3a3a3a, y0, y1);    /* shadow */
     fill_rect(job_buf, pg_x0 - 1, pg_y0 - 1, pg_x1 + 1, pg_y1 + 1, 0xff202020, y0, y1);    /* edge */
-    fill_rect(job_buf, pg_x0, pg_y0, pg_x1, pg_y1, 0xffffffff, y0, y1);                    /* paper */
+    fill_rect(job_buf, pg_x0, pg_y0, pg_x1, pg_y1, PAPER, y0, y1);                         /* paper */
 
     int cx0 = pg_x0 < 0 ? 0 : pg_x0, cx1 = pg_x1 > CW ? CW : pg_x1;
     int cy0 = pg_y0 > y0 ? pg_y0 : y0, cy1 = pg_y1 < y1 ? pg_y1 : y1;
     int turned = job_rv.rot != 0;
     if (turned) { /* the page is turned: all of the band is paper for now, and is cut to the page at the end */
-        fill_rect(job_buf, 0, y0, CW, y1, 0xffffffff, y0, y1);
+        fill_rect(job_buf, 0, y0, CW, y1, PAPER, y0, y1);
         cx0 = 0; cx1 = CW; cy0 = y0; cy1 = y1;
     }
     uint8_t cov[BAND_H * MAX_CW];
@@ -6281,6 +6291,8 @@ static int erase_whole;  /* how the eraser works: 0 = it rubs, 1 = it takes whol
 static const float pen_sizes[] = { 0.1f, 0.3f, 0.5f, 0.7f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f };
 #define PEN_SIZES ((int)(sizeof(pen_sizes) / sizeof(pen_sizes[0])))
 static int pen_size_i = 4;
+static int erase_size_i = 6; /* how wide the eraser is: its own place in the list of widths, so the pen keeps its own */
+#define ERASE_R_MM (0.5f * pen_sizes[erase_size_i]) /* its radius on the paper at full pressure */
 /* opacity steps: 1 = solid; lower lets what is underneath show through, and separate lines build up */
 static const float pen_opacities[] = { 0.10f, 0.25f, 0.50f, 0.75f, 1.00f };
 #define PEN_OPACITIES ((int)(sizeof(pen_opacities) / sizeof(pen_opacities[0])))
@@ -6342,7 +6354,7 @@ static uint32_t pen_color = 0x000000;
    panel of its own, with colours only. */
 static uint32_t sec_color = 0xffffff;
 static int sec_none = 1;
-static int panel_sec;            /* the panel is open for the second colour */
+static int panel_sec;            /* the panel is open for the second colour (1), or for the colour of the paper (2) */
 static SDL_Rect sec_hud;         /* where its icon was drawn at the top of the drawing; no width: not there */
 /* the icons at the top of the drawing, where they were drawn: tool, brush, pen size, opacity, colour, layer; no width: not there.
    The pen taps them: each goes on to the next of its kind, round and round; the colour waits for a colour to be picked */
@@ -6524,7 +6536,7 @@ static int bd_on; /* the designer of one's own brushes is shown beside the panel
 static int panel_left(void)
 {
     int pw = PAL_COLS * SW_STEP - (SW_STEP - SW);
-    return (mixer_on || bd_on) && !panel_obj && !panel_sec ? (W - (pw + 34 + MIX_N)) / 2 : (W - pw) / 2;
+    return (((mixer_on || bd_on) && !panel_obj && !panel_sec) || panel_sec == 2) ? (W - (pw + 34 + MIX_N)) / 2 : (W - pw) / 2;
 }
 #define PANEL_H ((PANEL_ROWS + 3) * SW_STEP - (SW_STEP - SW) + 36)
 
@@ -6561,7 +6573,7 @@ static void own_save(void)
     fwrite(h, 4, 1 + OWN_N, f);
     fclose(f);
 }
-static int side_on(void) { return (mixer_on || bd_on) && !panel_obj && !panel_sec; } /* something is shown beside the panel */
+static int side_on(void) { return ((mixer_on || bd_on) && !panel_obj && !panel_sec) || panel_sec == 2; } /* something is shown beside the panel */
 
 static SDL_Rect swatch_rect(int i)
 {
@@ -6570,6 +6582,7 @@ static SDL_Rect swatch_rect(int i)
     int row = i >= PANEL_OWN ? 1 : i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 3 + i / PAL_COLS : 2 + i / PAL_COLS;
     int col = i >= PANEL_OWN ? i - PANEL_OWN : i >= PANEL_BRUSH ? i - PANEL_BRUSH : i % PAL_COLS;
     int gap = i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 36 : 14;
+    if (panel_sec == 2 && i < PAL_N) { row -= 2; gap = 0; } /* for the paper there are only colours: they stand at the top */
     SDL_Rect q = { panel_left() + col * SW_STEP, (H - PANEL_H) / 2 + row * SW_STEP + gap, SW, SW };
     return q;
 }
@@ -6577,6 +6590,7 @@ static SDL_Rect swatch_rect(int i)
 static SDL_Rect custom_rect(int j)
 {
     SDL_Rect q = { panel_left() + j * SW_STEP, (H - PANEL_H) / 2 + (2 + PAL_ROWS) * SW_STEP + 25, SW, SW };
+    if (panel_sec == 2) q.y -= 2 * SW_STEP + 14;
     return q;
 }
 
@@ -6590,7 +6604,8 @@ static SDL_Rect mixer_rect(int k)
     if (k <= 4) { SDL_Rect q = { x + (k - 2) * 102, y + MIX_N + 14, 96, 46 }; return q; }
     if (k == 5) { SDL_Rect q = { x, y + MIX_N + 74, 96, 58 }; return q; }
     if (k == 6) { SDL_Rect q = { x + 102, y + MIX_N + 74, 198, 58 }; return q; }
-    if (k == 7) { SDL_Rect q = { x, y + MIX_N + 146, MIX_N, 46 }; return q; }
+    if (k == 7) { SDL_Rect q = { x, y + MIX_N + 146, 146, 46 }; return q; }
+    if (k == 9) { SDL_Rect q = { x + 154, y + MIX_N + 146, 146, 46 }; return q; } /* the pad <-> the colour wheel */
     SDL_Rect q = { x, y + MIX_N + 206, MIX_N, PANEL_H - MIX_N - 206 }; /* 8: the pen's colour once more, as a large surface */
     return q;
 }
@@ -6653,6 +6668,7 @@ static void ohist_push(int id);
 
 static uint32_t panel_color(void)
 {
+    if (panel_sec == 2) return page_color;
     if (panel_sec) return sec_none ? 0xff000000u : sec_color; /* none: no swatch is marked */
     if (!panel_obj) return pen_color;
     return panel_part == 1 ? lay_obj[panel_obj - 1].color : lay_obj[panel_obj - 1].ocolor;
@@ -6671,12 +6687,103 @@ static int panel_tone(void)
 static uint32_t pen_color_get(void) { return pen_color; }
 static void pen_color_set(uint32_t c) { pen_color = c; grad_color(c); }
 
+/*
+ * The colour wheel: a disc of all hues (round it) and how strong they are (from the middle outwards), and under it
+ * a slider from black to the full colour. The pen picks on both. It is shown where the mixer's pad is, for the pen's
+ * colour; and it is what sets the colour of the paper (the panel opened from the PAPER row of the layers panel).
+ */
+static int wheel_on;   /* the mixer shows the wheel in the place of its pad */
+static int wheel_down; /* the pen holds: 1 the disc, 2 the slider */
+static float wheel_h, wheel_s, wheel_v = 1;
+static int paper_changed; /* the paper's colour is not in the page file yet */
+static int rerender_pending;
+static uint32_t hsv_rgb(float h, float s, float v)
+{
+    float f = (h - floorf(h)) * 6.0f, c[3];
+    int i = (int)f;
+    float t = f - i, p = v * (1 - s), q = v * (1 - s * t), u = v * (1 - s * (1 - t));
+    switch (i % 6) {
+    case 0: c[0] = v; c[1] = u; c[2] = p; break;
+    case 1: c[0] = q; c[1] = v; c[2] = p; break;
+    case 2: c[0] = p; c[1] = v; c[2] = u; break;
+    case 3: c[0] = p; c[1] = q; c[2] = v; break;
+    case 4: c[0] = u; c[1] = p; c[2] = v; break;
+    default: c[0] = v; c[1] = p; c[2] = q; break;
+    }
+    return ((uint32_t)lroundf(c[0] * 255) << 16) | ((uint32_t)lroundf(c[1] * 255) << 8) | (uint32_t)lroundf(c[2] * 255);
+}
+static void rgb_hsv(uint32_t c, float *h, float *s, float *v)
+{
+    float r = ((c >> 16) & 0xff) / 255.0f, g = ((c >> 8) & 0xff) / 255.0f, b = (c & 0xff) / 255.0f;
+    float mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b), d = mx - mn;
+    *v = mx;
+    *s = mx > 0 ? d / mx : 0;
+    if (d <= 0) return; /* a grey: the hue stays where it was */
+    float hh = mx == r ? (g - b) / d : mx == g ? 2 + (b - r) / d : 4 + (r - g) / d;
+    hh /= 6;
+    *h = hh < 0 ? hh + 1 : hh;
+}
+static int wheel_shown(void) { return panel_open && (panel_sec == 2 || (!panel_obj && !panel_sec && mixer_on && wheel_on)); }
+static uint32_t wheel_get(void) { return panel_sec == 2 ? page_color : pen_color; }
+static void paper_set(uint32_t c)
+{
+    c &= 0xffffff;
+    if (c == page_color) return;
+    page_color = c;
+    paper_changed = 1;
+    rerender_pending = 1;
+    need_present = 1;
+}
+/* the paper's colour goes into the page file */
+static void paper_commit(void)
+{
+    if (!paper_changed) return;
+    paper_changed = 0;
+    layers_save();
+    printf("paper: colour %06x\n", page_color);
+}
+static void wheel_set(uint32_t c) { if (panel_sec == 2) paper_set(c); else pen_color_set(c); }
+/* the wheel shows the colour it is for, also when that was chosen elsewhere */
+static void wheel_sync(void) { if (hsv_rgb(wheel_h, wheel_s, wheel_v) != wheel_get()) rgb_hsv(wheel_get(), &wheel_h, &wheel_s, &wheel_v); }
+static SDL_Rect wheel_rect(int k) /* 0 the disc, 1 the slider */
+{
+    SDL_Rect q = mixer_rect(1);
+    if (k) { q.y += MIX_N + 14; q.h = 46; }
+    return q;
+}
+#define WHEEL_R (MIX_N * 0.5f - 6)
+static void wheel_pen(float x, float y)
+{
+    SDL_Rect d = wheel_rect(0), sl = wheel_rect(1);
+    wheel_sync();
+    if (wheel_down == 1) {
+        float dx = x - (d.x + d.w * 0.5f), dy = y - (d.y + d.h * 0.5f), r = sqrtf(dx * dx + dy * dy);
+        if (r > 4) { wheel_h = atan2f(dy, dx) / 6.2831853f; if (wheel_h < 0) wheel_h += 1; }
+        wheel_s = r >= WHEEL_R ? 1 : r < 4 ? 0 : r / WHEEL_R;
+        if (wheel_v < 0.05f) wheel_v = 1; /* from black, the disc would give black again: it lights up */
+    } else {
+        float v = (x - sl.x - 8) / (sl.w - 16);
+        wheel_v = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+    wheel_set(hsv_rgb(wheel_h, wheel_s, wheel_v));
+    need_present = 1;
+}
+
 static void panel_toggle(void)
 {
+    int paper = panel_sec == 2;
     stroke_finish();
     panel_open = !panel_open;
     mix_down = 0;
+    wheel_down = 0;
     panel_sec = 0;
+    if (paper) { /* the paper's colour is set: back to the layers panel it was opened from */
+        paper_commit();
+        panel_open = 0;
+        lpanel_open = 1;
+        if (pen.touching) pen_block = 1;
+        return;
+    }
     if (panel_open) {
         mix_load();
         own_load();
@@ -6708,10 +6815,36 @@ static void panel_open_sec(void)
     need_present = 1;
 }
 
+/* the panel for the colour of the paper: the colours, one's own colours, and the colour wheel beside them */
+static void panel_open_paper(void)
+{
+    stroke_finish();
+    panel_open = 1;
+    lpanel_open = 0;
+    panel_obj = 0;
+    panel_sec = 2;
+    mix_down = 0;
+    wheel_down = 0;
+    mix_load();
+    panel_sel = 0;
+    for (int i = 0; i < PAL_ROWS * PAL_COLS; i++)
+        if (palette[i] == page_color) panel_sel = i;
+    if (pen.touching) pen_block = 1;
+    need_present = 1;
+}
+
 /* where the panel ends: its last swatch */
-static SDL_Rect panel_last(void) { return panel_sec ? custom_rect(CUSTOM_N - 1) : swatch_rect(PAL_N + TONES - 1); }
+static SDL_Rect panel_last(void)
+{
+    if (panel_sec == 2) { /* the paper: down to the foot of the wheel's column */
+        SDL_Rect q = custom_rect(CUSTOM_N - 1);
+        q.h = (H - PANEL_H) / 2 + MIX_N + 132 - q.y;
+        return q;
+    }
+    return panel_sec == 1 ? custom_rect(CUSTOM_N - 1) : swatch_rect(PAL_N + TONES - 1);
+}
 /* and where it begins: with the brushes; for a text with the colours; for the second colour with the place for "none" */
-static SDL_Rect panel_first(void) { return swatch_rect(panel_obj ? 0 : panel_sec ? PANEL_OWN : PANEL_BRUSH); }
+static SDL_Rect panel_first(void) { return swatch_rect(panel_obj || panel_sec == 2 ? 0 : panel_sec == 1 ? PANEL_OWN : PANEL_BRUSH); }
 
 /* the panel, for the fill (part 1) or the outline (part 2) of the text on a layer */
 static void panel_open_obj(int id, int part)
@@ -6731,6 +6864,11 @@ static void panel_open_obj(int id, int part)
 
 static void panel_pick(int i)
 {
+    if (panel_sec == 2) { /* the paper: the panel stays, for the wheel */
+        if (i < PAL_N) { paper_set(palette[i]); paper_commit(); }
+        pen_block = pen.touching;
+        return;
+    }
     if (panel_sec) {
         if (i < PAL_N) sec_set(palette[i], 0);
         if (!bar_w) { panel_open = 0; panel_sec = 0; }
@@ -6779,10 +6917,16 @@ static void panel_tap(float x, float y)
             return;
         }
     }
+    if (wheel_shown()) { /* the colour wheel: the pen picks on it until it is lifted */
+        if (in_rect(wheel_rect(0), x, y)) { wheel_down = 1; wheel_pen(x, y); return; }
+        if (in_rect(wheel_rect(1), x, y)) { wheel_down = 2; wheel_pen(x, y); return; }
+    }
+    if (panel_sec == 2 && in_rect(mixer_rect(6), x, y)) { custom_add(page_color); pen_block = pen.touching; return; }
     for (int j = 0; j < custom_n; j++) { /* a colour of one's own */
         SDL_Rect q = custom_rect(j);
         if (!(x >= q.x - 5 && x < q.x + q.w + 5 && y >= q.y - 5 && y < q.y + q.h + 5)) continue;
-        if (panel_sec) {
+        if (panel_sec == 2) { paper_set(custom_col[j]); paper_commit(); }
+        else if (panel_sec) {
             sec_set(custom_col[j], 0);
             if (!bar_w) { panel_open = 0; panel_sec = 0; }
         } else if (panel_obj) {
@@ -6799,7 +6943,7 @@ static void panel_tap(float x, float y)
         return;
     }
     if (panel_sec) { /* colours only, and "none" above them */
-        if (in_rect(swatch_rect(PANEL_OWN), x, y)) {
+        if (panel_sec == 1 && in_rect(swatch_rect(PANEL_OWN), x, y)) {
             sec_set(sec_color, 1);
             if (!bar_w) { panel_open = 0; panel_sec = 0; }
             pen_block = pen.touching;
@@ -6844,15 +6988,16 @@ static void panel_tap(float x, float y)
         }
         if (mixer_on) {
             SDL_Rect pad = mixer_rect(1);
-            if (in_rect(pad, x, y)) { /* the pen is on the pad: it paints until it is lifted */
+            if (!wheel_on && in_rect(pad, x, y)) { /* the pen is on the pad: it paints until it is lifted */
                 mix_down = 1;
                 mix_pen(x - pad.x, y - pad.y, pen.p > 0 ? pen.p : 0.5f, 1);
                 return;
             }
-            for (int k = 2; k <= 4; k++)
+            for (int k = 2; k <= 4 && !wheel_on; k++)
                 if (in_rect(mixer_rect(k), x, y)) { mix_tool = k - 2; pen_block = pen.touching; return; }
+            if (in_rect(mixer_rect(9), x, y)) { wheel_on = !wheel_on; pen_block = pen.touching; return; }
             if (in_rect(mixer_rect(6), x, y)) { custom_add(pen_color); pen_block = pen.touching; return; }
-            if (in_rect(mixer_rect(7), x, y)) {
+            if (!wheel_on && in_rect(mixer_rect(7), x, y)) {
                 memset(mix_log, 0, (size_t)MIX_N * MIX_N * 3 * sizeof(float));
                 mix_show(0, 0, MIX_N, MIX_N);
                 mix_changed = 1;
@@ -7899,7 +8044,7 @@ static int whole_hit(const Stroke *s, float x, float y, float r)
 /* the eraser is at this place of the page: whatever ink of the layer it touches goes */
 static void whole_at(float x, float y)
 {
-    float r = ERASER_R_PX / zoom;
+    float r = ERASE_R_MM;
     for (int i = nstrokes - 1; i >= 0; i--) {
         Stroke *s = &strokes[i];
         if (s->layer != lay_active || s->erase_r > 0 || s->n <= 0 || !whole_hit(s, x, y, r)) continue;
@@ -8502,6 +8647,9 @@ static void pen_panels(void)
         SDL_Rect pad = mixer_rect(1);
         if (pen.touching) { mix_pen(pen.sx - pad.x, pen.sy - pad.y, pen.p > 0 ? pen.p : 0.5f, 0); need_present = 1; }
         else mix_down = 0;
+    } else if (panel_open && wheel_down) { /* picking on the colour wheel */
+        if (pen.touching) wheel_pen(pen.sx, pen.sy);
+        else { wheel_down = 0; paper_commit(); }
     } else if (lpanel_open && lp_drag >= 0) { /* an opacity slider follows the pen until it is lifted */
         if (pen.touching) lpanel_drag(pen.sx);
         else lpanel_drag_end();
@@ -8541,7 +8689,7 @@ static void hud_tap(int k)
     if (lay_type[lay_active]) return; /* an object layer: the drawing tools rest */
     if (k == HUD_TOOL) fineliner_toggle();                                 /* the tool's other way, as L2 */
     else if (k == HUD_BRUSH) brush_next();
-    else if (k == HUD_SIZE) pen_size_i = (pen_size_i + 1) % PEN_SIZES;
+    else if (k == HUD_SIZE) { if (tool_erase) erase_size_i = (erase_size_i + 1) % PEN_SIZES; else pen_size_i = (pen_size_i + 1) % PEN_SIZES; }
     else if (k == HUD_OPACITY) { if (!grad_opacity_step(1, 1)) pen_opacity_i = (pen_opacity_i + 1) % PEN_OPACITIES; }
     else if (k == HUD_COLOR) pick_armed = pick_armed == 1 ? 0 : 1;                   /* a second tap puts the picking away */
 }
@@ -8709,7 +8857,8 @@ static void pen_sample(void)
         if (pen.touching && pen.p > 0) {
             if (!down) { lx = pen.sx; ly = pen.sy; }
             float dx = pen.sx - lx, dy = pen.sy - ly;
-            int steps = (int)(sqrtf(dx * dx + dy * dy) / ERASER_R_PX) + 1;
+            float rpx = ERASE_R_MM * zoom;
+            int steps = (int)(sqrtf(dx * dx + dy * dy) / (rpx > 1 ? rpx : 1)) + 1;
             for (int i = 1; i <= steps; i++) whole_at(sp_x(lx + dx * i / steps, ly + dy * i / steps), sp_y(lx + dx * i / steps, ly + dy * i / steps));
             lx = pen.sx; ly = pen.sy;
             down = 1;
@@ -8725,7 +8874,7 @@ static void pen_sample(void)
         if (!cur) {
             cur = stroke_begin();
             cur->layer = lay_active;
-            if (tool_erase) cur->erase_r = ERASER_R_PX / zoom;
+            if (tool_erase) cur->erase_r = ERASE_R_MM;
             else {
                 cur->width = pen_sizes[pen_size_i];
                 cur->opacity = pen_opacities[pen_opacity_i];
@@ -10491,7 +10640,8 @@ static int pdf_page(int parent)
 #define PDF_GRP_DOWN() do { \
         if (gany[gt]) { int f_ = pdf_form(&gb[gt], 0); buf_f(&gb[gt - 1], "/F%d Do\n", f_); gany[gt - 1] = 1; } \
         gb[gt].n = 0; gany[gt] = 0; gt--; } while (0)
-    buf_f(&page, "q 0 0 %.2f %.2f re W n 1 g 0 0 %.2f %.2f re f\n", PDF_W, PDF_H, PDF_W, PDF_H);
+    buf_f(&page, "q 0 0 %.2f %.2f re W n %.3f %.3f %.3f rg 0 0 %.2f %.2f re f\n", PDF_W, PDF_H, ((page_color >> 16) & 0xff) / 255.0f,
+          ((page_color >> 8) & 0xff) / 255.0f, (page_color & 0xff) / 255.0f, PDF_W, PDF_H); /* the paper */
     for (int z = 0; z < job_nz; z++) { /* layer by layer, from the bottom */
         if (job_z_id[z] < MAX_LAYERS && limg[job_z_id[z]]) { /* this one is a picture, laid over the whole page */
             buf_s(&page, "q ");
@@ -11696,7 +11846,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.16"
+#define APP_VERSION "0.4.17"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void guide_black(const char *s, int y, int h, SDL_Color c);
@@ -14241,6 +14391,16 @@ static const char HELP_PEN[] =
     "T:-Brush key: eraser. The two keys below V: lasso fill, select and transform.\n"
     "-Each has its own help: switch to it and open this window again.\n";
 
+static const char HELP_PAPER[] =
+    "#The colour of the paper\n"
+    "The paper is the lowest layer of the page: it cannot be deleted, moved or hidden, and it has nothing but a colour.\n"
+    "-Tap a colour, or one of your own colours.\n"
+    "-The wheel: round it are the hues, from the middle outwards they get stronger. The slider under it goes from black to the full colour.\n"
+    "-+ TO SWATCHES keeps the colour with your own colours.\n"
+    "-Every page has its own paper colour. It shows in the lists, in the reader, and in PDF and PNG.\n"
+    "-What the eraser takes away shows the paper. Panels are cut out in the paper's colour.\n"
+    "B:-B: back to the layers.\n"
+    "T:-Tap beside the menu: back to the layers.\n";
 static const char HELP_ERASER[] =
     "#Three erasers\n"
     "B:L2 switches between them.\n"
@@ -14249,7 +14409,9 @@ static const char HELP_ERASER[] =
     "-Whole strokes: every stroke the pen touches is removed completely.\n"
     "-Lasso: draw round an area and bring the pen back to where it started. All that lies inside is rubbed out.\n"
     "#Good to know\n"
-    "-The eraser has one size on the screen, not on the paper. Zoom in to erase a detail, zoom out to clear an area.\n"
+    "-The eraser has a width of its own, in mm on the paper: the pen keeps the width it had.\n"
+    "B:-UP and DOWN set how wide it is.\n"
+    "T:-The width key on the bar sets how wide it is.\n"
     "-It only works on the layer you are on. Ink on other layers is safe.\n"
     "-Every rub is one step for undo.\n"
     "B:-L1 goes back to the pen.\n"
@@ -14325,7 +14487,11 @@ static const char HELP_COLOURS[] =
     "-Smear: push the paint into each other. It mixes like real paint: yellow and blue give green.\n"
     "-Take up: pick a colour from the pad. The field below shows it large.\n"
     "-Add it to the swatches and it stays in the menu, in the row of your own colours.\n"
-    "-Wipe cleans the pad.\n";
+    "-Wipe cleans the pad.\n"
+    "#The colour wheel\n"
+    "-WHEEL, under the pad, shows a colour wheel in the pad's place. Tap it again for the pad.\n"
+    "-Round the wheel are the hues; from the middle outwards they get stronger. The slider under it goes from black to the full colour.\n"
+    "-The pen picks on both, and the pen's colour follows.\n";
 
 static const char HELP_COLOURS_OBJ[] =
     "#Fill and outline\n"
@@ -14339,6 +14505,7 @@ static const char HELP_LAYERS[] =
     "-Tap a layer: it becomes the active one. The pen works on that layer only.\n"
     "-The square at the right end of a row shows or hides the layer.\n"
     "-The slider in a row fades the whole layer.\n"
+    "-PAPER, under the list, is the lowest layer. It cannot be deleted, moved or hidden. Tap it to choose the colour of the page's paper.\n"
     "#The keys in the menu\n"
     "-Name, delete (tap twice), up, down, and merge.\n"
     "-Merge puts an ink layer into the ink layer below it (tap twice). This cannot be undone.\n"
@@ -14635,6 +14802,7 @@ static void help_make(void)
     }
     int t = lay_type[lay_active];
     if (panel_open) {
+        if (panel_sec == 2) { help_title = "Paper"; help_add(HELP_PAPER); return; }
         if (panel_sec) { help_title = "Second colour"; help_add(HELP_SECOND); return; }
         help_title = "Colours and tones";
         if (panel_obj) help_add(HELP_COLOURS_OBJ);
@@ -15168,6 +15336,7 @@ static int lp_clear, lp_clear_was; /* "clear this layer" was chosen once: the se
 static int lp_add_n(void) { return 9; }
 #define LP_ADD lp_add_n()
 static int lp_focus;      /* 0: the list of layers, 1: the buttons at the right */
+static int lp_paper;      /* the cursor is on the PAPER row under the list */
 static int lp_item;       /* which button: first the "add" ones, then the settings of the layer under the cursor */
 static int lp_scroll;
 static const char *obj_type_name[] = { "INK", "PANELS", "BUBBLE", "TEXT", "EFFECT", "HELPER", "SOUND", "3D HELPER", "IMAGE" };
@@ -15189,6 +15358,13 @@ static void lp_see(void)
 static SDL_Rect lp_rect(int row)
 {
     SDL_Rect q = { LP_X + 22, LP_Y + 24 + (row - lp_scroll) * LP_STEP, LP_LIST_W, LP_ROW };
+    return q;
+}
+
+/* the paper: a row of its own under the list, always there */
+static SDL_Rect lp_prect(void)
+{
+    SDL_Rect q = { LP_X + 22, LP_Y + 24 + LP_VIS * LP_STEP + 4, LP_LIST_W, 50 };
     return q;
 }
 
@@ -16780,6 +16956,7 @@ static void lpanel_toggle(void)
     lpanel_del = 0; lpanel_mrg = 0;
     lp_clear = 0;
     lp_focus = 0;
+    lp_paper = 0;
     og = -1;
     if (lpanel_open) {
         for (int z = 0; z < lay_n; z++)
@@ -16937,6 +17114,15 @@ static void lpanel_tap(float x, float y)
         need_present = 1;
         return;
     }
+    lp_paper = 0;
+    if (in_rect(lp_prect(), x, y)) { /* the paper: its colour */
+        lp_paper = 1;
+        lp_focus = 0;
+        lpanel_del = 0; lpanel_mrg = 0; lp_clear = 0;
+        panel_open_paper();
+        pen_block = pen.touching;
+        return;
+    }
     for (int i = 0; i < LP_ACTS; i++) { /* name, delete (a second tap confirms), up, down, merge down (a second tap confirms) */
         SDL_Rect q = lp_arect(i);
         if (x < q.x - 3 || x >= q.x + q.w + 3 || y < q.y - 2 || y >= q.y + q.h + 2) continue;
@@ -16993,6 +17179,14 @@ static void lpanel_button(int b)
 {
     int was = lpanel_del, z = lp_row_z(lpanel_sel), id = lay_order[z];
     int nitem = LP_ADD + obj_nset(lay_type[id]);
+    if (lp_paper) { /* on the paper's row: A sets its colour, up leads back to the layers */
+        lpanel_del = 0; lpanel_mrg = 0; lp_clear = 0;
+        if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) lp_paper = 0;
+        else if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { lp_paper = 0; lp_focus = 1; lp_item = 0; }
+        else if (b == SDL_CONTROLLER_BUTTON_A) panel_open_paper();
+        else if (b == SDL_CONTROLLER_BUTTON_B) lpanel_toggle();
+        return;
+    }
     lpanel_del = 0; lpanel_mrg = 0;
     lp_clear_was = lp_clear;
     lp_clear = 0;
@@ -17012,6 +17206,7 @@ static void lpanel_button(int b)
             if (lp_item < LP_ADD && next > LP_ADD) next = LP_ADD;
             if (next < nitem) lp_item = next;
         } else if (lpanel_sel < lay_n - 1) lpanel_sel++;
+        else lp_paper = 1; /* under the last layer lies the paper */
         break;
     case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
         if (!lp_focus) { lp_focus = 1; lp_item = nitem > LP_ADD ? LP_ADD : 0; }
@@ -17052,7 +17247,7 @@ static void lpanel_draw(void)
     for (int row = lp_scroll; row < lay_n && row < lp_scroll + LP_VIS; row++) {
         SDL_Rect q = lp_rect(row);
         int id = lay_order[lp_row_z(row)], active = (id == lay_active), bg = active ? 235 : 44;
-        if (row == lpanel_sel) {
+        if (row == lpanel_sel && !lp_paper) {
             if (lp_focus) rbox(q.x - 3, q.y - 3, q.w + 6, q.h + 6, 12, 150, 100, 0);
             else rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
         }
@@ -17082,6 +17277,15 @@ static void lpanel_draw(void)
             rbox(q.x, q.y, q.w, q.h, 10, 230, 40, 40);
             text(font_small, bar_w ? "Merge into the layer below?" : "Merge into the layer below?  Tap merge again", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
         }
+    }
+    {   /* the paper under them all: its colour */
+        SDL_Rect q = lp_prect();
+        if (lp_paper) rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
+        rbox(q.x, q.y, q.w, q.h, 10, 44, 44, 44);
+        text(font_small, "PAPER", q.x + 24, q.y + q.h / 2 - 14, 0, white);
+        text(font_small, "COLOUR", q.x + q.w - 72, q.y + q.h / 2 - 14, 2, grey);
+        rbox(q.x + q.w - 54, q.y + (q.h - 34) / 2, 34, 34, 8, 120, 120, 120);
+        rbox(q.x + q.w - 52, q.y + (q.h - 30) / 2, 30, 30, 7, (int)(page_color >> 16) & 0xff, (int)(page_color >> 8) & 0xff, (int)page_color & 0xff);
     }
     if (lay_n > LP_VIS) { /* how far the list is scrolled */
         int th = LP_VIS * LP_STEP - 8, bh = th * LP_VIS / lay_n, by = (th - bh) * lp_scroll / (lay_n - LP_VIS);
@@ -17312,6 +17516,56 @@ static void hud_color(int x0, int y0)
 }
 
 /* around a swatch of the panel: orange if it is what is chosen; and, on the Brick, a white line if the D-pad's cursor is on it */
+/* the colour wheel: its disc with a mark at the colour, and the slider from black to the full colour */
+static void wheel_draw(void)
+{
+    static SDL_Texture *wt;
+    static float made_v = -1;
+    SDL_Rect d = wheel_rect(0), sl = wheel_rect(1);
+    wheel_sync();
+    if (!wt) {
+        wt = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, MIX_N, MIX_N);
+        if (wt) SDL_SetTextureBlendMode(wt, SDL_BLENDMODE_BLEND);
+        made_v = -1;
+    }
+    if (wt && made_v != wheel_v) { /* the disc as bright as the slider says */
+        uint32_t *px = malloc((size_t)MIX_N * MIX_N * 4);
+        if (px) {
+            for (int y = 0; y < MIX_N; y++)
+                for (int x = 0; x < MIX_N; x++) {
+                    float dx = x + 0.5f - MIX_N * 0.5f, dy = y + 0.5f - MIX_N * 0.5f, r = sqrtf(dx * dx + dy * dy), a = WHEEL_R + 0.5f - r;
+                    float h = atan2f(dy, dx) / 6.2831853f;
+                    if (a <= 0) { px[y * MIX_N + x] = 0; continue; }
+                    px[y * MIX_N + x] = ((uint32_t)((a > 1 ? 1 : a) * 255.0f) << 24) | hsv_rgb(h < 0 ? h + 1 : h, r >= WHEEL_R ? 1 : r / WHEEL_R, wheel_v);
+                }
+            SDL_UpdateTexture(wt, NULL, px, MIX_N * 4);
+            free(px);
+            made_v = wheel_v;
+        }
+    }
+    uint32_t c = hsv_rgb(wheel_h, wheel_s, wheel_v);
+    rbox(d.x - 2, d.y - 2, d.w + 4, d.h + 4, 8, 36, 36, 36);
+    if (wt) SDL_RenderCopy(ren, wt, NULL, &d);
+    {
+        int mx = d.x + d.w / 2 + (int)lroundf(cosf(wheel_h * 6.2831853f) * wheel_s * WHEEL_R);
+        int my = d.y + d.h / 2 + (int)lroundf(sinf(wheel_h * 6.2831853f) * wheel_s * WHEEL_R);
+        rbox(mx - 11, my - 11, 22, 22, 11, 0, 0, 0);
+        rbox(mx - 9, my - 9, 18, 18, 9, 255, 255, 255);
+        rbox(mx - 6, my - 6, 12, 12, 6, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+    }
+    rbox(sl.x - 2, sl.y + 6, sl.w + 4, sl.h - 12, 6, 70, 70, 70);
+    for (int i = 0; i < 60; i++) {
+        uint32_t g = hsv_rgb(wheel_h, wheel_s, (i + 0.5f) / 60.0f);
+        box(sl.x + i * 5, sl.y + 8, 5, sl.h - 16, (int)(g >> 16), (int)((g >> 8) & 0xff), (int)(g & 0xff));
+    }
+    {
+        int kx = sl.x + 8 + (int)lroundf(wheel_v * (sl.w - 16));
+        rbox(kx - 9, sl.y - 1, 18, sl.h + 2, 7, 0, 0, 0);
+        rbox(kx - 7, sl.y + 1, 14, sl.h - 2, 6, 255, 255, 255);
+        rbox(kx - 4, sl.y + 4, 8, sl.h - 8, 4, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+    }
+}
+
 static void panel_ring(SDL_Rect q, int cursor, int chosen)
 {
     if (cursor && !bar_w) {
@@ -17457,7 +17711,7 @@ static void hud_draw(void)
     if (icon_tex[2]) { /* the pen size in mm and the opacity in percent, as numbers */
         char label[16];
         if (lay_type[lay_active] == OT_PANELS) snprintf(label, sizeof(label), "%g", tape_width()); /* the tape, in mm */
-        else snprintf(label, sizeof(label), "%g", pen_sizes[lay_type[lay_active] == OT_IMAGE && img_tool == 1 ? img_size_i : pen_size_i]);
+        else snprintf(label, sizeof(label), "%g", pen_sizes[lay_type[lay_active] == OT_IMAGE && img_tool == 1 ? img_size_i : (tool_erase && !lay_type[lay_active]) ? erase_size_i : pen_size_i]);
         num_icon(0, ix0 + ICON_N + 8, label, ICON_N);
         snprintf(label, sizeof(label), "%d", opacity_shown());
         num_icon(1, ix0 + 2 * (ICON_N + 8), label, ICON_N);
@@ -17568,7 +17822,7 @@ static void draw_frame(float dt)
             if (j < custom_n) rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
             else rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, 8, 0, 0, 0);
         }
-        if (panel_sec) { /* the second colour: "none" above the colours, and what the panel is for */
+        if (panel_sec == 1) { /* the second colour: "none" above the colours, and what the panel is for */
             SDL_Rect q = swatch_rect(PANEL_OWN);
             panel_ring(q, 0, sec_none);
             rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
@@ -17588,9 +17842,12 @@ static void draw_frame(float dt)
                 if (!mt) { mt = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, MIX_N, MIX_N); mix_fresh = 1; }
                 if (mt && mix_fresh) { SDL_UpdateTexture(mt, NULL, mix_px, MIX_N * 4); mix_fresh = 0; }
                 q = mixer_rect(1);
-                rbox(q.x - 2, q.y - 2, q.w + 4, q.h + 4, 4, 70, 70, 70);
-                if (mt) SDL_RenderCopy(ren, mt, NULL, &q);
-                for (int k = 2; k <= 4; k++) {
+                if (wheel_on) wheel_draw();
+                else {
+                    rbox(q.x - 2, q.y - 2, q.w + 4, q.h + 4, 4, 70, 70, 70);
+                    if (mt) SDL_RenderCopy(ren, mt, NULL, &q);
+                }
+                for (int k = 2; k <= 4 && !wheel_on; k++) {
                     q = mixer_rect(k);
                     if (mix_tool == k - 2) rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
                     text(font_small, tl[k - 2], q.x + q.w / 2, q.y + q.h / 2 - 14, 1, mix_tool == k - 2 ? black : white);
@@ -17603,11 +17860,27 @@ static void draw_frame(float dt)
                 text(font_small, "+ TO SWATCHES", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
                 q = mixer_rect(7);
                 rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
-                text(font_small, "WIPE THE PAD", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+                text(font_small, "WIPE", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, wheel_on ? (SDL_Color){ 95, 95, 95, 255 } : white); /* (the pad is not shown: nothing to wipe) */
+                q = mixer_rect(9);
+                if (wheel_on) rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+                text(font_small, "WHEEL", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, wheel_on ? black : white);
                 q = mixer_rect(8);
                 rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
                 rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
             }
+        }
+        if (panel_sec == 2) { /* the paper: what the panel is for, and the wheel beside the colours */
+            const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 };
+            uint32_t c = page_color;
+            SDL_Rect q, t = custom_rect(0);
+            if (!bar_w) guide("*B* done", t.x + 50, t.y + t.h + 12, 4000, grey);
+            wheel_draw();
+            q = mixer_rect(5);
+            rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
+            rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+            q = mixer_rect(6);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, "+ TO SWATCHES", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
         }
         if (panel_obj) { /* what is being set, and how to get back */
             int pw = l.x + l.w - f.x + 2 * PANEL_PAD;
@@ -17819,7 +18092,7 @@ static void draw_frame(float dt)
            four cross lines from the circle's edge to the screen borders,
            so the spot being drawn on stays uncovered */
         float cx = pen.sx * PS, cy = pen.sy * PS; /* in the screen's own pixels, so that the lines are one of them wide */
-        float r = (lay_type[lay_active] == OT_IMAGE && img_tool == 1 ? 0.5f * pen_sizes[img_size_i] * zoom : (tool_lasso || tool_select || ERASE_LASSO || lay_type[lay_active]) ? 4.0f : tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom) * PS;
+        float r = (lay_type[lay_active] == OT_IMAGE && img_tool == 1 ? 0.5f * pen_sizes[img_size_i] * zoom : (tool_lasso || tool_select || ERASE_LASSO || lay_type[lay_active]) ? 4.0f : tool_erase ? ERASE_R_MM * zoom : 0.5f * pen_sizes[pen_size_i] * zoom) * PS;
         int sw = W * PS, sh = H * PS;
         if (PS > 1) view_scale(1.0f / PS);
         SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
@@ -17870,7 +18143,7 @@ static void draw_frame(float dt)
         if (hud_k != 1) app_view();
     }
     if (hud_k != 1) view_scale(hud_k);
-    if (!(panel_open && !panel_obj && !panel_sec && !bar_w)) hud_draw(); /* (on the Brick the colour menu, with all its rows, reaches up under the icons: they wait) */
+    if (!(panel_open && !panel_obj && panel_sec != 1 && !bar_w)) hud_draw(); /* (on the Brick the colour menu, with all its rows, reaches up under the icons: they wait) */
     if (hud_k != 1) app_view();
     present();
     shown_sx = pen.sx;
@@ -17970,9 +18243,10 @@ static void button(int b)
             if (overview) overview_cancel(); else overview_enter();
             need_present = 1;
         } else if (b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { /* pen size */
-            pen_size_i += (b == SDL_CONTROLLER_BUTTON_DPAD_UP) ? 1 : -1;
-            if (pen_size_i < 0) pen_size_i = 0;
-            if (pen_size_i > PEN_SIZES - 1) pen_size_i = PEN_SIZES - 1;
+            int *si = tool_erase ? &erase_size_i : &pen_size_i; /* the eraser has a width of its own */
+            *si += (b == SDL_CONTROLLER_BUTTON_DPAD_UP) ? 1 : -1;
+            if (*si < 0) *si = 0;
+            if (*si > PEN_SIZES - 1) *si = PEN_SIZES - 1;
             need_present = 1; /* the stroke being drawn keeps its size; the next one gets the new size */
         } else if ((b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) &&
                    grad_opacity_step(b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 1 : -1, 0)) { /* the marked end of a blend */
@@ -18229,6 +18503,7 @@ static void bar_do(int k)
     case BK_SELECT: case BK_Y: button(SDL_CONTROLLER_BUTTON_Y); break;
     case BK_WIDTH: /* round and round; a picture's eraser has a width of its own */
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_IMAGE) img_size_i = (img_size_i + 1) % PEN_SIZES;
+        else if (mode == MODE_DRAW && tool_erase && !lay_type[lay_active]) erase_size_i = (erase_size_i + 1) % PEN_SIZES;
         else pen_size_i = (pen_size_i + 1) % PEN_SIZES;
         break;
     case BK_OPACITY: if (!grad_opacity_step(1, 1)) pen_opacity_i = (pen_opacity_i + 1) % PEN_OPACITIES; break;
@@ -18357,7 +18632,7 @@ static void bar_draw(void)
         if (k == BK_NONE) continue;
         if (k == BK_COLOR2) { /* as wide as the icons, half as high */
             int side = q.h < q.w ? q.h : q.w, hh = bar_slot_h(s) - 4;
-            if (down || (panel_open && panel_sec)) rbox(cx - side / 2 - 3, q.y - 4, side + 6, hh + 6, 10, 255, 140, 0);
+            if (down || (panel_open && panel_sec == 1)) rbox(cx - side / 2 - 3, q.y - 4, side + 6, hh + 6, 10, 255, 140, 0);
             sec_icon(cx - side / 2, q.y - 1, side, hh);
             continue;
         }
@@ -18437,7 +18712,7 @@ static void bar_draw(void)
         case BK_FILL: SDL_RenderCopy(ren, icon_tex[4], NULL, &iq); break;
         case BK_SELECT: SDL_RenderCopy(ren, icon_tex[5], NULL, &iq); break;
         case BK_WIDTH:
-            snprintf(label, sizeof(label), "%g", pen_sizes[pict && img_tool == 1 ? img_size_i : pen_size_i]);
+            snprintf(label, sizeof(label), "%g", pen_sizes[pict && img_tool == 1 ? img_size_i : (tool_erase && !lay_type[lay_active]) ? erase_size_i : pen_size_i]);
             num_icon(0, ix, label, ICON_N);
             break;
         case BK_OPACITY:
@@ -19125,7 +19400,20 @@ static void script_step(void)
     case 'z': if (mode == MODE_DRAW) { zoom *= 3; view_cx = 110; view_cy = 150; view_clamp(); } break;
     case 'u': undo_tap(0); break; /* the pen taps the undo / the redo icon */
     case 'r': if (mode == MODE_LIBRARY || mode == MODE_BOOK) button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER); else undo_tap(1); break; /* (in the lists: R1, the export window) */
-    case '$': if (mode == MODE_DRAW) { stroke_finish(); pen_variant_next(); } break; /* the next way the pen draws */
+    case '$': { /* the next way the pen draws; with MANGADRAW_PEN ("x y", more pairs: one each time) the pen taps there instead */
+        static const char *at;
+        float x, y;
+        int used = 0;
+        if (!at) at = getenv("MANGADRAW_PEN");
+        if (!at) { if (mode == MODE_DRAW) { stroke_finish(); pen_variant_next(); } break; }
+        if (sscanf(at, "%f %f%n", &x, &y, &used) == 2) {
+            at += used;
+            pen.sx = x; pen.sy = y;
+            pen.touching = pen.in_range = 1; pen.p = 0.5f; pen_sample();
+            pen.touching = 0; pen_sample();
+        }
+        break;
+    }
     case '%': /* a shaky hand: a slanted line and a quarter circle with jitter, lower each time */
         if (mode == MODE_DRAW) {
             static int sk;
@@ -19236,7 +19524,7 @@ static void script_step(void)
             Pt q[3] = { { 70 + 40 * z, 20, 0.05f }, { 80 + 40 * z, 150, 1 }, { 60 + 40 * z, 290, 0.3f } };
             cur = stroke_begin();
             cur->layer = lay_active;
-            cur->erase_r = ERASER_R_PX / zoom;
+            cur->erase_r = ERASE_R_MM;
             for (int i = 0; i < 3; i++) {
                 stroke_add(cur, q[i]);
                 draw_segment(q[i ? i - 1 : 0], q[i], cur);
