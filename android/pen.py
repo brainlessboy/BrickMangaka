@@ -211,17 +211,41 @@ pick = """
         });
     }
 
+    /** the same for a picture: it lies in import/picture then */
+    public static void mangakaPickImage() {
+        final Activity act = mSingleton;
+        mangakaPicked = "";
+        if (act == null) { mangakaPicked = "none"; return; }
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    /* Android's photo picker: the tablet's photos, Google Photos, and "browse" for files and Google Drive */
+                    Intent in = new Intent(Intent.ACTION_GET_CONTENT);
+                    in.addCategory(Intent.CATEGORY_OPENABLE);
+                    in.setType("image/*");
+                    in.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "image/png", "image/jpeg" });
+                    act.startActivityForResult(in, 7412);
+                } catch (Exception e) {
+                    mangakaPicked = "none";
+                }
+            }
+        });
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != 7411) return;
+        if (request != 7411 && request != 7412) return;
+        final String mangakaTo = request == 7412 ? "picture" : "restore.zip";
         final android.net.Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
-        if (uri == null) { mangakaPicked = "none"; return; }
+        if (uri == null) { android.util.Log.i("Mangaka", "nothing picked, result " + result); mangakaPicked = "none"; return; }
         new Thread(new Runnable() {
             @Override
             public void run() {
-                java.io.File dir = new java.io.File(getExternalFilesDir(null), "MangaDraw/import");
-                java.io.File part = new java.io.File(dir, "restore.zip.part"), whole = new java.io.File(dir, "restore.zip");
+                /* a picture goes to the program's inner folder, which is always there and always its own */
+                java.io.File dir = mangakaTo.equals("picture") ? getFilesDir() : new java.io.File(getExternalFilesDir(null), "MangaDraw/import");
+                java.io.File part = new java.io.File(dir, mangakaTo + ".part"), whole = new java.io.File(dir, mangakaTo);
                 try {
                     dir.mkdirs();
                     java.io.InputStream in = getContentResolver().openInputStream(uri);
@@ -233,6 +257,7 @@ pick = """
                     in.close();
                     mangakaPicked = part.renameTo(whole) ? "ready" : "none";
                 } catch (Exception e) {
+                    android.util.Log.e("Mangaka", "picked file not copied: " + e);
                     part.delete();
                     mangakaPicked = "none";
                 }

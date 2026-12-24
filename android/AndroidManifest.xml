@@ -23,7 +23,7 @@
             android:name="org.libsdl.app.SDLActivity"
             android:label="Mangaka"
             android:alwaysRetainTaskState="true"
-            android:launchMode="singleInstance"
+            android:launchMode="singleTask"
             android:screenOrientation="fullUser"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density|fontScale"
             android:preferMinimalPostProcessing="true"
