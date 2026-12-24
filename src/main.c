@@ -137,7 +137,7 @@ static int nstrokes, capstrokes;
 /* half the width of a stroke (ink or eraser) at pressure p */
 static float stroke_radius_mm(const Stroke *s, float p)
 {
-    float full = s->erase_r > 0 ? s->erase_r : 0.5f * s->width;
+    float full = (s->erase_r > 0 && !s->fill) ? s->erase_r : 0.5f * s->width;
     float least = (s->erase_r <= 0 && !s->fill && brush_own(s->brush)) ? ob_pmin(s->brush) : PRESSURE_MIN;
     return full * (least + (1.0f - least) * p);
 }
@@ -651,6 +651,7 @@ static void page_load(int book, int page)
                 if (!(size > 0 && size < 1000) || !(opacity >= 0 && opacity <= 1) || kind > 2) break;
                 if (kind == 1) erase_r = size; else width = size;
                 fill = (kind == 2);
+                if (fill && opacity == 0 && !pgrad) erase_r = 0.01f; /* the eraser's lasso: stored as a filled shape of no opacity, so a version that does not know it shows nothing there */
                 color &= 0xffffff;
             } else if (n == REC_WIDTH) {
                 if (fread(&width, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1) break;
@@ -722,7 +723,7 @@ static long stroke_write(FILE *f, const Stroke *s)
     uint32_t n = (uint32_t)s->n;
     uint32_t brush = (s->fill || s->erase_r > 0 || s->brush < 0 || (s->brush >= BRUSHES && !brush_own(s->brush))) ? 0u : (uint32_t)s->brush;
     uint32_t head[2] = { brush ? REC_STROKE3 : REC_STROKE2, s->fill ? 2u : s->erase_r > 0 ? 1u : 0u }; /* kind: ink, eraser, filled shape */
-    float size = s->erase_r > 0 ? s->erase_r : s->width;
+    float size = (s->erase_r > 0 && !s->fill) ? s->erase_r : s->width;
     uint32_t layer_no = (uint32_t)s->layer;
     long more = 0;
     if (s->grp > 0) {
@@ -5971,7 +5972,7 @@ static void fill_draw_live(const Stroke *st)
             int c = cur_cov[o + x];
             if (!c) continue;
             if (g.tone_pitch > 0) c = tone_cov(c, x, y, &g, shown);
-            uint32_t l = g.grad ? px_grad(layer_base[o + x], &g, x, y, c) : (g.tone_pitch > 0 && g.alpha >= 256) ? px_tone(layer_base[o + x], g.color, c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
+            uint32_t l = g.erase ? px_erase(layer_base[o + x], c) : g.grad ? px_grad(layer_base[o + x], &g, x, y, c) : (g.tone_pitch > 0 && g.alpha >= 256) ? px_tone(layer_base[o + x], g.color, c) : px_ink(layer_base[o + x], g.color, g.alpha, c);
             layer[o + x] = l;
             canvas[o + x] = page_px(o + x, x, y);
         }
@@ -6273,6 +6274,8 @@ static void overview_cancel(void)
  */
 #define ERASER_R_PX 8.0f
 static int tool_erase;   /* 0 = pen, 1 = eraser */
+static int erase_whole;  /* how the eraser works: 0 = it rubs, 1 = it takes whole strokes, 2 = a lasso, and what it goes round is rubbed out */
+#define ERASE_LASSO (tool_erase && erase_whole == 2)
 
 /* pen sizes: the width of a line at full pressure, in mm on the A4 page */
 static const float pen_sizes[] = { 0.1f, 0.3f, 0.5f, 0.7f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f };
@@ -7177,15 +7180,17 @@ static void lasso_finish(void)
 {
     if (lasso_n >= 3) {
         Stroke *s = stroke_begin();
+        int rub = ERASE_LASSO; /* the eraser's lasso: what it goes round is rubbed out */
         s->fill = 1;
         s->layer = lay_active;
-        s->color = pen_color;
-        s->opacity = pen_opacities[pen_opacity_i];
-        s->tone_pitch = tones[pen_tone][0];
-        s->tone_density = tones[pen_tone][1];
+        s->color = rub ? 0 : pen_color;
+        s->opacity = rub ? 0 : pen_opacities[pen_opacity_i];
+        s->tone_pitch = rub ? 0 : tones[pen_tone][0];
+        s->tone_density = rub ? 0 : tones[pen_tone][1];
         s->width = 0.01f; /* the outline itself has no width */
+        if (rub) s->erase_r = 0.01f;
         for (int i = 0; i < lasso_n; i++) stroke_add(s, lasso_pts[i]);
-        if (fill_kind) {
+        if (fill_kind && !rub) {
             /* a blend: from the pen's colour to nothing, down the shape or from its middle to its rim. It is of
                solid colour: the tones have fades of their own */
             float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
@@ -7207,7 +7212,7 @@ static void lasso_finish(void)
         stroke_draw_live(s);
         live_commit();
         redo_clear();
-        if (fill_kind) grad_begin(nstrokes - 1);
+        if (fill_kind && !ERASE_LASSO) grad_begin(nstrokes - 1);
     }
     lasso_cancel();
 }
@@ -7844,7 +7849,6 @@ static void sel_pen(void)
  * remembers how many strokes there were after it: undo knows by that number
  * whether the step was the last thing done.
  */
-static int erase_whole; /* 1 = the eraser takes whole strokes */
 typedef struct { int idx; Stroke s; } Gone;
 typedef struct { Gone *g; int n, cap, after; } GoneStep;
 #define GONE_STEPS 64
@@ -8654,7 +8658,7 @@ static void pen_sample(void)
     if (lay_type[lay_active]) { obj_pen(); return; } /* an object layer: the pen moves handles */
     if (sel_active) { sel_pen(); return; }
     if (tool_lasso && grad_pen()) return; /* a handle of a blend */
-    if (tool_lasso || tool_select) {
+    if (tool_lasso || tool_select || ERASE_LASSO) {
         if (!pen.touching) { lasso_down = 0; return; } /* lifting the pen leaves the outline open */
         Pt pt = { sp_x(pen.sx, pen.sy), sp_y(pen.sx, pen.sy), 1 };
         if (lasso_n > 0) {
@@ -8699,7 +8703,7 @@ static void pen_sample(void)
         }
         return;
     }
-    if (tool_erase && erase_whole) { /* the eraser that takes whole strokes, all along the way the pen goes */
+    if (tool_erase && erase_whole == 1) { /* the eraser that takes whole strokes, all along the way the pen goes */
         static int down;
         static float lx, ly;
         if (pen.touching && pen.p > 0) {
@@ -10559,6 +10563,7 @@ static int pdf_page(int parent)
                         inq = g->clip_len > 0;
                         if (inq) { buf_s(&mask, "q\n"); pdf_clip(&mask, g); }
                     }
+                    if (g->poly_n) { pdf_poly(&mask, g); buf_s(&mask, "f\n"); continue; } /* the eraser's lasso */
                     if (g->ax == g->bx && g->ay == g->by) bx += 0.01f;
                     buf_f(&mask, "%.3f w ", ex_r(g->ra + g->rb));
                     buf_n(&mask, ex_x(g->ax)); buf_n(&mask, ex_y(g->ay)); buf_s(&mask, "m "); buf_n(&mask, bx); buf_n(&mask, by); buf_s(&mask, "l S\n");
@@ -11691,7 +11696,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.15"
+#define APP_VERSION "0.4.16"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void guide_black(const char *s, int y, int h, SDL_Color c);
@@ -14237,11 +14242,12 @@ static const char HELP_PEN[] =
     "-Each has its own help: switch to it and open this window again.\n";
 
 static const char HELP_ERASER[] =
-    "#Two erasers\n"
+    "#Three erasers\n"
     "B:L2 switches between them.\n"
     "T:The V key switches between them.\n"
     "-Rub: takes away exactly what it touches and cuts lines where it crosses them. Press lightly for a fine eraser, hard for a wide one.\n"
     "-Whole strokes: every stroke the pen touches is removed completely.\n"
+    "-Lasso: draw round an area and bring the pen back to where it started. All that lies inside is rubbed out.\n"
     "#Good to know\n"
     "-The eraser has one size on the screen, not on the paper. Zoom in to erase a detail, zoom out to clear an area.\n"
     "-It only works on the layer you are on. Ink on other layers is safe.\n"
@@ -15050,7 +15056,7 @@ static int shown_range;
  * black pen line while painting, black with a white eraser while erasing.
  */
 #define ICON_N 52
-static SDL_Texture *icon_tex[7]; /* pen, eraser, a blank one for the pen size, fineliner, lasso fill, select, eraser taking whole strokes */
+static SDL_Texture *icon_tex[8]; /* pen, eraser, a blank one for the pen size, fineliner, lasso fill, select, eraser taking whole strokes, the eraser's lasso */
 
 static float cov(float d) { float c = 0.5f - d * PS; return c < 0 ? 0 : c > 1 ? 1 : c; } /* d: distance in screen units */
 
@@ -15059,7 +15065,7 @@ static void icons_make(void)
     int N = ICON_N * PS; /* made in the screen's own pixels */
     uint32_t *px = malloc((size_t)N * N * 4);
     if (!px) return;
-    for (int t = 0; t < 7; t++) {
+    for (int t = 0; t < 8; t++) {
         for (int y = 0; y < N; y++)
             for (int x = 0; x < N; x++) {
                 float fx = (x + 0.5f) / PS - ICON_N * 0.5f, fy = (y + 0.5f) / PS - ICON_N * 0.5f;
@@ -15091,6 +15097,17 @@ static void icons_make(void)
                     float inside = cov((rr2 - 0.72f) * 12.0f) * cov(fx + fy * 0.6f);
                     ink = cov(ring) * dash;
                     if (inside > ink) ink = inside;
+                } else if (t == 7) {
+                    /* the eraser's lasso: a dashed loop with a cross in it */
+                    float ex = fx / 15.0f, ey = (fy + 1.0f) / 11.0f;
+                    float rr2 = sqrtf(ex * ex + ey * ey);
+                    float ring = fabsf(rr2 - 1.0f) * 12.0f - 1.1f;
+                    float ang = atan2f(ey, ex) * (8.0f / 6.2831853f);
+                    float dash = fabsf(ang - floorf(ang) - 0.5f) < 0.3f ? 1.0f : 0.0f;
+                    float a = fabsf(fx - (fy + 1.0f)) * 0.70710678f, b = fabsf(fx + (fy + 1.0f)) * 0.70710678f;
+                    float cross = (a < b ? a : b) - 1.6f, far = (a > b ? a : b) - 6.0f;
+                    ink = cov(ring) * dash;
+                    if (cov(cross > far ? cross : far) > ink) ink = cov(cross > far ? cross : far);
                 } else if (t == 6) {
                     /* the eraser that takes whole strokes: a drawn line, crossed out */
                     float wave = fabsf(fy - 6.0f * sinf(fx / 4.5f)) * 0.75f - 1.2f;
@@ -15118,7 +15135,7 @@ static void icons_make(void)
                 }
                 float border = cov(-(d + 2.2f)); /* a rim in the other colour so the icon shows on any background */
                 if (border > ink) ink = border;
-                float base = (t != 1 && t != 6) ? 255.0f : 0.0f, other = 255.0f - base;
+                float base = (t != 1 && t != 6 && t != 7) ? 255.0f : 0.0f, other = 255.0f - base;
                 uint32_t v = (uint32_t)(base + (other - base) * ink + 0.5f);
                 px[y * N + x] = ((uint32_t)(alpha * 255.0f + 0.5f) << 24) | (v << 16) | (v << 8) | v;
             }
@@ -17234,7 +17251,7 @@ static void batt_poll(void)
 /* which of the icons tells the tool in use */
 static int hud_icon(void)
 {
-    return lay_type[lay_active] == OT_IMAGE && img_tool ? (img_tool == 1 ? 1 : 4) : (tool_select || lay_type[lay_active]) ? 5 : tool_lasso ? 4 : tool_erase ? (erase_whole ? 6 : 1) : pen_fine ? 3 : 0;
+    return lay_type[lay_active] == OT_IMAGE && img_tool ? (img_tool == 1 ? 1 : 4) : (tool_select || lay_type[lay_active]) ? 5 : tool_lasso ? 4 : tool_erase ? (erase_whole == 2 ? 7 : erase_whole ? 6 : 1) : pen_fine ? 3 : 0;
 }
 
 /* the icon of the tool in use and its variant, with its top left corner at x0, y0 */
@@ -17802,7 +17819,7 @@ static void draw_frame(float dt)
            four cross lines from the circle's edge to the screen borders,
            so the spot being drawn on stays uncovered */
         float cx = pen.sx * PS, cy = pen.sy * PS; /* in the screen's own pixels, so that the lines are one of them wide */
-        float r = (lay_type[lay_active] == OT_IMAGE && img_tool == 1 ? 0.5f * pen_sizes[img_size_i] * zoom : (tool_lasso || tool_select || lay_type[lay_active]) ? 4.0f : tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom) * PS;
+        float r = (lay_type[lay_active] == OT_IMAGE && img_tool == 1 ? 0.5f * pen_sizes[img_size_i] * zoom : (tool_lasso || tool_select || ERASE_LASSO || lay_type[lay_active]) ? 4.0f : tool_erase ? ERASER_R_PX : 0.5f * pen_sizes[pen_size_i] * zoom) * PS;
         int sw = W * PS, sh = H * PS;
         if (PS > 1) view_scale(1.0f / PS);
         SDL_SetRenderDrawColor(ren, 220, 30, 30, 255);
@@ -18046,8 +18063,9 @@ static void fineliner_toggle(void)
     if (sel_active) { sel_mode_next(); return; } /* with a selection, the same button goes on to the next way of working on it */
     stroke_finish();
     if (tool_erase) { /* with the eraser, the same button switches between rubbing and taking whole strokes */
-        erase_whole = !erase_whole;
-        printf("eraser: %s\n", erase_whole ? "takes whole strokes" : "rubs");
+        lasso_cancel();
+        erase_whole = (erase_whole + 1) % 3;
+        printf("eraser: %s\n", erase_whole == 2 ? "lasso" : erase_whole ? "takes whole strokes" : "rubs");
         fflush(stdout);
         if (pen.touching) pen_block = 1;
         need_present = 1;
@@ -19085,7 +19103,7 @@ static void script_step(void)
                 lasso_add((Pt){ 105 + 85 * cosf(t), 95 + 62 * sinf(t), 1 });
             }
             select_finish();
-        } else if (mode == MODE_DRAW && tool_lasso) {
+        } else if (mode == MODE_DRAW && (tool_lasso || ERASE_LASSO)) {
             static int ok;
             for (int i = 0; i < 120; i++) {
                 float t = i / 120.0f * 6.2831853f, r = 32 + 9 * sinf(t * 5);
@@ -19228,7 +19246,7 @@ static void script_step(void)
         }
         break;
     case 'W': /* the eraser that takes whole strokes, drawn down the page at x = 60 mm, then lifted */
-        if (mode == MODE_DRAW && tool_erase && erase_whole) {
+        if (mode == MODE_DRAW && tool_erase && erase_whole == 1) {
             for (float y = 30; y < 130; y += 0.5f) whole_at(60, y);
             whole_end();
         }
