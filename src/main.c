@@ -404,6 +404,9 @@ static const float paper_mm[PAPER_FMTS][2] = { { 148, 210 }, { 182, 257 }, { 210
 static Paper book_paper = { 2, 0 }; /* of the open book */
 static Paper page_paper = { -1, 0 }; /* of the page that is loaded, where it has a paper of its own; fmt -1: the book's */
 static uint32_t page_color = 0xffffff; /* the colour of the paper of the page that is loaded (0xRRGGBB) */
+static int page_nopaper;  /* 1: the paper is hidden. The page is shown on white then, a PNG of it has no ground at all, a PDF a white one */
+static int paper_force;   /* 1: the page is being made on black, for a picture without ground (see page_strips) */
+#define PAPER_RGB (page_nopaper ? 0xffffffu : page_color)
 #define PAPER_COLOR_REC 0xC0000000u /* a REC_PAPER record whose first number has these bits set holds that colour, not a format */
 
 static void paper_apply(const Paper *c)
@@ -461,6 +464,7 @@ static void page_load(int book, int page)
     layers_default();
     page_paper.fmt = -1; /* the book's paper, unless the file says otherwise */
     page_color = 0xffffff;
+    page_nopaper = 0;
     paper_apply(&page_paper);
     page_len = 0;
     page_legacy = 0;
@@ -520,6 +524,7 @@ static void page_load(int book, int page)
                 layers_default();
                 page_paper.fmt = -1; /* a paper of the page's own follows this record, if it has one */
                 page_color = 0xffffff; /* and its colour */
+                page_nopaper = 0;
                 paper_apply(&page_paper);
                 lay_n = 0;
                 for (uint32_t i = 0; i < cnt; i++)
@@ -605,7 +610,7 @@ static void page_load(int book, int page)
                 uint32_t v[2];
                 if (fread(v, 4, 2, f) != 2) break;
                 if (v[0] < PAPER_FMTS) { page_paper = (Paper){ (int)v[0], v[1] != 0 }; paper_apply(&page_paper); }
-                else if ((v[0] & 0xff000000u) == PAPER_COLOR_REC) page_color = v[0] & 0xffffff; /* (a version that does not know it passes it over) */
+                else if ((v[0] & 0xff000000u) == PAPER_COLOR_REC) { page_color = v[0] & 0xffffff; page_nopaper = v[1] == 1; } /* (a version that does not know it passes it over) */
                 good = ftell(f);
                 continue;
             }
@@ -804,8 +809,8 @@ static long layers_write(FILE *f)
         fwrite(ph, 4, 3, f);
         len += 12;
     }
-    if (page_color != 0xffffff) { /* the paper's colour */
-        uint32_t ph[3] = { REC_PAPER, PAPER_COLOR_REC | page_color, 0 };
+    if (page_color != 0xffffff || page_nopaper) { /* the paper's colour, and 1 if it is hidden */
+        uint32_t ph[3] = { REC_PAPER, PAPER_COLOR_REC | page_color, (uint32_t)page_nopaper };
         fwrite(ph, 4, 3, f);
         len += 12;
     }
@@ -816,7 +821,7 @@ static long layers_write(FILE *f)
 
 static int layers_are_default(void)
 {
-    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_op[0] == 100 && lay_active == 0 && !lay_name[0][0] && page_paper.fmt < 0 && page_color == 0xffffff;
+    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_op[0] == 100 && lay_active == 0 && !lay_name[0][0] && page_paper.fmt < 0 && page_color == 0xffffff && !page_nopaper;
 }
 
 /* the layers changed: remember that in the page file */
@@ -1694,7 +1699,7 @@ static inline int tone_cov(int c, int x, int y, const Seg *g, View v)
     return (int)((float)c * t + 0.5f);
 }
 
-#define PAPER (0xff000000u | page_color)
+#define PAPER (0xff000000u | (paper_force ? 0u : PAPER_RGB))
 #define DESK 0xff4a4a4au
 
 /* how much of a pixel of the picture lies on the page, 0..255, in a view that is turned */
@@ -3556,7 +3561,7 @@ static void panels_segs(const Obj *o)
     if (o->style == 1) { passes = 4; grow[0] = 3 * w; grow[1] = 2 * w; grow[2] = w; }
     for (int k = 0; k < passes; k++) {
         int sid = ++osid;
-        uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : page_color; /* the last one is the tape itself, of the paper's colour */
+        uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : PAPER_RGB; /* the last one is the tape itself, of the paper's colour */
         for (int f = 0; f < o->nfr; f++) {
             float p[8];
             if (o->fr[f].n == TAPE_ROUND || o->fr[f].n == TAPE_ROUNDED) {
@@ -3576,7 +3581,7 @@ static void panels_segs(const Obj *o)
         if (!IS_FLOAT(o->fr[f].n) || o->fr[f].n == FREE_BOX) continue;
         for (int k = 0; k < passes - clear; k++) { /* one with nothing in it: no white at the end, and all of it cut open */
             float q[RING_PTS * 2], c[2 + RING_PTS * 2];
-            uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : page_color;
+            uint32_t color = ((passes - 1 - k) & 1) ? 0x000000 : PAPER_RGB;
             int first = nsegs, first_st = nstrokes;
             oseg_poly(q, float_poly(o->fr[f].n, o->fr[f].xy, grow[k], q), color, ++osid);
             if (clear) {
@@ -6741,6 +6746,15 @@ static void paper_commit(void)
     paper_changed = 0;
     layers_save();
     printf("paper: colour %06x\n", page_color);
+}
+/* the paper is shown or hidden */
+static void paper_vis_toggle(void)
+{
+    page_nopaper = !page_nopaper;
+    paper_changed = 1;
+    rerender_pending = 1;
+    need_present = 1;
+    paper_commit();
 }
 static void wheel_set(uint32_t c) { if (panel_sec == 2) paper_set(c); else pen_color_set(c); }
 /* the wheel shows the colour it is for, also when that was chosen elsewhere */
@@ -10640,8 +10654,8 @@ static int pdf_page(int parent)
 #define PDF_GRP_DOWN() do { \
         if (gany[gt]) { int f_ = pdf_form(&gb[gt], 0); buf_f(&gb[gt - 1], "/F%d Do\n", f_); gany[gt - 1] = 1; } \
         gb[gt].n = 0; gany[gt] = 0; gt--; } while (0)
-    buf_f(&page, "q 0 0 %.2f %.2f re W n %.3f %.3f %.3f rg 0 0 %.2f %.2f re f\n", PDF_W, PDF_H, ((page_color >> 16) & 0xff) / 255.0f,
-          ((page_color >> 8) & 0xff) / 255.0f, (page_color & 0xff) / 255.0f, PDF_W, PDF_H); /* the paper */
+    buf_f(&page, "q 0 0 %.2f %.2f re W n %.3f %.3f %.3f rg 0 0 %.2f %.2f re f\n", PDF_W, PDF_H, ((PAPER_RGB >> 16) & 0xff) / 255.0f,
+          ((PAPER_RGB >> 8) & 0xff) / 255.0f, (PAPER_RGB & 0xff) / 255.0f, PDF_W, PDF_H); /* the paper (hidden: white) */
     for (int z = 0; z < job_nz; z++) { /* layer by layer, from the bottom */
         if (job_z_id[z] < MAX_LAYERS && limg[job_z_id[z]]) { /* this one is a picture, laid over the whole page */
             buf_s(&page, "q ");
@@ -11502,12 +11516,14 @@ static void pn_button(int b)
  */
 typedef int (*StripFn)(void *ctx, const uint32_t *pix, int w, int rows);
 /* only: -1 = the page as it is seen, paper and all; else the number of a layer: that layer alone, clear where it holds nothing */
+static int strip_alpha; /* 1: the strips are made without ground: every pixel with how opaque it is, its colours as they are */
 static int page_strips(float dpi, int only, StripFn fn, void *ctx)
 {
     const float zoom = dpi / 25.4f;
     const int w = (int)(PAGE_W_MM * zoom + 0.5f), h = (int)(PAGE_H_MM * zoom + 0.5f), tw = 2048, th = 512;
     uint32_t *strip = malloc((size_t)w * th * 4), *buf = malloc((size_t)tw * th * 4), *lay = malloc((size_t)tw * th * 4);
-    int ok = strip && buf && lay;
+    uint32_t *dark = strip_alpha && only < 0 ? malloc((size_t)tw * th * 4) : NULL;
+    int ok = strip && buf && lay && (dark || !(strip_alpha && only < 0));
     if (ok) {
         int ocw = CW, och = CH, opn = pn_no, vis[MAX_LAYERS];
         uint32_t *all[MAX_BUFS]; /* the layers take turns in one buffer */
@@ -11525,6 +11541,21 @@ static int page_strips(float dpi, int only, StripFn fn, void *ctx)
             for (int x0 = 0; x0 < w; x0 += tw) {
                 int cols = w - x0 < tw ? w - x0 : tw;
                 render_sync(buf, all, (View){ zoom, (x0 + tw * 0.5f) / zoom, (y0 + th * 0.5f) / zoom, 0, 1, 0 }, nstrokes);
+                if (dark) {
+                    /* without ground: the same once more on black. What the two differ by is how much of the ground
+                       shows through; what is there on black is the colour, times how opaque it is */
+                    paper_force = 1;
+                    render_sync(dark, all, (View){ zoom, (x0 + tw * 0.5f) / zoom, (y0 + th * 0.5f) / zoom, 0, 1, 0 }, nstrokes);
+                    paper_force = 0;
+                    for (size_t i = 0; i < (size_t)tw * rows; i++) {
+                        uint32_t l = buf[i], d = dark[i];
+                        int dr = (int)((l >> 16) & 0xff) - (int)((d >> 16) & 0xff), dg = (int)((l >> 8) & 0xff) - (int)((d >> 8) & 0xff), db = (int)(l & 0xff) - (int)(d & 0xff);
+                        int t = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db), a = 255 - (t < 0 ? 0 : t);
+                        if (a <= 0) { buf[i] = 0; continue; }
+                        uint32_t r = ((d >> 16) & 0xff) * 255 / (uint32_t)a, g = ((d >> 8) & 0xff) * 255 / (uint32_t)a, b = (d & 0xff) * 255 / (uint32_t)a;
+                        buf[i] = ((uint32_t)a << 24) | ((r > 255 ? 255 : r) << 16) | ((g > 255 ? 255 : g) << 8) | (b > 255 ? 255 : b);
+                    }
+                }
                 const uint32_t *from = only >= 0 ? lay : buf;
                 for (int y = 0; y < rows; y++) memcpy(strip + (size_t)y * w + x0, from + (size_t)y * tw, (size_t)cols * 4);
             }
@@ -11535,7 +11566,7 @@ static int page_strips(float dpi, int only, StripFn fn, void *ctx)
         pn_no = opn;
         memcpy(lay_vis, vis, sizeof(vis));
     }
-    free(strip); free(buf); free(lay);
+    free(strip); free(buf); free(lay); free(dark);
     return ok;
 }
 
@@ -11547,6 +11578,7 @@ static int page_strips(float dpi, int only, StripFn fn, void *ctx)
 typedef struct {
     FILE *f;
     int w;
+    int alpha;          /* a PNG with four bytes a pixel: without ground */
     uint32_t bits;
     int nbits;          /* bits that are not a whole byte yet */
     Buf out;            /* the piece being made: its name, then its packed bytes */
@@ -11642,8 +11674,8 @@ static int pz_init(PngOut *o, int w)
     memset(o, 0, sizeof(*o));
     o->w = w;
     o->a1 = 1;
-    o->prev = calloc((size_t)w, 3);
-    o->raw = malloc((size_t)(w * 3 + 1) * 512);
+    o->prev = calloc((size_t)w, 4);
+    o->raw = malloc((size_t)(w * 4 + 1) * 512);
     o->head = malloc(PZ_HASH * sizeof(int));
     o->link = malloc(PZ_WIN * sizeof(int));
     if (!o->prev || !o->raw || !o->head || !o->link) return 0;
@@ -11652,7 +11684,7 @@ static int pz_init(PngOut *o, int w)
 }
 /* a strip of rows goes in, every row as what it differs from the row above it (that packs well). what: 0 the
    colours as they are, 1 the colours of a layer's picture (which holds each colour times how opaque it is: that
-   is undone), 2 how opaque it is */
+   is undone), 2 how opaque it is, 3 the colours and how opaque together */
 static void pz_feed(PngOut *o, const uint32_t *pix, int w, int rows, int what)
 {
     unsigned char *r = o->raw;
@@ -11662,6 +11694,14 @@ static void pz_feed(PngOut *o, const uint32_t *pix, int w, int rows, int what)
         *r++ = 2;
         if (what == 2) {
             for (int x = 0; x < w; x++) { unsigned char a = (unsigned char)(src[x] >> 24); *r++ = (unsigned char)(a - pv[x]); pv[x] = a; }
+            continue;
+        }
+        if (what == 3) { /* colours and how opaque, four bytes a pixel */
+            for (int x = 0; x < w; x++, pv += 4, r += 4) {
+                uint32_t p = src[x];
+                unsigned char c[4] = { (unsigned char)(p >> 16), (unsigned char)(p >> 8), (unsigned char)p, (unsigned char)(p >> 24) };
+                for (int k = 0; k < 4; k++) { r[k] = (unsigned char)(c[k] - pv[k]); pv[k] = c[k]; }
+            }
             continue;
         }
         for (int x = 0; x < w; x++, pv += 3, r += 3) {
@@ -11693,14 +11733,15 @@ static void pz_finish(PngOut *o) /* the end of the packed stream goes into out *
 }
 static void pz_free(PngOut *o) { free(o->prev); free(o->raw); free(o->head); free(o->link); free(o->out.d); }
 
-static int png_open(PngOut *o, const char *path, int w, int h, float dpi)
+static int png_open(PngOut *o, const char *path, int w, int h, float dpi, int alpha)
 {
     o->f = pz_init(o, w) ? fopen(path, "wb") : NULL;
     if (!o->f) return 0;
+    o->alpha = alpha;
     static const unsigned char sig[8] = { 137, 'P', 'N', 'G', 13, 10, 26, 10 };
     fwrite(sig, 1, 8, o->f);
     unsigned per_m = (unsigned)(dpi / 0.0254 + 0.5); /* dots per metre, so that programs show and print it at its true size */
-    char hd[17] = { 'I', 'H', 'D', 'R', (char)(w >> 24), (char)(w >> 16), (char)(w >> 8), (char)w, (char)(h >> 24), (char)(h >> 16), (char)(h >> 8), (char)h, 8, 2, 0, 0, 0 };
+    char hd[17] = { 'I', 'H', 'D', 'R', (char)(w >> 24), (char)(w >> 16), (char)(w >> 8), (char)w, (char)(h >> 24), (char)(h >> 16), (char)(h >> 8), (char)h, 8, (char)(alpha ? 6 : 2), 0, 0, 0 };
     char ph[13] = { 'p', 'H', 'Y', 's', (char)(per_m >> 24), (char)(per_m >> 16), (char)(per_m >> 8), (char)per_m,
                     (char)(per_m >> 24), (char)(per_m >> 16), (char)(per_m >> 8), (char)per_m, 1 };
     o->out.n = 0; buf_put(&o->out, hd, 17); png_piece(o);
@@ -11711,7 +11752,7 @@ static int png_open(PngOut *o, const char *path, int w, int h, float dpi)
 static int png_strip(void *ctx, const uint32_t *pix, int w, int rows)
 {
     PngOut *o = ctx;
-    pz_feed(o, pix, w, rows, 0);
+    pz_feed(o, pix, w, rows, o->alpha ? 3 : 0);
     png_piece(o);
     return !ferror(o->f);
 }
@@ -11783,8 +11824,10 @@ static int png_page(const char *path, int dpi)
 {
     PngOut o;
     const float zoom = dpi / 25.4f;
-    int ok = png_open(&o, path, (int)(PAGE_W_MM * zoom + 0.5f), (int)(PAGE_H_MM * zoom + 0.5f), (float)dpi);
+    int ok = png_open(&o, path, (int)(PAGE_W_MM * zoom + 0.5f), (int)(PAGE_H_MM * zoom + 0.5f), (float)dpi, page_nopaper);
+    strip_alpha = page_nopaper; /* the paper is hidden: a picture without ground */
     if (ok) ok = page_strips((float)dpi, -1, png_strip, &o);
+    strip_alpha = 0;
     ok = png_close(&o, ok);
     if (!ok) unlink(path);
     return ok;
@@ -11846,7 +11889,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.18"
+#define APP_VERSION "0.4.19"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void guide_black(const char *s, int y, int h, SDL_Color c);
@@ -14393,7 +14436,8 @@ static const char HELP_PEN[] =
 
 static const char HELP_PAPER[] =
     "#The colour of the paper\n"
-    "The paper is the lowest layer of the page: it cannot be deleted, moved or hidden, and it has nothing but a colour.\n"
+    "The paper is the lowest layer of the page: it cannot be deleted or moved, and it has nothing but a colour.\n"
+    "-Hidden (the square in its row of the layers), the page is shown on white; a PNG of it is see-through where nothing is drawn, a PDF white.\n"
     "-Tap a colour, or one of your own colours.\n"
     "-The wheel: round it are the hues, from the middle outwards they get stronger. The slider under it goes from black to the full colour.\n"
     "-+ TO SWATCHES keeps the colour with your own colours.\n"
@@ -14505,7 +14549,8 @@ static const char HELP_LAYERS[] =
     "-Tap a layer: it becomes the active one. The pen works on that layer only.\n"
     "-The square at the right end of a row shows or hides the layer.\n"
     "-The slider in a row fades the whole layer.\n"
-    "-PAPER, under the list, is the lowest layer. It cannot be deleted, moved or hidden. Tap it to choose the colour of the page's paper.\n"
+    "-PAPER, the last row, is the lowest layer. It cannot be deleted or moved. Tap it to choose the colour of the page's paper.\n"
+    "-Its square hides the paper: the page is then shown on white, a PNG of it has no ground (it is see-through where nothing is drawn), a PDF a white one.\n"
     "#The keys in the menu\n"
     "-Name, delete (tap twice), up, down, and merge.\n"
     "-Merge puts an ink layer into the ink layer below it (tap twice). This cannot be undone.\n"
@@ -17121,8 +17166,10 @@ static void lpanel_tap(float x, float y)
         lp_paper = 1;
         lp_focus = 0;
         lpanel_del = 0; lpanel_mrg = 0; lp_clear = 0;
-        panel_open_paper();
+        if (x >= lp_prect().x + lp_prect().w - 72) { stroke_finish(); paper_vis_toggle(); } /* the square at the right: show / hide */
+        else panel_open_paper();
         pen_block = pen.touching;
+        need_present = 1;
         return;
     }
     for (int i = 0; i < LP_ACTS; i++) { /* name, delete (a second tap confirms), up, down, merge down (a second tap confirms) */
@@ -17186,6 +17233,7 @@ static void lpanel_button(int b)
         if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) lp_paper = 0;
         else if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { lp_paper = 0; lp_focus = 1; lp_item = 0; }
         else if (b == SDL_CONTROLLER_BUTTON_A) panel_open_paper();
+        else if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { stroke_finish(); paper_vis_toggle(); }
         else if (b == SDL_CONTROLLER_BUTTON_B) lpanel_toggle();
         return;
     }
@@ -17285,9 +17333,11 @@ static void lpanel_draw(void)
         if (q.x >= 0) { /* (not while it is scrolled out of sight) */
             if (lp_paper) rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
             rbox(q.x, q.y, q.w, q.h, 10, 44, 44, 44);
-            text(font_small, "PAPER", q.x + 24, q.y + q.h / 2 - 14, 0, white);
-            rbox(q.x + q.w - 54, q.y + (q.h - 34) / 2, 34, 34, 8, 120, 120, 120);
-            rbox(q.x + q.w - 52, q.y + (q.h - 30) / 2, 30, 30, 7, (int)(page_color >> 16) & 0xff, (int)(page_color >> 8) & 0xff, (int)page_color & 0xff);
+            text(font_small, "PAPER", q.x + 24, q.y + q.h / 2 - 14, 0, page_nopaper ? grey : white);
+            rbox(q.x + q.w - 122, q.y + (q.h - 34) / 2, 34, 34, 8, 120, 120, 120); /* its colour */
+            rbox(q.x + q.w - 120, q.y + (q.h - 30) / 2, 30, 30, 7, (int)(page_color >> 16) & 0xff, (int)(page_color >> 8) & 0xff, (int)page_color & 0xff);
+            rbox(q.x + q.w - 52, q.y + (q.h - 30) / 2, 30, 30, 7, 235, 235, 235); /* the square at the right: filled = shown, empty = hidden */
+            if (page_nopaper) rbox(q.x + q.w - 49, q.y + (q.h - 30) / 2 + 3, 24, 24, 5, 44, 44, 44);
         }
     }
     if (lay_n + 1 > LP_VIS) { /* how far the list is scrolled */
