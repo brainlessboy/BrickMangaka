@@ -1186,6 +1186,7 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
 {
     g->clip_off = 0; g->clip_len = 0;
     g->grp = 0;
+    g->pic = NULL; /* (it lies in memory that was used before: left as it is, a line would be taken for a picture) */
     g->ax = rv_px(a.x, a.y); g->ay = rv_py(a.x, a.y);
     g->bx = rv_px(b.x, b.y); g->by = rv_py(b.x, b.y);
     g->erase = st->erase_r > 0;
@@ -8011,7 +8012,7 @@ static void lasso_toggle(void) { tool_set(tool_lasso ? 0 : 2); }
 static void select_toggle(void) { tool_set(tool_select ? 0 : 3); }
 static void tool_toggle(void) { tool_set(tool_erase ? 0 : 1); }
 
-enum { MODE_LIBRARY, MODE_BOOK, MODE_DRAW, MODE_TITLE, MODE_LINK };
+enum { MODE_LIBRARY, MODE_BOOK, MODE_DRAW, MODE_TITLE, MODE_LINK, MODE_READ };
 static int mode = MODE_LIBRARY;
 
 static void kb_tap(float x, float y);
@@ -8020,6 +8021,7 @@ static int help_open; /* the window that explains what is in use (see help_draw)
 static int gp_open;   /* the window that lists the pictures on Google Drive (see gp_draw) */
 static void gp_pen(void);
 static void gp_button(int b);
+static void read_pen(void);
 static int help_pen(void);
 static int help_stick(float dt);
 static void help_close(void);
@@ -8562,6 +8564,7 @@ static void pen_sample(void)
     if (help_pen()) { pen_was = 0; return; } /* the help window, or the question mark that opens it */
     int fresh = pen.touching && !pen_was; /* the pen was just put down */
     pen_was = pen.touching;
+    if (mode == MODE_READ) { read_pen(); return; }
     if (mode != MODE_DRAW) {
         /* outside the drawing the pen taps the keys of the title keyboard, and chooses a book or a page in the lists */
         static int was_down;
@@ -9242,7 +9245,7 @@ static void thumb_fit(int w, int h, int *tw, int *th)
 #define TH_MARK 0x3148544du
 static void thumb_file(char *out, size_t n, int book, int page, int big)
 {
-    snprintf(out, n, "%s/thumbs/b%04d_p%04d_%c.th", data_dir, book, page, big ? 'p' : 'l');
+    snprintf(out, n, "%s/thumbs/b%04d_p%04d_%c.th", data_dir, book, page, big == 2 ? 'r' : big ? 'p' : 'l'); /* (r: as the reader shows it) */
 }
 
 static int thumb_key(int book, int page, uint32_t key[7])
@@ -9320,7 +9323,7 @@ static void thumb_keep(int book, int page, int big, const uint32_t *px, int w, i
 /* the kept pictures of two pages change places, as the pages do */
 static void thumb_swap(int book, int pa, int pb)
 {
-    for (int big = 0; big < 2; big++) {
+    for (int big = 0; big < 3; big++) {
         char a[700], b[700], t[720];
         thumb_file(a, sizeof(a), book, pa, big);
         thumb_file(b, sizeof(b), book, pb, big);
@@ -9335,7 +9338,7 @@ static void thumb_forget(int book, int page) /* page < 0: every page of the book
 {
     char path[700];
     if (page >= 0) {
-        for (int big = 0; big < 2; big++) { thumb_file(path, sizeof(path), book, page, big); unlink(path); }
+        for (int big = 0; big < 3; big++) { thumb_file(path, sizeof(path), book, page, big); unlink(path); }
         return;
     }
     char dir[600], pre[16];
@@ -11688,9 +11691,10 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.14"
+#define APP_VERSION "0.4.15"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
+static void guide_black(const char *s, int y, int h, SDL_Color c);
 static void rbox(int x, int y, int w, int h, int rad, int r, int g, int b);
 static int ab_open;
 static int ab_up; /* the row that looks for a newer version: 0 not asked, 1 looking, 2 this is the latest, 3 no answer */
@@ -12405,6 +12409,26 @@ static void store_begin(void)
     if (!strcmp(dir, "old")) { st_state = 3; work_dir[0] = 0; }
     else if (dir[0]) store_take(dir);
 }
+/*
+ * Not a tablet. Versions 0.4.8 to 0.4.14 asked there too, by mistake, and who said yes had the books moved into a
+ * folder "old" beside the program (the word that should have said "nothing to do here" was taken for a folder's name).
+ * They are brought back to where they belong: beside books made since, under the next free numbers.
+ */
+static void store_mend(void)
+{
+    char home[512];
+    int *ids = NULL;
+    st_state = 3;
+    work_dir[0] = 0;
+    if (scan_ids("old", "book_", "", &ids) > 0) {
+        snprintf(home, sizeof(home), "%s", data_dir);
+        mkdir(home, 0755);
+        snprintf(data_dir, sizeof(data_dir), "old");
+        store_take(home); /* (it leaves data_dir at home again) */
+        st_state = 3;
+    }
+    free(ids);
+}
 static void library_scan(void);
 /* in the list of books: ask once; after that, look whether it was allowed */
 static int store_tick(void)
@@ -12421,7 +12445,7 @@ static int store_tick(void)
         return 1;
     }
     store_now(dir, sizeof(dir));
-    if (!dir[0] || ex_open || moving) return 0;
+    if (!dir[0] || !strcmp(dir, "old") || ex_open || moving) return 0;
     store_take(dir);
     library_scan();
     page_view_load();
@@ -12904,6 +12928,405 @@ static void ex_button(int b)
     free(ids);
 }
 
+/*
+ * The reader: a book as it reads. The first page alone, then the pages two by two as they face each other (on an
+ * upright screen one by one). A swipe to the left turns on, one to the right turns back; two taps on a spot make
+ * everything three times as large about that spot, two more bring it back. Each page is painted
+ * afresh as large as it is needed; until that is done, its small picture stands in.
+ */
+#define RD_KEEP 6
+#define RD_ZOOM 3.0f /* how much larger two taps make everything */
+#define RD_MAX 24.0f /* how far two fingers may spread it */
+#define RD_GAP 10 /* between the two pages of a pair */
+static struct { int idx; SDL_Texture *t; int full; float asp; } rd_tex[RD_KEEP]; /* idx: which page of the book, -1 none; full: 0 its small picture, 1 painted as large as it is shown, 2 as large as it is shown enlarged; asp: how wide it is for its height */
+static int rd_at;                 /* the first of the pages shown, counted from 0 */
+static float rd_z = 1, rd_ox, rd_oy; /* how much larger everything is shown, and where the screen's corner has gone to */
+static float rd_to, rd_fx, rd_fy; /* it grows or shrinks to that size (0: it rests), about that spot */
+static int rd_note;               /* "Opening ..." is shown: a page that is on the screen is painted next */
+static int rd_pinch;              /* two fingers are on it */
+static Uint32 rd_moved;           /* when a stick last moved it */
+/* spread far, a page's picture is too coarse: the part of it that is on the screen is painted afresh, as fine as the
+   screen, and laid over it for as long as nothing moves */
+static struct { SDL_Texture *t; int idx; float z, ox, oy; SDL_FRect at; } rd_sharp[2];
+static void read_blunt(void)
+{
+    for (int j = 0; j < 2; j++) { if (rd_sharp[j].t) SDL_DestroyTexture(rd_sharp[j].t); rd_sharp[j].t = NULL; }
+}
+static int rd_large(void) { return rd_z > 1.01f; }
+/* everything as large as z, the spot x, y of the screen staying where it is; and nothing but pages on the screen */
+static void read_zoom(float z, float x, float y)
+{
+    z = z < 1 ? 1 : z > RD_MAX ? RD_MAX : z;
+    rd_ox = x + (rd_ox - x) * z / rd_z;
+    rd_oy = y + (rd_oy - y) * z / rd_z;
+    rd_z = z;
+    rd_ox = rd_ox > 0 ? 0 : rd_ox < W - W * z ? W - W * z : rd_ox;
+    rd_oy = rd_oy > 0 ? 0 : rd_oy < H - H * z ? H - H * z : rd_oy;
+}
+static int rd_single(void) { return W < H; }
+static int rd_first(int at) { return rd_single() || at <= 0 ? (at < 0 ? 0 : at) : ((at + 1) / 2) * 2 - 1; } /* the left page of the pair that page is in */
+static int rd_count(int at) { return rd_single() || at == 0 ? 1 : (at + 1 < npages ? 2 : 1); }
+static void read_free(void)
+{
+    read_blunt();
+    for (int i = 0; i < RD_KEEP; i++) {
+        if (rd_tex[i].t) SDL_DestroyTexture(rd_tex[i].t);
+        rd_tex[i].t = NULL;
+        rd_tex[i].idx = -1;
+        rd_tex[i].full = 0;
+    }
+}
+static void read_open(int row)
+{
+    if (row < 0 || row >= nbooks || book_pages[row] < 1) return;
+    cur_book = book_ids[row];
+    paper_use(cur_book);
+    pn_load(cur_book, &book_pn);
+    book_scan();
+    if (npages < 1) { thumbs_free(); npages = 0; return; }
+    read_free();
+    rd_at = 0;
+    rd_z = 1;
+    rd_ox = rd_oy = rd_to = 0;
+    rd_note = 0;
+    read_blunt();
+    mode = MODE_READ;
+    ui_dirty = 1;
+}
+static void read_close(void)
+{
+    read_free();
+    thumbs_free();
+    npages = 0;
+    library_scan();
+    for (int i = 0; i < nbooks; i++)
+        if (book_ids[i] == cur_book) sel_book = i;
+    mode = MODE_LIBRARY;
+    ui_dirty = 1;
+}
+static void read_turn(int d)
+{
+    int at = rd_first(rd_at);
+    if (d > 0) { int next = at + rd_count(at); if (next < npages) rd_at = next; }
+    else if (at > 0) rd_at = rd_first(at - 1);
+    rd_z = 1;
+    rd_ox = rd_oy = rd_to = 0;
+    rd_note = 0;
+    read_blunt();
+    ui_dirty = 1;
+}
+/* where a page is kept, or will be: -1 if there is no room that may be taken */
+static int read_slot(int idx, int make)
+{
+    int at = rd_first(rd_at), spare = -1, far = -1;
+    for (int i = 0; i < RD_KEEP; i++) {
+        if (rd_tex[i].idx == idx && rd_tex[i].t) return i;
+        if (!rd_tex[i].t) spare = i;
+        else if (far < 0 || abs(rd_tex[i].idx - at) > abs(rd_tex[far].idx - at)) far = i;
+    }
+    if (!make) return -1;
+    if (spare < 0 && far >= 0 && abs(rd_tex[far].idx - at) > 3) { SDL_DestroyTexture(rd_tex[far].t); rd_tex[far].t = NULL; spare = far; }
+    return spare;
+}
+typedef struct { uint32_t *px; int w, h, y; } ReadBuf;
+static int read_strip(void *ctx, const uint32_t *pix, int w, int rows)
+{
+    ReadBuf *b = ctx;
+    if (w != b->w || b->y + rows > b->h) return 0;
+    memcpy(b->px + (size_t)b->y * w, pix, (size_t)rows * w * 4);
+    b->y += rows;
+    return 1;
+}
+/* the room a page has on the screen, in the book's own paper: its width and height */
+static void read_room(float *pw, float *ph)
+{
+    float n = rd_single() ? 1 : 2, room = W - (n > 1 ? RD_GAP : 0); /* two pages stand a little apart, so that they are seen as two */
+    float k = room / (n * PAGE_W_MM) < H / PAGE_H_MM ? room / (n * PAGE_W_MM) : H / PAGE_H_MM;
+    *pw = PAGE_W_MM * k;
+    *ph = PAGE_H_MM * k;
+}
+/* a page that took long to paint is kept as the reader shows it, so that it is there at once the next time: the same
+   file as a small picture, under a name of its own. It counts only if it shows the page as it is now, at this size */
+static int read_kept(int page, uint32_t *px, int w, int h)
+{
+    char path[700];
+    uint32_t key[7], head[10], run[2];
+    size_t n = (size_t)w * h, at = 0;
+    if (!thumb_key(cur_book, page, key)) return 0;
+    thumb_file(path, sizeof(path), cur_book, page, 2);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fread(head, 4, 10, f) == 10 && head[0] == TH_MARK && memcmp(head + 3, key, sizeof(key)) == 0 && head[1] == (uint32_t)w && head[2] == (uint32_t)h)
+        while (at < n && fread(run, 4, 2, f) == 2 && run[0] >= 1 && run[0] <= n - at)
+            for (uint32_t k = 0; k < run[0]; k++) px[at++] = run[1];
+    fclose(f);
+    return at == n;
+}
+/* page idx is painted for place i, as large as it is shown (level 1) or as it is shown enlarged (2); 1 if it was */
+static int read_paint(int idx, int i, int level)
+{
+    float pw, ph;
+    read_room(&pw, &ph);
+    page_load(cur_book, page_ids[idx]); /* (a page may have a paper of its own: from here on the sizes are its own) */
+    float k = pw / PAGE_W_MM < ph / PAGE_H_MM ? pw / PAGE_W_MM : ph / PAGE_H_MM;
+    float fine = k * PS * ui_k * (level > 1 ? RD_ZOOM : 1);
+    if (fine * PAGE_H_MM > 3200) fine = 3200 / PAGE_H_MM; /* no larger than the screen's maker draws */
+    if (fine * PAGE_W_MM > 3200) fine = 3200 / PAGE_W_MM;
+    ReadBuf b = { NULL, (int)(PAGE_W_MM * fine + 0.5f), (int)(PAGE_H_MM * fine + 0.5f), 0 };
+    float asp = PAGE_W_MM / PAGE_H_MM;
+    SDL_Texture *t = NULL;
+    b.px = malloc((size_t)b.w * b.h * 4);
+    if (b.px) {
+        Uint32 t0 = SDL_GetTicks();
+        int had = nstrokes;
+        int ok = level == 1 && read_kept(page_ids[idx], b.px, b.w, b.h), kept = ok;
+        if (!ok) {
+            pn_show(&book_pn, idx);
+            ok = page_strips(fine * 25.4f, -1, read_strip, &b);
+            pn_no = -1;
+            if (ok && level == 1 && SDL_GetTicks() - t0 > 150) thumb_keep(cur_book, page_ids[idx], 2, b.px, b.w, b.h); /* it took long: kept */
+        }
+        printf("reader: page %d, %d strokes, %dx%d, %s, %u ms\n", idx + 1, had, b.w, b.h, kept ? "kept" : ok ? "painted" : "not painted", (unsigned)(SDL_GetTicks() - t0));
+        if (ok) t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, b.w, b.h);
+    }
+    strokes_clear();
+    page_paper.fmt = -1; /* the book's paper again */
+    paper_apply(&page_paper);
+    if (t) {
+        SDL_UpdateTexture(t, NULL, b.px, b.w * 4);
+        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+        if (rd_tex[i].t) SDL_DestroyTexture(rd_tex[i].t);
+        rd_tex[i].t = t;
+        rd_tex[i].idx = idx;
+        rd_tex[i].full = level;
+        rd_tex[i].asp = asp;
+    }
+    free(b.px);
+    return t != NULL;
+}
+/* one page that is not painted yet is painted: first the pages shown, then, if they are shown enlarged, those as fine
+   as that needs, then the pages a turn would bring. One at a time, so that a button is never kept waiting long. 1 if one was */
+static int read_next(int *idx, int *slot, int *level, int *shown)
+{
+    int at = rd_first(rd_at), n = rd_count(at), one = rd_single();
+    int want[8] = { at, n > 1 ? at + 1 : -1, at, n > 1 ? at + 1 : -1, at + n, one ? -1 : at + n + 1, at - 1, one ? -1 : at - 2 };
+    for (int k = 0; k < 8; k++) {
+        int i;
+        *idx = want[k];
+        *level = k == 2 || k == 3 ? 2 : 1;
+        *shown = k < 4;
+        if (*idx < 0 || *idx >= npages || (*level == 2 && !rd_large())) continue;
+        i = read_slot(*idx, 0);
+        if (i >= 0 && rd_tex[i].full >= *level) continue;
+        if (i < 0) i = read_slot(*idx, 1);
+        if (i < 0) continue;
+        *slot = i;
+        return 1;
+    }
+    return 0;
+}
+static int read_make(void)
+{
+    int idx, i, level, shown;
+    return read_next(&idx, &i, &level, &shown) && read_paint(idx, i, level);
+}
+/* where page j of those shown stands on the screen, and the place its picture is kept at (-1: none) */
+static int read_rect(int j, SDL_FRect *q, int *slot)
+{
+    int at = rd_first(rd_at), idx = at + j, i = read_slot(idx, 0), alone = rd_single() || at == 0;
+    float pw, ph;
+    read_room(&pw, &ph);
+    float y0 = (H - ph) * 0.5f;
+    /* the first page and a page shown alone stand in the middle; of a pair the lower number is on the left */
+    float x0 = alone ? (W - pw) * 0.5f : j ? W * 0.5f + RD_GAP * 0.5f : W * 0.5f - RD_GAP * 0.5f - pw;
+    if (idx >= npages) return 0;
+    if (i < 0 && (i = read_slot(idx, 1)) >= 0) { /* until it is painted: its small picture */
+        int tw = 0, th = 0;
+        rd_tex[i].t = thumb_kept(cur_book, page_ids[idx], 1);
+        rd_tex[i].idx = idx;
+        rd_tex[i].full = 0;
+        rd_tex[i].asp = pw / ph;
+        if (rd_tex[i].t) {
+            SDL_SetTextureScaleMode(rd_tex[i].t, SDL_ScaleModeLinear);
+            if (!SDL_QueryTexture(rd_tex[i].t, NULL, NULL, &tw, &th) && th > 0) rd_tex[i].asp = (float)tw / th;
+        }
+    }
+    /* a page with a paper of its own keeps its shape, inside the room a page of the book has, at the fold */
+    float w = pw, h = ph, asp = i >= 0 && rd_tex[i].asp > 0 ? rd_tex[i].asp : pw / ph;
+    if (asp < pw / ph) w = ph * asp; else h = pw / asp;
+    float x = alone ? x0 + (pw - w) * 0.5f : j ? x0 : x0 + pw - w, y = y0 + (ph - h) * 0.5f;
+    *q = (SDL_FRect){ rd_ox + x * rd_z, rd_oy + y * rd_z, w * rd_z, h * rd_z };
+    *slot = i;
+    return 1;
+}
+/* is the picture kept of page j too coarse for how large it is shown, and no finer one laid over it? */
+static int read_coarse(int j)
+{
+    SDL_FRect q;
+    int i, tw = 0, th = 0;
+    if (!read_rect(j, &q, &i) || i < 0 || rd_tex[i].full < 2 || !rd_tex[i].t) return 0;
+    if (q.x >= W || q.y >= H || q.x + q.w <= 0 || q.y + q.h <= 0) return 0; /* not on the screen */
+    if (SDL_QueryTexture(rd_tex[i].t, NULL, NULL, &tw, &th) || q.w * ui_k * PS <= tw * 1.15f) return 0;
+    return !(rd_sharp[j].t && rd_sharp[j].idx == rd_tex[i].idx && rd_sharp[j].z == rd_z && rd_sharp[j].ox == rd_ox && rd_sharp[j].oy == rd_oy);
+}
+/* the part of page j that is on the screen, painted as fine as the screen */
+static void read_sharpen(int j)
+{
+    SDL_FRect q;
+    int i;
+    const int tw = 2048, th = 512;
+    if (!read_rect(j, &q, &i) || i < 0) return;
+    int idx = rd_tex[i].idx;
+    float k = ui_k * PS; /* the screen's own points for one of the reader's */
+    float vx0 = q.x < 0 ? 0 : q.x, vy0 = q.y < 0 ? 0 : q.y, vx1 = q.x + q.w > W ? W : q.x + q.w, vy1 = q.y + q.h > H ? H : q.y + q.h;
+    int w = (int)((vx1 - vx0) * k + 0.5f), h = (int)((vy1 - vy0) * k + 0.5f);
+    if (w < 1 || h < 1) return;
+    uint32_t *out = malloc((size_t)w * h * 4), *buf = malloc((size_t)tw * th * 4), *lay = malloc((size_t)tw * th * 4);
+    if (rd_sharp[j].t) { SDL_DestroyTexture(rd_sharp[j].t); rd_sharp[j].t = NULL; }
+    if (out && buf && lay) {
+        page_load(cur_book, page_ids[idx]);
+        pn_show(&book_pn, idx);
+        float zoom = q.w * k / PAGE_W_MM, offx = (vx0 - q.x) * k, offy = (vy0 - q.y) * k; /* points for a millimetre; where the part begins in the page */
+        int ocw = CW, och = CH;
+        uint32_t *all[MAX_BUFS];
+        for (int b = 0; b < MAX_BUFS; b++) all[b] = lay;
+        CW = tw;
+        CH = th;
+        min_radius_px = 0;
+        for (int y0 = 0; y0 < h; y0 += th)
+            for (int x0 = 0; x0 < w; x0 += tw) {
+                int rows = h - y0 < th ? h - y0 : th, cols = w - x0 < tw ? w - x0 : tw;
+                render_sync(buf, all, (View){ zoom, (offx + x0 + tw * 0.5f) / zoom, (offy + y0 + th * 0.5f) / zoom, 0, 1, 0 }, nstrokes);
+                for (int y = 0; y < rows; y++) memcpy(out + (size_t)(y0 + y) * w + x0, buf + (size_t)y * tw, (size_t)cols * 4);
+            }
+        CW = ocw;
+        CH = och;
+        pn_no = -1;
+        strokes_clear();
+        page_paper.fmt = -1; /* the book's paper again */
+        paper_apply(&page_paper);
+        rd_sharp[j].t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h);
+        if (rd_sharp[j].t) {
+            SDL_UpdateTexture(rd_sharp[j].t, NULL, out, w * 4);
+            rd_sharp[j].idx = idx;
+            rd_sharp[j].z = rd_z; rd_sharp[j].ox = rd_ox; rd_sharp[j].oy = rd_oy;
+            rd_sharp[j].at = (SDL_FRect){ vx0, vy0, w / k, h / k };
+        }
+    }
+    free(out); free(buf); free(lay);
+}
+static void read_draw(void)
+{
+    int at = rd_first(rd_at), n = rd_count(at);
+    SDL_SetRenderDrawColor(ren, 0x1c, 0x1c, 0x1c, 255);
+    SDL_RenderClear(ren);
+    for (int j = 0; j < n; j++) {
+        SDL_FRect q;
+        int i;
+        if (!read_rect(j, &q, &i)) continue;
+        SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+        SDL_RenderFillRectF(ren, &q);
+        if (i >= 0 && rd_tex[i].t) SDL_RenderCopyF(ren, rd_tex[i].t, NULL, &q);
+        if (i >= 0 && rd_sharp[j].t && rd_sharp[j].idx == rd_tex[i].idx && rd_sharp[j].z == rd_z && rd_sharp[j].ox == rd_ox && rd_sharp[j].oy == rd_oy)
+            SDL_RenderCopyF(ren, rd_sharp[j].t, NULL, &rd_sharp[j].at);
+    }
+    if (rd_note) { /* a page here is about to be painted, and that may take a while */
+        rbox(W / 2 - 110, H / 2 - 30, 220, 60, 14, 0, 0, 0);
+        text(font_big, "Opening ...", W / 2, H / 2 - 22, 1, (SDL_Color){ 235, 235, 235, 255 });
+    } else if (!bar_w && rd_z <= 1.001f) { /* the Brick: what the buttons do, and where in the book this is */
+        char buf[120];
+        if (n > 1) snprintf(buf, sizeof(buf), "%d - %d / %d    *B* back", at + 1, at + 2, npages);
+        else snprintf(buf, sizeof(buf), "%d / %d    *B* back", at + 1, npages);
+        guide_black(buf, H - 44, 36, (SDL_Color){ 200, 200, 200, 255 });
+    }
+}
+static void read_button(int b)
+{
+    if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT || b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER || b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) read_turn(1);
+    else if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || b == SDL_CONTROLLER_BUTTON_DPAD_UP) read_turn(-1);
+    else if (b == SDL_CONTROLLER_BUTTON_B) read_close();
+}
+/* the pen: a swipe turns the page; two taps right after each other make everything three times as large about that
+   spot, two more bring it back; while it is large, the pen drags the picture about */
+static void read_pen(void)
+{
+    static int was, far;
+    static float x0, y0, lx, ly, tx, ty;
+    static Uint32 t0, tap;
+    float x = pen.sx / ui_k, y = pen.sy / ui_k;
+    Uint32 now = SDL_GetTicks();
+    if (rd_pinch) { was = 0; tap = 0; return; } /* two fingers: the first of them was no tap and no swipe */
+    if (pen.touching) {
+        if (!was) { was = 1; far = 0; x0 = lx = x; y0 = ly = y; t0 = now; }
+        if (fabsf(x - x0) > 28 || fabsf(y - y0) > 28) far = 1;
+        if (far && rd_large() && !rd_to) { /* dragged about */
+            rd_ox += x - lx;
+            rd_oy += y - ly;
+            read_zoom(rd_z, 0, 0);
+            ui_dirty = 1;
+        }
+        lx = x; ly = y;
+        return;
+    }
+    if (!was) return;
+    was = 0;
+    if (!far && now - t0 < 400) { /* a tap */
+        if (tap && now - tap < 450 && fabsf(x - tx) < 60 && fabsf(y - ty) < 60) { /* the second of two */
+            tap = 0;
+            rd_to = rd_large() ? 1 : RD_ZOOM;
+            rd_fx = x;
+            rd_fy = y;
+            ui_dirty = 1;
+        } else { tap = now ? now : 1; tx = x; ty = y; }
+        return;
+    }
+    tap = 0;
+    if (!rd_large() && fabsf(x - x0) > 50 && fabsf(x - x0) > fabsf(y - y0) * 1.2f) read_turn(x < x0 ? 1 : -1);
+}
+/* called again and again. The sticks, as in the drawing: the left one moves the picture about, the right one, up and
+   down, makes it larger and smaller. After two taps it grows or shrinks smoothly. And when nothing else goes on, a
+   page is painted; before one that is on the screen, "Opening ..." is shown first. 1 if the picture changed */
+static int read_tick(float dt)
+{
+    float lx = axis(SDL_CONTROLLER_AXIS_LEFTX, 0), ly = axis(SDL_CONTROLLER_AXIS_LEFTY, 1), ry = axis(SDL_CONTROLLER_AXIS_RIGHTY, 4);
+    if (dt > 0.1f) dt = 0.1f; /* (after a page was painted) */
+    if (getenv("MANGADRAW_STICK") && sscanf(getenv("MANGADRAW_STICK"), "%f %f %f", &lx, &ly, &ry) == 3) dt = 0.03f; /* (to try the sticks) */
+    if (lx != 0 || ly != 0 || ry != 0) {
+        rd_to = 0;
+        if (ry != 0) read_zoom(rd_z * powf(2.0f, -ry * dt / 0.6f), W * 0.5f, H * 0.5f); /* up: larger, full deflection doubles it in about 0.6 s */
+        rd_ox -= lx * fabsf(lx) * 700.0f * dt; /* the further the stick is pushed, the faster */
+        rd_oy -= ly * fabsf(ly) * 700.0f * dt;
+        read_zoom(rd_z, 0, 0);
+        rd_note = 0;
+        rd_moved = SDL_GetTicks();
+        return 1;
+    }
+    if (rd_to) {
+        float z = rd_z + (rd_to - rd_z) * 0.35f;
+        if (fabsf(z - rd_to) <= 0.004f) { z = rd_to; rd_to = 0; }
+        read_zoom(z, rd_fx, rd_fy);
+        return 1;
+    }
+    if (!pen.touching && !rd_pinch && !ui_dirty) {
+        int idx, i, level, shown;
+        if (!read_next(&idx, &i, &level, &shown)) {
+            for (int j = 0; j < rd_count(rd_first(rd_at)); j++) /* spread far: what is on the screen, as fine as the screen */
+                if (SDL_TICKS_PASSED(SDL_GetTicks(), rd_moved + 350) && read_coarse(j)) { read_sharpen(j); return 1; } /* (not between two pushes of a stick) */
+            return 0;
+        }
+        if (shown && !rd_note) { /* first the note, on the screen; then the work */
+            char path[700];
+            struct stat sb;
+            thumb_file(path, sizeof(path), cur_book, page_ids[idx], 2);
+            if (level > 1 || stat(path, &sb) != 0) { rd_note = 1; return 1; } /* (one that is kept is there at once) */
+        }
+        rd_note = 0;
+        read_paint(idx, i, level);
+        return 1;
+    }
+    return 0;
+}
+
 static void ui_button(int b)
 {
     if (up_open) { up_button(b); return; }
@@ -12927,6 +13350,7 @@ static void ui_button(int b)
         if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { if (sel_book < nbooks) sel_book++; return; }
         if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) return;
         if (b == SDL_CONTROLLER_BUTTON_Y) { if (sel_book < nbooks) title_open(); return; }
+        if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { read_open(sel_book); return; } /* the book as it reads */
     }
     switch (b) {
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  if (*sel > 0) (*sel)--; break;
@@ -13154,7 +13578,7 @@ static void lib_draw(void)
     if (ex_open) { ex_draw(); return; }
     if (ab_open) { ab_draw(); return; }
     if (busy_msg[0] || export_msg[0]) { msg_draw(); return; }
-    const char *hint = "*Up / down* move    *A* open / add    *Y* title    *X* delete    *R1* export    *B* about    *MENU* quit";
+    const char *hint = "*Up / down* move    *A* open / add    *L1* read    *Y* title    *X* delete    *R1* export    *B* about    *MENU* quit";
     if (bar_w) hint = ""; /* a tablet: no words about buttons, only what has to be said */
     if (del_armed) hint = bar_w ? "" : "Press *X* again to delete. Any other button cancels.";
     if (export_msg[0]) hint = export_msg;
@@ -13326,6 +13750,8 @@ static int guide_part(const char *s, int n, int x, int y, int draw, SDL_Color c)
     TTF_SetFontStyle(font_small, TTF_STYLE_NORMAL);
     return w;
 }
+static int guide_one;  /* 1: all of it in one line, however much it is; 2: nothing is drawn, only measured */
+static int guide_wide; /* how wide it was, in one line */
 static void guide(const char *s, int cx, int y, int room, SDL_Color c)
 {
     enum { MAXI = 16, GAP = 26 };
@@ -13342,9 +13768,10 @@ static void guide(const char *s, int cx, int y, int room, SDL_Color c)
         n++;
         p = e;
     }
-    if (!n) return;
+    guide_wide = total;
+    if (!n || guide_one == 2) return;
     int first = n; /* how many stand in the first line */
-    if (n >= 5 || (n > 1 && total > room)) {
+    if (!guide_one && (n >= 5 || (n > 1 && total > room))) {
         int best = 1 << 30, run = 0;
         for (int k = 1; k < n; k++) {
             run += wid[k - 1] + (k > 1 ? GAP : 0);
@@ -13358,6 +13785,17 @@ static void guide(const char *s, int cx, int y, int room, SDL_Color c)
         x = cx - w / 2;
         for (; i < to; i++) { guide_part(at[i], len[i], x, first < n ? y - 20 + line * 28 : y, 1, c); x += wid[i] + GAP; }
     }
+}
+/* such a line in a black box of its own in the middle of the screen: the box is as wide as the words, which stay in one line */
+static void guide_black(const char *s, int y, int h, SDL_Color c)
+{
+    guide_one = 2;
+    guide(s, 0, 0, 0, c);
+    int bw = guide_wide + 48;
+    rbox(W / 2 - bw / 2, y, bw, h, 12, 0, 0, 0);
+    guide_one = 1;
+    guide(s, W / 2, y + h / 2 - 14, bw, c);
+    guide_one = 0;
 }
 
 /* what is being done, and how far it is */
@@ -13486,6 +13924,7 @@ static void ui_draw_body(void)
 {
     const SDL_Color white = { 235, 235, 235, 255 }, grey = { 150, 150, 150, 255 }, dark = { 40, 40, 40, 255 };
     if (mode == MODE_LIBRARY) { lib_draw(); return; }
+    if (mode == MODE_READ) { read_draw(); return; }
     if (mode == MODE_TITLE) { title_draw(); return; }
     if (mode == MODE_LINK) { link_draw(); return; }
     int in_book = (mode == MODE_BOOK);
@@ -14051,7 +14490,15 @@ static const char HELP_BOOKS[] =
     "-The last row makes a new book.\n"
     "B:-A open or add. Y the title. X delete: press it twice.\n"
     "B:-R1 export. MENU quits.\n"
-    "T:-The keys on the bar: delete (tap twice), title, export.\n"
+    "T:-The keys on the bar: read, delete (tap twice), title, export.\n"
+    "#Reading a book\n"
+    "A book can be shown as it reads: the first page alone, then the pages two by two. With the screen upright, one by one.\n"
+    "-Swipe to the left to turn on, to the right to turn back.\n"
+    "-Tap a spot twice: everything is shown three times as large about that spot. Drag to move about. Tap twice again to see the whole pages.\n"
+    "B:-L1 opens the reader for the chosen book. In it: LEFT and RIGHT turn the pages, B goes back.\n"
+    "B:-The sticks work as in the drawing: the left one moves the picture about, the right one, up and down, makes it larger and smaller.\n"
+    "T:-Two fingers make it larger and smaller, and move it about.\n"
+    "T:-The open book on the bar does it, for the book that is chosen. In the reader the keys on the bar turn the pages and go back.\n"
     "#Backup\n"
     "The last row of the export window here packs all books into one zip file.\n"
     "B:-It goes to Google Drive, folder MangaDraw, like an export.\n"
@@ -14134,6 +14581,7 @@ static SDL_Rect help_icon_rect(void)
 {
     int n = (int)(ICON_N * hud_k);
     SDL_Rect q = { W - 10 - n, mode == MODE_LIBRARY ? H - 10 - n : 10, n, n }; /* the list of books has it at the foot */
+    if (bar_w) return (SDL_Rect){ -1000, -1000, 0, 0 }; /* a tablet has it on its bar */
     return q;
 }
 static SDL_Rect help_rect(void)
@@ -14731,7 +15179,7 @@ static void tone_swatch(int t, int x, int y, int n, uint32_t color);
 static int obj_nset(int type) { return type == OT_IMAGE ? 7 : type == OT_PANELS ? 12 : type == OT_BUBBLE ? 9 : type == OT_TEXT ? 8 : type == OT_SOUND ? 8 : type == OT_EFFECT ? 6 : type == OT_GUIDE ? 5 : type == OT_3D ? 14 : type == OT_INK ? 1 : 0; }
 
 /* small pictures for keys, drawn with the graphics chip: on the tablet's bar and in the layers panel */
-enum { GL_UP, GL_DOWN, GL_LEFT, GL_RIGHT, GL_TICK, GL_CROSS, GL_PENCIL, GL_ORDER, GL_EXPORT, GL_SLIDERS, GL_EYE, GL_OPACITY, GL_RAISE, GL_LOWER, GL_MERGE, GL_WIDER, GL_NARROWER, GL_VTOP, GL_VFRONT, GL_VLEFT, GL_CAMERA, GL_SCALE, GL_DISTORT, GL_BRUSH, GL_MESH, GL_FLIPH, GL_FLIPV, GL_ASBOOK, GL_BYPAGE };
+enum { GL_UP, GL_DOWN, GL_LEFT, GL_RIGHT, GL_TICK, GL_CROSS, GL_PENCIL, GL_ORDER, GL_EXPORT, GL_SLIDERS, GL_EYE, GL_OPACITY, GL_RAISE, GL_LOWER, GL_MERGE, GL_WIDER, GL_NARROWER, GL_VTOP, GL_VFRONT, GL_VLEFT, GL_CAMERA, GL_SCALE, GL_DISTORT, GL_BRUSH, GL_MESH, GL_FLIPH, GL_FLIPV, GL_ASBOOK, GL_BYPAGE, GL_READ };
 static SDL_Color glyph_ink;
 static float gl_x, gl_y, gl_s;
 static void g_line(float ax, float ay, float bx, float by, float w)
@@ -14789,6 +15237,12 @@ static void glyph(int kind, float mx, float my, float s, SDL_Color ink)
         g_line(-5, 5, 7, -7, 8);
         g_line(9, -9, 12, -12, 8);
         g_tri(-14, 14, -9.4f, 3.8f, -3.8f, 9.4f);
+        break;
+    case GL_READ: /* an open book: the book as it reads */
+        for (int k = -1; k <= 1; k += 2) {
+            g_tri(k * 1.8f, -8, k * 15.0f, -12, k * 15.0f, 7); g_tri(k * 1.8f, -8, k * 15.0f, 7, k * 1.8f, 11); /* a page, falling away from the fold */
+            g_line(k * 1.8f, 14.5f, k * 15.0f, 10.5f, 2.6f);                                                 /* the cover under it */
+        }
         break;
     case GL_ASBOOK: /* two pages that face each other */
         for (int k = -1; k <= 1; k += 2) {
@@ -16047,14 +16501,7 @@ static void obj_overlay(void)
     if (!hint[0]) return; /* the panels need no words */
     hint_in(880);
     {   /* a black box as wide as the words, between the two icons in the corners */
-        char plain[200];
-        int n = 0, bw;
-        for (const char *c = hint; *c && n < (int)sizeof(plain) - 1; c++) if (*c != '*') plain[n++] = *c;
-        plain[n] = 0;
-        bw = text_w(font_small, plain) + 64;
-        if (bw > 880) bw = 880;
-        rbox(W / 2 - bw / 2, H - 58, bw, 44, 12, 0, 0, 0);
-        guide(hint, W / 2, H - 50, bw - 24, (SDL_Color){ 235, 235, 235, 255 });
+        guide_black(hint, H - 58, 44, (SDL_Color){ 235, 235, 235, 255 });
     }
     hint_out();
 }
@@ -17536,6 +17983,7 @@ static void button(int b)
     }
     if (mode == MODE_TITLE) { title_button(b); ui_dirty = 1; return; }
     if (mode == MODE_LINK) { link_button(b); return; }
+    if (mode == MODE_READ) { read_button(b); return; }
     ui_button(b);
     if (mode == MODE_DRAW) { /* a page was just opened */
         dirty_all();
@@ -17635,7 +18083,8 @@ static void fineliner_toggle(void)
  */
 enum { BK_NONE, BK_COLOR, BK_LAYERS, BK_TOOL, BK_VARIANT, BK_FILL, BK_SELECT, BK_WIDTH, BK_OPACITY, BK_PAGE, BK_UNDO, BK_REDO, BK_FLIPH, BK_FLIPV,
        BK_UP, BK_DOWN, BK_LEFT, BK_RIGHT, BK_A, BK_B, BK_X, BK_Y, BK_L1, BK_L2, BK_R1, BK_R2,
-       BK_COLOR2 }; /* the second colour: a key half as high, under the colour key */
+       BK_COLOR2,   /* the second colour: a key half as high, under the colour key */
+       BK_HELP };   /* the question mark: what is in use, explained */
 #define BAR_W 96
 #define BAR_SLOTS 14
 #define BAR_GRIP 34
@@ -17687,6 +18136,7 @@ static int bar_key0(int slot)
     int draw = mode == MODE_DRAW;
     int plain = draw && !panel_open && !lpanel_open && !sel_active;
     if (slot < 0 || slot >= BAR_SLOTS) return BK_NONE;
+    if (mode == MODE_READ) return slot == 0 ? BK_LEFT : slot == 1 ? BK_RIGHT : slot == BAR_SLOTS - 1 ? BK_B : BK_NONE; /* the reader: back, on, and out */
     if (mode == MODE_LIBRARY || mode == MODE_BOOK) { /* the lists: a tap chooses and opens, so only the keys with a job of their own,
                                                         one below the other from the top; back stays at the foot */
         int at = 0;
@@ -17696,7 +18146,7 @@ static int bar_key0(int slot)
             if (ex_open) keep = k == BK_UP || k == BK_DOWN || k == BK_A || k == BK_R1;     /* the export window */
             else if (pn_open) keep = arrow || k == BK_A || k == BK_L1;                     /* the page numbers */
             else if (moving) keep = arrow || k == BK_A || k == BK_Y;                       /* a page is being moved */
-            else keep = k == BK_X || k == BK_Y || k == BK_R1 || ((k == BK_L1 || k == BK_L2) && mode == MODE_BOOK);
+            else keep = k == BK_X || k == BK_Y || k == BK_R1 || k == BK_L1 || (k == BK_L2 && mode == MODE_BOOK); /* (L1: the book's settings; in the list of books the eye, the book as it reads) */
             if (keep && at++ == slot) return k;
         }
         return BK_NONE;
@@ -17738,6 +18188,7 @@ static int bar_half(void) { return mode == MODE_DRAW; }
    colour above it and back at the foot stand one place further down */
 static int bar_key(int slot)
 {
+    if (slot == BAR_SLOTS - 2 && help_can()) return BK_HELP; /* the question mark: right above the key at the foot */
     if (mode != MODE_DRAW || slot == 0 || slot == BAR_SLOTS - 1) return bar_key0(slot);
     if (slot == 1) return !lpanel_open && !sel_active && !lay_type[lay_active] && !(panel_open && panel_obj) ? BK_COLOR2 : BK_NONE;
     return bar_key0(slot - 1);
@@ -17776,6 +18227,7 @@ static void bar_do(int k)
     case BK_B: button(SDL_CONTROLLER_BUTTON_B); break;
     case BK_R1: button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER); break;
     case BK_R2: redo_button(); break;
+    case BK_HELP: if (help_open) help_close(); else help_show(); break;
     default: break;
     }
     ui_dirty = 1;
@@ -17822,7 +18274,7 @@ static void bar_tick(void)
 {
     if (bar_down < 0 || bar_down >= BAR_SLOTS) return;
     int k = bar_key(bar_down);
-    if (k < BK_UP || k > BK_RIGHT || !SDL_TICKS_PASSED(SDL_GetTicks(), bar_next)) return;
+    if (k < BK_UP || k > BK_RIGHT || mode == MODE_READ || !SDL_TICKS_PASSED(SDL_GetTicks(), bar_next)) return; /* (a page of the reader is turned once a tap) */
     bar_next = SDL_GetTicks() + 130;
     bar_do(k);
 }
@@ -17844,7 +18296,7 @@ static void list_glyph(int k, float mx, float my)
     case BK_Y:     glyph(mode == MODE_BOOK ? GL_ORDER : GL_PENCIL, mx, my, 1, black); break;       /* the order of the pages; a name */
     case BK_R1:    glyph(lp ? GL_RAISE : GL_EXPORT, mx, my, 1, black); break;
     case BK_R2:    glyph(GL_LOWER, mx, my, 1, black); break;
-    case BK_L1:    glyph(lp ? GL_EYE : GL_SLIDERS, mx, my, 1, black); break;                       /* show / hide; the book's settings */
+    case BK_L1:    glyph(lp ? GL_EYE : mode == MODE_LIBRARY ? GL_READ : GL_SLIDERS, mx, my, 1, black); break;                       /* show / hide; the book's settings */
     case BK_L2:    glyph(mode == MODE_BOOK ? (page_view ? GL_BYPAGE : GL_ASBOOK) : sl ? (sel_distort == 2 ? GL_MESH : sel_distort ? GL_DISTORT : GL_SCALE) : GL_OPACITY, mx, my, 1, black); break;
     case BK_FLIPH: glyph(GL_FLIPH, mx, my, 1, black); break;
     case BK_FLIPV: glyph(GL_FLIPV, mx, my, 1, black); break;
@@ -17892,10 +18344,10 @@ static void bar_draw(void)
             continue;
         }
         int objs = mode == MODE_DRAW && !panel_open && !lpanel_open && !sel_active && lay_type[lay_active];
-        int lists = mode == MODE_LIBRARY || mode == MODE_BOOK || (mode == MODE_DRAW && lpanel_open) || objs ||
+        int lists = mode == MODE_LIBRARY || mode == MODE_BOOK || mode == MODE_READ || (mode == MODE_DRAW && lpanel_open) || objs ||
                     (mode == MODE_DRAW && sel_active && !panel_open); /* there the keys are pictures */
         int view = objs && lay_type[lay_active] == OT_3D ? (int)H3_X(&lay_obj[lay_active])[4] : -1; /* a 3D helper's view */
-        if (k >= BK_UP && k != BK_B && !lists) { /* a key with the name of a button of the Brick */
+        if (k >= BK_UP && k != BK_B && k != BK_HELP && !lists) { /* a key with the name of a button of the Brick */
             if (down) rbox(q.x, q.y, q.w, q.h, 10, 255, 140, 0); else rbox(q.x, q.y, q.w, q.h, 10, 58, 58, 58);
             int c = down ? 0 : 235;
             if (k == BK_UP) for (int i = 0; i < 10; i++) box(cx - i, cy - 5 + i, 2 * i + 1, 1, c, c, c);
@@ -17910,7 +18362,7 @@ static void bar_draw(void)
         int side = q.h < q.w ? q.h : q.w, top = q.y + (q.h - side) / 2;
         float sc = (float)side / ICON_N;
         int pict = mode == MODE_DRAW && lay_type[lay_active] == OT_IMAGE;
-        int on = (k == BK_FILL && tool_lasso) || (pict && ((k == BK_TOOL && img_tool == 1) || (k == BK_FILL && img_tool == 2))) || (k == BK_SELECT && tool_select) || (k == BK_PAGE && overview) ||
+        int on = (k == BK_HELP && help_open) || (k == BK_FILL && tool_lasso) || (pict && ((k == BK_TOOL && img_tool == 1) || (k == BK_FILL && img_tool == 2))) || (k == BK_SELECT && tool_select) || (k == BK_PAGE && overview) ||
                  (k == BK_COLOR && panel_open && !panel_sec) || (k == BK_LAYERS && lpanel_open) ||
                  (view >= 0 && k == (view == 1 ? BK_UP : view == 2 ? BK_DOWN : view == 3 ? BK_LEFT : BK_RIGHT)) ||
                  (lists && mode != MODE_DRAW && ((k == BK_Y && moving) || (k == BK_R1 && ex_open) || (k == BK_L1 && pn_open)));
@@ -17927,9 +18379,9 @@ static void bar_draw(void)
             SDL_RenderCopy(ren, icon_tex[2], NULL, &iq);
             glyph(GL_BRUSH, ix + ICON_N * 0.5f, iy + ICON_N * 0.5f, 1, (SDL_Color){ 0, 0, 0, 255 });
             break;
-        case BK_VARIANT: case BK_UNDO: case BK_REDO: /* heavy letters: V its variant, U undo, R redo */
+        case BK_VARIANT: case BK_UNDO: case BK_REDO: case BK_HELP: /* heavy letters: V its variant, U undo, R redo; the question mark */
             SDL_RenderCopy(ren, icon_tex[2], NULL, &iq);
-            bar_letter(k == BK_VARIANT ? 'V' : k == BK_UNDO ? 'U' : 'R', ix + ICON_N / 2, iy + ICON_N / 2);
+            bar_letter(k == BK_VARIANT ? 'V' : k == BK_UNDO ? 'U' : k == BK_HELP ? '?' : 'R', ix + ICON_N / 2, iy + ICON_N / 2);
             break;
         case BK_LAYERS: { /* sheets lying one on the other */
             int mx = ix + ICON_N / 2, my = iy + ICON_N / 2;
@@ -18088,6 +18540,7 @@ static void finger(const SDL_Event *e)
         id[n] = f; fx[n] = x; fy[n] = y;
         n++;
         if (n == 2) {
+            if (mode == MODE_READ) { rd_pinch = 1; rd_to = 0; }
             if (tapping) { tapping = 0; pen_at(fx[0], fy[0], 0, 0, 0); }
             moving_view = mode == MODE_DRAW && !panel_open && !lpanel_open && !overview && !pen.touching && !cur && !help_open;
         } else if (finger_taps(x, y)) {
@@ -18124,6 +18577,16 @@ static void finger(const SDL_Event *e)
             need_present = 1;
             return;
         }
+        if (n == 2 && rd_pinch && mode == MODE_READ) { /* the reader: larger and smaller, and moved about; it is not turned */
+            float ox = (fx[0] + fx[1]) * 0.5f, oy = (fy[0] + fy[1]) * 0.5f, od = hypotf(fx[0] - fx[1], fy[0] - fy[1]);
+            fx[i] = x; fy[i] = y;
+            float mx = (fx[0] + fx[1]) * 0.5f, my = (fy[0] + fy[1]) * 0.5f, nd = hypotf(fx[0] - fx[1], fy[0] - fy[1]);
+            rd_ox += (mx - ox) / ui_k;
+            rd_oy += (my - oy) / ui_k;
+            read_zoom(od > 24 && nd > 24 ? rd_z * nd / od : rd_z, mx / ui_k, my / ui_k);
+            ui_dirty = 1;
+            return;
+        }
         fx[i] = x; fy[i] = y;
         if (tapping && i == 0) {
             if (mode == MODE_DRAW && !panel_open && !lpanel_open && !help_open) { tapping = 0; pen_at(x, y, 0, 0, 0); } /* the panel it tapped has closed */
@@ -18135,6 +18598,7 @@ static void finger(const SDL_Event *e)
     if (tapping && i == 0) { tapping = 0; pen_at(x, y, 0, 0, 0); }
     if (i == 0 && n == 2) { id[0] = id[1]; fx[0] = fx[1]; fy[0] = fy[1]; }
     n--;
+    if (n == 0) rd_pinch = 0;
     if (moving_view && fabsf(view_rot) < 0.07f && view_rot != 0) { view_turn(0); need_present = 1; } /* nearly upright: upright */
     moving_view = 0;
 }
@@ -18189,6 +18653,19 @@ static void screen_turn(int ow, int oh);
 static void script_step(void)
 {
     char c = script[script_pos++];
+    if (c == '\'' && getenv("MANGADRAW_READ")) { /* (to try the reader: in the list it opens the chosen book; in the reader the pen rests at "x y") */
+        float x = 0, y = 0;
+        if (mode == MODE_LIBRARY) read_open(sel_book);
+        else if (mode == MODE_READ) {
+            while (read_make()) { }
+            if (sscanf(getenv("MANGADRAW_READ"), "%f %f", &x, &y) == 2) read_zoom(getenv("MANGADRAW_ZOOM") ? (float)atof(getenv("MANGADRAW_ZOOM")) : RD_ZOOM, x, y);
+            while (read_make()) { }
+            if (!getenv("MANGADRAW_BLUNT")) for (int j = 0; j < 2; j++) if (read_coarse(j)) read_sharpen(j);
+            if (getenv("MANGADRAW_NOTE")) rd_note = 1;
+            ui_dirty = 1;
+        }
+        return;
+    }
     if (c == '\'' && getenv("MANGADRAW_DRAG")) { /* a picture: MANGADRAW_DRAG holds what the pen does, one per key, as "handle dx dy" in pixels, or "s k" for setting k */
         if (mode == MODE_DRAW && lay_type[lay_active] == OT_IMAGE) do {
             static int at;
@@ -18914,6 +19391,7 @@ int main(int argc, char **argv)
     }
 #else
     if (getenv("MANGADRAW_STORE")) { mkdir(data_dir, 0755); store_begin(); }
+    else store_mend(); /* not a tablet: the books stay where they are, and nothing is asked */
 #endif
     if (tab && sscanf(tab, "%dx%d", &tw, &th) == 2 && tw > 0 && th > 0) { tablet = 1; W = tw; H = th; }
     else if (SDL_GetCurrentDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0 && !script) { W = dm.w; H = dm.h; }
@@ -19118,6 +19596,7 @@ int main(int argc, char **argv)
         if (mode == MODE_BOOK && thumb_make_next(at_rest)) ui_dirty = 1;
         if (mode == MODE_LIBRARY && lib_thumb_make_next(at_rest)) ui_dirty = 1;
         if (mode == MODE_LINK && link_tick()) ui_dirty = 1;
+        if (mode == MODE_READ && read_tick(dt)) ui_dirty = 1;
         if (mode == MODE_LIBRARY && up_tick()) ui_dirty = 1;
         if (mode == MODE_LIBRARY && rs_tick()) ui_dirty = 1;
         if (mode == MODE_LIBRARY && store_tick()) ui_dirty = 1;
