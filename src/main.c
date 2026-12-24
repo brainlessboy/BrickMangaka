@@ -108,7 +108,7 @@ static int brush_mod(int b) { return b == BR_BLUR ? 1 : b == BR_SMEAR ? 2 : 0; }
  *   OB_TIN, OB_TOUT  how long the line takes to swell at its start and to thin out at its end, 0..3
  */
 #define OB_FLAG 0x40000000
-#define OB_MASK 0x40ffffff
+#define OB_MASK 0x7fffffff /* (the six bits above the settings say which tip of one's own making it has, see below) */
 enum { OB_TIP, OB_ANGLE, OB_POINTS, OB_PSIZE, OB_SCAT, OB_STRAY, OB_PMIN, OB_OPAC, OB_TIN, OB_TOUT, OB_FIELDS };
 static const unsigned char ob_shift[OB_FIELDS] = { 0, 3, 7, 10, 12, 14, 16, 19, 20, 22 }, ob_bits[OB_FIELDS] = { 3, 4, 3, 2, 2, 2, 3, 1, 2, 2 };
 static const unsigned char ob_count[OB_FIELDS] = { 5, 12, 7, 3, 4, 3, 6, 2, 4, 4 }; /* how many values each can take */
@@ -125,6 +125,111 @@ static int ob_valid(uint32_t b)
     return 1;
 }
 #define OB_NEW (OB_FLAG | (1 << 16)) /* what a new one starts as: the round pen */
+/*
+ * A tip of one's own making: up to TIP_N shapes laid down together, each a round dot, an oval dot or a line, each
+ * with its place within the brush's width, its size, the way it is turned and how opaque it is. Where shapes are
+ * not fully opaque they are laid down one after the other, so that what overlaps grows darker. A shape is one
+ * number: kind (0 none, 1 round, 2 oval, 3 line), x and y (-31..31, of 31 to the brush's radius), size (1..31,
+ * likewise: a dot's radius, half the length of an oval or a line), angle in steps of 15 degrees, opacity (0..3:
+ * 100, 75, 50, 25 %) and how flat an oval is (0..2).
+ * The settings a brush is made of fit into its number; a tip does not. So the tips used on a page are kept in
+ * the page file (as REC_LNAME records under a number no layer has: a version that does not know them passes
+ * them over), and a line's brush number says which of them it was drawn with: 1..PAGE_TIPS. TIP_PEN is the tip
+ * the pen holds now: it becomes a tip of the page when a line is begun.
+ */
+#define TIP_N 8
+#define OB_TIPBITS 0x3f000000
+#define TIP_PEN 63
+#define PAGE_TIPS 62
+#define TIP_REC 0x54500000u
+static uint32_t page_tip[PAGE_TIPS][TIP_N];
+static int page_ntip;
+static uint32_t pen_tip[TIP_N];
+static int tip_only = -1;  /* while pieces are made: only this shape of the tip (-1: all of them) */
+/*
+ * A tone of one's own drawing: a square that repeats, with shapes and lines drawn into it (see the tone designer,
+ * tz_tap). What is in the square is a row of bytes: its length in the first two, then one piece after the other.
+ * A piece begins with its kind in the low four bits (bit 7: filled, bit 6: a drawn line that closes). Kind 0 is a
+ * line drawn by hand: how thick, how many points, where it starts (x, y in 256ths of the square), then from each
+ * point to the next as two signed bytes. The others are ready shapes: x, y, size, the way it is turned (in steps
+ * of 15 degrees), how thick its outline is. Whatever leaves the square at one side comes in at the other.
+ * Like the tips of brushes these are kept with the page that uses them (REC_LNAME records under numbers no layer
+ * has). A line drawn with one has the spacing of even dots, and after its hundredths of a mm the number of the
+ * drawing: 47 plus its place in the page's table, or MOT_PEN for the one the pen holds, which becomes one of the
+ * page's when a line is begun. (A version that does not know of this draws round dots, as far apart and as dense.)
+ */
+#define MOT_BYTES 2048 /* (its first two bytes say how many of the others are used) */
+#define PAGE_MOTS 51
+#define MOT_PEN 99
+#define MOT_REC 0x4d500000u
+#define MOT_N 128      /* the square as a picture: so many pixels, and smaller ones for when it is seen from afar */
+#define MOT_LEVELS 6
+typedef struct MotMap { uint8_t *lv[MOT_LEVELS]; float mean; uint32_t hash; const uint8_t *blob; } MotMap;
+static uint8_t page_mot[PAGE_MOTS][MOT_BYTES];
+static int mot_size(const uint8_t *blob) { int n = (blob[0] & 7) << 8 | blob[1]; return n > MOT_BYTES - 2 ? MOT_BYTES - 2 : n; }
+static void mot_size_set(uint8_t *blob, int n) { blob[0] = (uint8_t)((blob[0] & 0xf8) | (n >> 8)); blob[1] = (uint8_t)n; }
+/* (the upper bits of the first byte: the way the squares are turned on the page, in steps of 15 degrees) */
+static int mot_angle(const uint8_t *blob) { return (blob[0] >> 3) % 24; }
+static void mot_angle_set(uint8_t *blob, int a) { blob[0] = (uint8_t)((blob[0] & 7) | ((((a % 24) + 24) % 24) << 3)); }
+static int page_nmot;
+static MotMap page_mot_map[PAGE_MOTS];
+static uint64_t page_mot_dirty;   /* bit k: the picture of the page's drawing k is to be made afresh */
+static const MotMap *mot_view;    /* the drawing MOT_PEN stands for, where one is shown that is no page's */
+
+/* (above a tip's first shape, where no shape has anything: how opaque the lightest touch of the brush is, 0..9
+   tenths - it goes with the tip because the brush's own number has no room left for it) */
+#define TIP_HI 0x78000000u
+static int tp_kind(uint32_t t) { return (int)(t & 3); }
+static float tp_x(uint32_t t) { return ((int)((t >> 2) & 63) - 31) / 31.0f; }
+static float tp_y(uint32_t t) { return ((int)((t >> 8) & 63) - 31) / 31.0f; }
+static float tp_size(uint32_t t) { return (float)((t >> 14) & 31) / 31.0f; }
+static int tp_ang(uint32_t t) { return (int)((t >> 19) & 15); }
+static int tp_op(uint32_t t) { return (int)((t >> 23) & 3); }
+static int tp_flat(uint32_t t) { return (int)((t >> 25) & 3); }
+static uint32_t tp_make(int kind, int x, int y, int size, int ang, int op, int flat)
+{
+    x = x < -31 ? -31 : x > 31 ? 31 : x; y = y < -31 ? -31 : y > 31 ? 31 : y;
+    size = size < 1 ? 1 : size > 31 ? 31 : size;
+    return (uint32_t)kind | ((uint32_t)(x + 31) << 2) | ((uint32_t)(y + 31) << 8) | ((uint32_t)size << 14) | ((uint32_t)(((ang % 12) + 12) % 12) << 19) |
+           ((uint32_t)(op & 3) << 23) | ((uint32_t)(flat > 2 ? 2 : flat < 0 ? 0 : flat) << 25);
+}
+/* a tip read from a file: only shapes there are, and those at the front */
+static void tip_clean(uint32_t *t)
+{
+    int n = 0;
+    const uint32_t hi = t[0] & TIP_HI;
+    for (int i = 0; i < TIP_N; i++) {
+        uint32_t v = t[i];
+        if (!tp_kind(v)) continue;
+        t[n++] = tp_make(tp_kind(v), (int)((v >> 2) & 63) - 31, (int)((v >> 8) & 63) - 31, (int)((v >> 14) & 31), tp_ang(v), tp_op(v), tp_flat(v));
+    }
+    for (; n < TIP_N; n++) t[n] = 0;
+    t[0] |= hi;
+}
+static const uint32_t *tip_of(int b)
+{
+    if (!brush_own(b)) return NULL;
+    int i = (b >> 24) & 63;
+    const uint32_t *t = i == TIP_PEN ? pen_tip : (i >= 1 && i <= page_ntip) ? page_tip[i - 1] : NULL;
+    return t && tp_kind(t[0]) ? t : NULL;
+}
+/* how opaque the lightest touch of a brush of one's own is, in tenths (0: next to nothing) */
+static int brush_low(int b)
+{
+    if (!brush_own(b)) return 0;
+    int i = (b >> 24) & 63;
+    const uint32_t *t = i == TIP_PEN ? pen_tip : (i >= 1 && i <= page_ntip) ? page_tip[i - 1] : NULL;
+    int v = t ? (int)((t[0] & TIP_HI) >> 27) : 0;
+    return v > 9 ? 9 : v;
+}
+static int tip_op256(uint32_t t) { static const int o[4] = { 256, 192, 128, 64 }; return o[tp_op(t)]; }
+/* whether the shapes of a tip must be laid down one after the other: one of them lets what is below show through */
+static int tip_layered(const uint32_t *t)
+{
+    for (int i = 0; t && i < TIP_N; i++)
+        if (tp_kind(t[i]) && tp_op(t[i])) return 1;
+    return 0;
+}
 static int stroke_mod(const Stroke *s) { return (s->fill || s->erase_r > 0) ? 0 : brush_mod(s->brush); }
 /* how far a softening line of radius R (pixels) averages: so many pixels to each side, three times over */
 static int blur_r(float R) { int r = (int)(R * 0.5f + 0.5f); return r < 1 ? 1 : r; }
@@ -465,6 +570,8 @@ static void page_load(int book, int page)
     page_paper.fmt = -1; /* the book's paper, unless the file says otherwise */
     page_color = 0xffffff;
     page_nopaper = 0;
+    page_ntip = 0;
+    page_nmot = 0;
     paper_apply(&page_paper);
     page_len = 0;
     page_legacy = 0;
@@ -632,6 +739,18 @@ static void page_load(int book, int page)
                         nm[i] = (char)toupper((unsigned char)nm[i]); /* layer names are capitals only */
                     }
                     memcpy(lay_name[id], nm, sizeof(nm));
+                } else if ((id & 0xffff0000u) == TIP_REC && (id & 0xffff) >= 1 && (id & 0xffff) <= PAGE_TIPS) { /* a brush tip used on this page */
+                    int t = (int)(id & 0xffff);
+                    memcpy(page_tip[t - 1], nm, sizeof(page_tip[0]));
+                    tip_clean(page_tip[t - 1]);
+                    for (; page_ntip < t - 1; page_ntip++) memset(page_tip[page_ntip], 0, sizeof(page_tip[0])); /* (none left out, as a rule) */
+                    if (page_ntip < t) page_ntip = t;
+                } else if ((id & 0xffff0000u) == MOT_REC && ((id >> 8) & 0xff) >= 1 && ((id >> 8) & 0xff) <= PAGE_MOTS && (id & 0xff) < MOT_BYTES / 32) {
+                    int t = (int)((id >> 8) & 0xff), part = (int)(id & 0xff); /* a tone of one's own drawing used on this page, a part of it */
+                    for (; page_nmot < t; page_nmot++) memset(page_mot[page_nmot], 0, MOT_BYTES);
+                    if (!part) memset(page_mot[t - 1], 0, MOT_BYTES);
+                    memcpy(page_mot[t - 1] + part * 32, nm, 32);
+                    page_mot_dirty |= 1ull << (t - 1);
                 }
                 good = ftell(f);
                 continue;
@@ -804,6 +923,19 @@ static long layers_write(FILE *f)
         fwrite(oh, 4, 3, f);
         len += 12;
     }
+    for (int t = 0; t < page_nmot; t++) /* the tones of one's own drawing used on the page: as many parts as each needs */
+        for (int part = 0; part * 32 < 2 + mot_size(page_mot[t]); part++) {
+            uint32_t nh[2] = { REC_LNAME, MOT_REC | (uint32_t)((t + 1) << 8) | (uint32_t)part };
+            fwrite(nh, 4, 2, f);
+            fwrite(page_mot[t] + part * 32, 1, 32, f);
+            len += 40;
+        }
+    for (int t = 0; t < page_ntip; t++) { /* the brush tips used on the page */
+        uint32_t nh[2] = { REC_LNAME, TIP_REC | (uint32_t)(t + 1) };
+        fwrite(nh, 4, 2, f);
+        fwrite(page_tip[t], 1, sizeof(page_tip[0]), f);
+        len += 8 + (long)sizeof(page_tip[0]);
+    }
     if (page_paper.fmt >= 0) { /* the page's own paper */
         uint32_t ph[3] = { REC_PAPER, (uint32_t)page_paper.fmt, (uint32_t)page_paper.land };
         fwrite(ph, 4, 3, f);
@@ -821,7 +953,7 @@ static long layers_write(FILE *f)
 
 static int layers_are_default(void)
 {
-    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_op[0] == 100 && lay_active == 0 && !lay_name[0][0] && page_paper.fmt < 0 && page_color == 0xffffff && !page_nopaper;
+    return lay_n == 1 && lay_order[0] == 0 && lay_type[0] == OT_INK && lay_vis[0] && lay_op[0] == 100 && lay_active == 0 && !lay_name[0][0] && page_paper.fmt < 0 && page_color == 0xffffff && !page_nopaper && page_ntip == 0 && page_nmot == 0;
 }
 
 /* the layers changed: remember that in the page file */
@@ -831,6 +963,20 @@ static void layers_save(void)
     page_len += layers_write(page_fp);
     fflush(page_fp);
     fsync(fileno(page_fp));
+}
+
+/* the brush a line is drawn with on this page: the tip the pen holds becomes one of the page's tips */
+static int brush_on_page(int b)
+{
+    if (!brush_own(b) || ((b >> 24) & 63) != TIP_PEN) return b;
+    b &= ~OB_TIPBITS;
+    if (!pen_tip[0]) return b;
+    for (int t = 0; t < page_ntip; t++)
+        if (!memcmp(page_tip[t], pen_tip, sizeof(pen_tip))) return b | ((t + 1) << 24);
+    if (page_ntip >= PAGE_TIPS) { printf("brush: this page holds %d tips already, the line is drawn without one\n", PAGE_TIPS); return b; }
+    memcpy(page_tip[page_ntip++], pen_tip, sizeof(pen_tip));
+    layers_save();
+    return b | (page_ntip << 24);
 }
 
 static void page_append(Stroke *s)
@@ -1161,10 +1307,15 @@ typedef struct {
     int alpha2;
     int grp;            /* the group of its stroke (layers merged into one), 0 = none */
     int sid;            /* number of the stroke it belongs to */
+    int sub;            /* 0, or the shape of the brush's tip it comes from, plus one: each shape is laid down by itself */
     uint32_t color;     /* 0xRRGGBB */
     int alpha;          /* opacity, 0..256 */
     float tone_pitch, tone_density, tone_r; /* halftone: dot spacing (0 = solid), density, dot radius in mm */
     int tone_kind;      /* which pattern the tone is (0 = even dots) */
+    int tone_code;      /* even dots: 0 = round, on a grid turned by 45 degrees; otherwise their shape and the grid's angle, see seg_tone */
+    int tone_shape;     /* 0 round, 1 square, 2 diamond, 3 lines */
+    const struct MotMap *tone_map; /* a tone of one's own drawing: its pictures (then the dots do not count) */
+    float tone_ca, tone_sa; /* the way the grid is turned */
     float gy0, gy1;     /* a tone that changes from top to bottom: the top and bottom of its shape, page mm */
     const float *poly;  /* a filled shape instead of a line: its outline as x, y pairs in pixels ... */
     int poly_n;         /* ... and how many points (0 = a line segment) */
@@ -1175,6 +1326,191 @@ typedef struct {
     int img_w;          /* ... and how wide that picture is */
     const struct PicMap *pic; /* a filled shape that shows a picture brought in, instead of one colour: which, and how it lies */
 } Seg;
+
+/* ---- tones of one's own drawing: from the bytes to lines and shapes, and from those to a picture ---- */
+typedef struct { float x[70], y[70]; int n, mode; float w; } MotPath; /* mode: 0 filled, 1 a line, 2 a line that closes */
+#define MOT_STAMPS 12
+static const char *mot_stamp_name[MOT_STAMPS + 1] = { "", "DOT", "RING", "OVAL", "LINE", "SQUARE", "TRIANGLE", "STAR", "LEAF", "HEART", "DROP", "DIAMOND", "CROSS" };
+/* how many bytes the piece at e takes (0: none, or broken), with so many left */
+static int mot_len(const uint8_t *e, int left)
+{
+    if (left < 6) return 0;
+    if (e[0] & 15) return (e[0] & 15) <= MOT_STAMPS ? 6 : 0;
+    int n = e[2] < 2 || e[2] > 64 ? 0 : 5 + 2 * (e[2] - 1);
+    return n && n <= left ? n : 0;
+}
+static float mot_thick(int b) { return b / 255.0f * 0.2f + 0.004f; }
+/* the piece at e as points, in squares (0..1 is the square; it may reach out of it) */
+static void mot_path(const uint8_t *e, MotPath *p)
+{
+    int kind = e[0] & 15, filled = e[0] >> 7;
+    p->n = 0;
+    if (!kind) {
+        int x = e[3], y = e[4];
+        p->w = mot_thick(e[1]);
+        p->mode = filled ? 0 : (e[0] & 64) ? 2 : 1;
+        for (int i = 0; i < e[2]; i++) {
+            if (i) { x += (int8_t)e[5 + 2 * (i - 1)]; y += (int8_t)e[6 + 2 * (i - 1)]; }
+            p->x[p->n] = x / 256.0f; p->y[p->n++] = y / 256.0f;
+        }
+        return;
+    }
+    float ux[40], uy[40];
+    int n = 0;
+    const float PI = 3.14159265f;
+    switch (kind) {
+    default:
+    case 1: case 2: case 3:
+        for (; n < 28; n++) { ux[n] = cosf(n * 2 * PI / 28); uy[n] = sinf(n * 2 * PI / 28) * (kind == 3 ? 0.5f : 1); }
+        break;
+    case 4: ux[0] = -1; uy[0] = 0; ux[1] = 1; uy[1] = 0; n = 2; break;
+    case 5: for (; n < 4; n++) { ux[n] = (n == 0 || n == 3) ? -0.8f : 0.8f; uy[n] = n < 2 ? -0.8f : 0.8f; } break;
+    case 6: for (; n < 3; n++) { ux[n] = sinf(n * 2 * PI / 3); uy[n] = -cosf(n * 2 * PI / 3); } break;
+    case 7: for (; n < 10; n++) { float r = (n & 1) ? 0.42f : 1; ux[n] = r * sinf(n * PI / 5); uy[n] = -r * cosf(n * PI / 5); } break;
+    case 8:
+        for (; n < 12; n++) { ux[n] = 2 * n / 12.0f - 1; uy[n] = -0.42f * sinf(PI * n / 12.0f); }
+        for (; n < 24; n++) { ux[n] = 1 - 2 * (n - 12) / 12.0f; uy[n] = 0.42f * sinf(PI * (n - 12) / 12.0f); }
+        break;
+    case 9:
+        for (; n < 32; n++) {
+            float t = n * 2 * PI / 32, sn = sinf(t);
+            ux[n] = 16 * sn * sn * sn / 17; uy[n] = -(13 * cosf(t) - 5 * cosf(2 * t) - 2 * cosf(3 * t) - cosf(4 * t)) / 17;
+        }
+        break;
+    case 10:
+        for (; n < 28; n++) { float t = n * 2 * PI / 28, h = sinf(t * 0.5f); ux[n] = 0.75f * sinf(t) * h * h; uy[n] = cosf(t); }
+        break;
+    case 11: ux[0] = 0; uy[0] = -1; ux[1] = 0.6f; uy[1] = 0; ux[2] = 0; uy[2] = 1; ux[3] = -0.6f; uy[3] = 0; n = 4; break;
+    case 12: {
+        static const float cx[12] = { -0.3f, 0.3f, 0.3f, 1, 1, 0.3f, 0.3f, -0.3f, -0.3f, -1, -1, -0.3f };
+        static const float cy[12] = { -1, -1, -0.3f, -0.3f, 0.3f, 0.3f, 1, 1, 0.3f, 0.3f, -0.3f, -0.3f };
+        for (; n < 12; n++) { ux[n] = cx[n]; uy[n] = cy[n]; }
+        break;
+    }
+    }
+    float th = e[4] * (PI / 12.0f), c = cosf(th), sn = sinf(th), size = e[3] / 255.0f * 0.5f;
+    for (int i = 0; i < n; i++) {
+        p->x[i] = e[1] / 256.0f + size * (ux[i] * c - uy[i] * sn);
+        p->y[i] = e[2] / 256.0f + size * (ux[i] * sn + uy[i] * c);
+    }
+    p->n = n;
+    p->w = mot_thick(e[5]);
+    p->mode = kind == 4 ? 1 : (kind == 2 || !filled) ? 2 : 0;
+}
+/* how far a place is from the line of a path, and whether it lies inside the path taken as a shape */
+static float mot_dist(const MotPath *p, float x, float y, int *inside)
+{
+    float best = 1e9f;
+    int in = 0, last = p->mode == 1 ? p->n - 1 : p->n;
+    for (int i = 0; i < p->n; i++) {
+        int j = (i + 1) % p->n;
+        float ax = p->x[i], ay = p->y[i], bx = p->x[j], by = p->y[j];
+        if ((ay > y) != (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay)) in = !in;
+        if (i >= last) continue;
+        float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy, t = l2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        float ex = x - ax - t * dx, ey = y - ay - t * dy, d = ex * ex + ey * ey;
+        if (d < best) best = d;
+    }
+    if (inside) *inside = in;
+    return sqrtf(best);
+}
+/* the square as a picture of n by n pixels: how much of each is inked */
+static void mot_raster(const uint8_t *blob, uint8_t *out, int n)
+{
+    memset(out, 0, (size_t)n * n);
+    for (int at = 2, len; at < 2 + mot_size(blob) && (len = mot_len(blob + at, 2 + mot_size(blob) - at)) > 0; at += len) {
+        MotPath p;
+        mot_path(blob + at, &p);
+        if (p.n < 2) continue;
+        float lox = 1e9f, loy = 1e9f, hix = -1e9f, hiy = -1e9f, hw = p.mode ? p.w * 0.5f : 0;
+        for (int i = 0; i < p.n; i++) {
+            if (p.x[i] < lox) lox = p.x[i];
+            if (p.y[i] < loy) loy = p.y[i];
+            if (p.x[i] > hix) hix = p.x[i];
+            if (p.y[i] > hiy) hiy = p.y[i];
+        }
+        int x0 = (int)floorf((lox - hw) * n) - 1, y0 = (int)floorf((loy - hw) * n) - 1, x1 = (int)ceilf((hix + hw) * n) + 1, y1 = (int)ceilf((hiy + hw) * n) + 1;
+        if (x1 - x0 > 3 * n || y1 - y0 > 3 * n) continue;
+        for (int py = y0; py < y1; py++)
+            for (int px = x0; px < x1; px++) {
+                float cov;
+                if (p.mode) {
+                    cov = (hw - mot_dist(&p, (px + 0.5f) / n, (py + 0.5f) / n, NULL)) * n + 0.5f;
+                    if (cov <= 0) continue;
+                    if (cov > 1) cov = 1;
+                } else {
+                    int k = 0, in;
+                    for (int sub = 0; sub < 4; sub++) {
+                        float sx = (px + 0.25f + 0.5f * (sub & 1)) / n, sy = (py + 0.25f + 0.5f * (sub >> 1)) / n;
+                        int c = 0;
+                        for (int i = 0; i < p.n; i++) {
+                            int j = i + 1 == p.n ? 0 : i + 1;
+                            if ((p.y[i] > sy) != (p.y[j] > sy) && sx < p.x[i] + (p.x[j] - p.x[i]) * (sy - p.y[i]) / (p.y[j] - p.y[i])) c = !c;
+                        }
+                        k += c;
+                    }
+                    (void)in;
+                    if (!k) continue;
+                    cov = k * 0.25f;
+                }
+                uint8_t *o = &out[(size_t)(((py % n) + n) % n) * n + (((px % n) + n) % n)], v = (uint8_t)(cov * 255.0f + 0.5f);
+                if (v > *o) *o = v;
+            }
+    }
+}
+static uint32_t mot_hash(const uint8_t *blob)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 2 + mot_size(blob) && i < MOT_BYTES; i++) h = (h ^ blob[i]) * 16777619u;
+    return h ? h : 1;
+}
+/* the pictures of a drawing, large and small, made afresh if the drawing is another than they show */
+static void mot_build(MotMap *m, const uint8_t *blob)
+{
+    uint32_t h = mot_hash(blob);
+    if (m->lv[0] && m->hash == h && m->blob == blob) return;
+    for (int l = 0; l < MOT_LEVELS; l++)
+        if (!m->lv[l]) m->lv[l] = malloc((size_t)(MOT_N >> l) * (MOT_N >> l));
+    for (int l = 0; l < MOT_LEVELS; l++)
+        if (!m->lv[l]) { m->hash = 0; return; }
+    mot_raster(blob, m->lv[0], MOT_N);
+    for (int l = 1; l < MOT_LEVELS; l++) {
+        int n = MOT_N >> l;
+        const uint8_t *a = m->lv[l - 1];
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++)
+                m->lv[l][y * n + x] = (uint8_t)((a[2 * y * 2 * n + 2 * x] + a[2 * y * 2 * n + 2 * x + 1] + a[(2 * y + 1) * 2 * n + 2 * x] + a[(2 * y + 1) * 2 * n + 2 * x + 1] + 2) >> 2);
+    }
+    long sum = 0;
+    for (int i = 0; i < MOT_N * MOT_N; i++) sum += m->lv[0][i];
+    m->mean = sum / (255.0f * MOT_N * MOT_N);
+    m->hash = h;
+    m->blob = blob;
+}
+/* how much is inked at a place given in squares, where a pixel of the screen takes so many pixels of the picture */
+static inline float mot_sample(const MotMap *m, float u, float v, float per)
+{
+    int l = 0;
+    while (l < MOT_LEVELS - 1 && per > 1.4f) { l++; per *= 0.5f; }
+    int n = MOT_N >> l;
+    float fx = (u - floorf(u)) * n - 0.5f, fy = (v - floorf(v)) * n - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float ax = fx - x0, ay = fy - y0;
+    int xa = (x0 + n) % n, xb = (x0 + 1 + n) % n, ya = (y0 + n) % n, yb = (y0 + 1 + n) % n;
+    const uint8_t *t = m->lv[l];
+    return ((t[ya * n + xa] * (1 - ax) + t[ya * n + xb] * ax) * (1 - ay) + (t[yb * n + xa] * (1 - ax) + t[yb * n + xb] * ax) * ay) * (1.0f / 255.0f);
+}
+/* the drawing a tone's number stands for, or NULL */
+static const MotMap *mot_of(int code)
+{
+    if (code == MOT_PEN) return mot_view && mot_view->lv[0] && mot_view->hash ? mot_view : NULL;
+    int t = code - 47;
+    if (t < 1 || t > page_nmot) return NULL;
+    if (page_mot_dirty >> (t - 1) & 1) page_mot_dirty &= ~(1ull << (t - 1)), mot_build(&page_mot_map[t - 1], page_mot[t - 1]);
+    else if (!page_mot_map[t - 1].lv[0]) mot_build(&page_mot_map[t - 1], page_mot[t - 1]);
+    return page_mot_map[t - 1].lv[0] && page_mot_map[t - 1].hash ? &page_mot_map[t - 1] : NULL;
+}
 
 /*
  * A tone is stored as two numbers. The first is the spacing of its pattern
@@ -1190,10 +1526,38 @@ static void seg_tone(Seg *g, float pitch, float density, float y0, float y1)
         pitch -= kind * 10.0f;
         if (pitch < 0.05f) { pitch = 0; kind = 0; }
     }
+    g->tone_code = 0;
+    g->tone_shape = 0;
+    g->tone_map = NULL;
+    g->tone_ca = g->tone_sa = 0.70710678f;
+    if (!kind && pitch > 0) {
+        /* Even dots of another shape, or on a grid turned otherwise: the spacing is in hundredths of a mm, and
+           what comes after them says which: twelve times the shape, plus the angle in steps of 15 degrees on from
+           45. (A version that does not know of this draws round dots at 45 degrees, as good as the same apart.) */
+        int q = (int)lroundf(pitch * 10000.0f), code = q % 100;
+        if (code >= 48) { /* a drawing of one's own; one that is not there: round dots */
+            pitch = (q - code) / 10000.0f;
+            g->tone_map = mot_of(code);
+            if (g->tone_map) {
+                float th = mot_angle(g->tone_map->blob) * (3.14159265f / 12.0f);
+                g->tone_code = code;
+                g->tone_ca = cosf(th);
+                g->tone_sa = sinf(th);
+            }
+        } else if (code > 0) {
+            float th = ((code % 12 + 3) % 12) * (3.14159265f / 12.0f);
+            pitch = (q - code) / 10000.0f;
+            g->tone_code = code;
+            g->tone_shape = code / 12;
+            g->tone_ca = cosf(th);
+            g->tone_sa = sinf(th);
+        }
+    }
     g->tone_kind = kind;
     g->tone_pitch = pitch;
     g->tone_density = density;
-    g->tone_r = pitch * sqrtf(density / 3.14159265f);
+    g->tone_r = g->tone_shape == 1 ? pitch * sqrtf(density) * 0.5f : g->tone_shape == 2 ? pitch * sqrtf(density * 0.5f) :
+                g->tone_shape == 3 ? pitch * density * 0.5f : pitch * sqrtf(density / 3.14159265f); /* (of a square half its side, of lines half their width) */
     g->gy0 = y0;
     g->gy1 = y1;
 }
@@ -1202,6 +1566,7 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
 {
     g->clip_off = 0; g->clip_len = 0;
     g->grp = 0;
+    g->sub = 0;
     g->pic = NULL; /* (it lies in memory that was used before: left as it is, a line would be taken for a picture) */
     g->ax = rv_px(a.x, a.y); g->ay = rv_py(a.x, a.y);
     g->bx = rv_px(b.x, b.y); g->by = rv_py(b.x, b.y);
@@ -1216,8 +1581,9 @@ static void seg_make(Seg *g, Pt a, Pt b, const Stroke *st)
     if (g->mod) { g->color = 0x3d8bff; g->alpha = 60; } /* while it is drawn it shows as a blue veil */
     g->pencil = !g->erase && !st->fill && (st->brush == BR_PENCIL || (brush_own(st->brush) && ob_get(st->brush, OB_OPAC)));
     /* a light touch leaves very little: the opacity grows slowly at first and reaches full only when pressed hard */
-    g->pa = g->pencil ? 0.02f + 0.98f * powf(a.p < 0 ? 0 : a.p > 1 ? 1 : a.p, 2.0f) : 1;
-    g->pb = g->pencil ? 0.02f + 0.98f * powf(b.p < 0 ? 0 : b.p > 1 ? 1 : b.p, 2.0f) : 1;
+    const float low = g->pencil && brush_low(st->brush) ? brush_low(st->brush) * 0.1f : 0.02f; /* the lightest touch */
+    g->pa = g->pencil ? low + (1 - low) * powf(a.p < 0 ? 0 : a.p > 1 ? 1 : a.p, 2.0f) : 1;
+    g->pb = g->pencil ? low + (1 - low) * powf(b.p < 0 ? 0 : b.p > 1 ? 1 : b.p, 2.0f) : 1;
     g->grad = (st->fill && !g->erase) ? st->grad : 0;
     if (g->grad) {
         g->gax = rv_px(st->gx0, st->gy0); g->gay = rv_py(st->gx0, st->gy0);
@@ -1684,6 +2050,29 @@ static inline int tone_cov(int c, int x, int y, const Seg *g, View v)
         my = v.cy + (-dx * v.si + dy * v.co) / v.zoom;
     }
     if (g->tone_kind) return (int)((float)c * tone_pattern(mx, my, g, v.zoom) + 0.5f);
+    if (g->tone_map) { /* a drawing of one's own, square beside square */
+        float ip = 1.0f / g->tone_pitch, px = g->tone_pitch * v.zoom;
+        float t = mot_sample(g->tone_map, (mx * g->tone_ca + my * g->tone_sa) * ip, (-mx * g->tone_sa + my * g->tone_ca) * ip, MOT_N / px);
+        if (px < 3.0f) {
+            float k = (px - 1.5f) / 1.5f;
+            if (k < 0) k = 0;
+            t = g->tone_map->mean + (t - g->tone_map->mean) * k;
+        }
+        return (int)((float)c * t + 0.5f);
+    }
+    if (g->tone_code) { /* dots of another shape, or on a grid turned otherwise */
+        float ip = 1.0f / g->tone_pitch, a = (mx * g->tone_ca + my * g->tone_sa) * ip, b = (-mx * g->tone_sa + my * g->tone_ca) * ip;
+        float fa = fabsf(a - floorf(a + 0.5f)), fb = fabsf(b - floorf(b + 0.5f));
+        float d = g->tone_shape == 1 ? (fa > fb ? fa : fb) : g->tone_shape == 2 ? fa + fb : g->tone_shape == 3 ? fb : sqrtf(fa * fa + fb * fb);
+        float t = (g->tone_r - d * g->tone_pitch) * v.zoom + 0.5f, px = g->tone_pitch * v.zoom;
+        if (t < 0) t = 0; else if (t > 1) t = 1;
+        if (px < 3.0f) {
+            float k = (px - 1.5f) / 1.5f;
+            if (k < 0) k = 0;
+            t = g->tone_density + (t - g->tone_density) * k;
+        }
+        return (int)((float)c * t + 0.5f);
+    }
     float inv = 0.70710678f / g->tone_pitch;
     float a = (mx + my) * inv, b = (mx - my) * inv;
     float fa = a - floorf(a + 0.5f), fb = b - floorf(b + 0.5f);
@@ -1770,7 +2159,8 @@ static void live_commit(void)
  * the dot brush are made from it, so they fall the same way every time.
  */
 typedef struct { int quad; float ax, ay, ra, bx, by, rb, q[8]; } Piece;
-#define PIECES_MAX 24
+#define PIECES_DOTS 24 /* scattered dots between two points: no more than this */
+#define PIECES_MAX 48
 
 static uint32_t br_hash(uint32_t x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
 static float br_rnd(uint32_t *s) { *s = br_hash(*s + 0x9e3779b9U); return (float)(*s >> 8) * (1.0f / 16777216.0f); }
@@ -1819,6 +2209,62 @@ static void taper_at(const Stroke *st, Pt a, int k, float *fa, float *fb)
     }
 }
 
+/* what a tip of one's own making leaves between two points: every shape of it goes its own way beside the line */
+static int tip_pieces(const uint32_t *tip, int k, Piece *out, float ax, float ay, float ra, float bx, float by, float rb, float mn)
+{
+    static const float round_[3] = { 0.60f, 0.40f, 0.22f };
+    int n = 0;
+    for (int e = 0; e < TIP_N; e++) {
+        uint32_t t = tip[e];
+        int kind = tp_kind(t);
+        if (!kind || (tip_only >= 0 && e != tip_only)) continue;
+        float ox = tp_x(t), oy = tp_y(t), sz = tp_size(t);
+        float th = tp_ang(t) * (3.14159265f / 12.0f), nx = cosf(th), ny = -sinf(th);
+        if (rv.rot != 0) { /* held to the page, not to the screen */
+            float tx = nx * rv.co - ny * rv.si, ty = nx * rv.si + ny * rv.co;
+            nx = tx; ny = ty;
+            tx = ox * rv.co - oy * rv.si; ty = ox * rv.si + oy * rv.co;
+            ox = tx; oy = ty;
+        }
+        float cax = ax + ox * ra, cay = ay + oy * ra, cbx = bx + ox * rb, cby = by + oy * rb;
+        float la = sz * ra, lb = sz * rb; /* a dot's radius; half the length of an oval or a line */
+        if (kind == 1) {
+            float least = mn > 0.35f ? mn : 0.35f;
+            piece_line(&out[n++], cax, cay, la < least ? least : la, cbx, cby, lb < least ? least : lb);
+            continue;
+        }
+        /* an oval or a line: a flat tip with round ends, as own_pieces makes it */
+        float fr = kind == 3 ? 0.05f : round_[tp_flat(t)], least = mn > 0.5f ? mn : 0.5f, ta = la * fr, tb = lb * fr;
+        if (ta < least) ta = least;
+        if (tb < least) tb = least;
+        float ha = la > ta ? la - ta : 0, hb = lb > tb ? lb - tb : 0;
+        float dx = cbx - cax, dy = cby - cay, len = sqrtf(dx * dx + dy * dy), across = 0;
+        if (len > 1e-4f) {
+            float e2 = (la > lb ? la : lb) * 0.15f;
+            if (e2 > 0.1f * rv.zoom) e2 = 0.1f * rv.zoom;
+            if (e2 < 0.5f) e2 = 0.5f;
+            dx /= len; dy /= len;
+            across = fabsf(dx * ny - dy * nx);
+            float sg = (dx * -ny + dy * nx) < 0 ? -1.0f : 1.0f, mx = -ny * sg * e2, my = nx * sg * e2;
+            Piece *p = &out[n++];
+            p->quad = 1;
+            p->q[0] = cax - mx - nx * ha; p->q[1] = cay - my - ny * ha;
+            p->q[2] = cax - mx + nx * ha; p->q[3] = cay - my + ny * ha;
+            p->q[4] = cbx + mx + nx * hb; p->q[5] = cby + my + ny * hb;
+            p->q[6] = cbx + mx - nx * hb; p->q[7] = cby + my - ny * hb;
+        }
+        if (kind == 2 || across * (la > lb ? la : lb) < 2 * (ta > tb ? ta : tb)) {
+            if (k <= 1) piece_line(&out[n++], cax - nx * ha, cay - ny * ha, ta, cax + nx * ha, cay + ny * ha, ta);
+            piece_line(&out[n++], cbx - nx * hb, cby - ny * hb, tb, cbx + nx * hb, cby + ny * hb, tb);
+        }
+        if (kind == 2 && len > 1e-4f) {
+            piece_line(&out[n++], cax - nx * ha, cay - ny * ha, ta, cbx - nx * hb, cby - ny * hb, tb);
+            piece_line(&out[n++], cax + nx * ha, cay + ny * ha, ta, cbx + nx * hb, cby + ny * hb, tb);
+        }
+    }
+    return n;
+}
+
 /* what a brush of one's own leaves between two points (see brush_pieces, which this is part of) */
 static int own_pieces(const Stroke *st, Pt a, Pt b, int k, Piece *out, float ax, float ay, float ra, float bx, float by, float rb, float mn)
 {
@@ -1829,6 +2275,7 @@ static int own_pieces(const Stroke *st, Pt a, Pt b, int k, Piece *out, float ax,
         taper_at(st, a, k, &fa, &fb);
         ra *= fa; rb *= fb;
     }
+    if (tip_of(c)) return tip_pieces(tip_of(c), k, out, ax, ay, ra, bx, by, rb, mn); /* a tip of one's own making: it is the brush */
     if (scat) { /* dots scattered over the width of the line, as the dot brush leaves them */
         static const float dens[4] = { 0, 1.5f, 3.0f, 6.0f }, far[3] = { 0.35f, 0.60f, 0.85f };
         uint32_t sd = br_hash((uint32_t)k * 2654435761U + 12345U);
@@ -1837,7 +2284,7 @@ static int own_pieces(const Stroke *st, Pt a, Pt b, int k, Piece *out, float ax,
         if (k == 0) e = 2;
         int cnt = (int)e;
         if (br_rnd(&sd) < e - (float)cnt) cnt++;
-        if (cnt > PIECES_MAX) cnt = PIECES_MAX;
+        if (cnt > PIECES_DOTS) cnt = PIECES_DOTS;
         for (int i = 0; i < cnt; i++) {
             float t = br_rnd(&sd), ang = br_rnd(&sd) * 6.2831853f + rv.rot, d = sqrtf(br_rnd(&sd)) * R * reach;
             float r = R * (0.10f + 0.22f * br_rnd(&sd));
@@ -1927,7 +2374,7 @@ static int brush_pieces(const Stroke *st, Pt a, Pt b, int k, Piece *out)
         if (k == 0) e = 2;
         int cnt = (int)e;
         if (br_rnd(&sd) < e - (float)cnt) cnt++;
-        if (cnt > PIECES_MAX) cnt = PIECES_MAX;
+        if (cnt > PIECES_DOTS) cnt = PIECES_DOTS;
         for (int i = 0; i < cnt; i++) {
             float t = br_rnd(&sd), ang = br_rnd(&sd) * 6.2831853f + rv.rot, d = sqrtf(br_rnd(&sd)) * R * 0.85f;
             float r = R * (0.10f + 0.22f * br_rnd(&sd));
@@ -2127,6 +2574,10 @@ static void seg_push(Pt a, Pt b, const Stroke *st, int sid, int k)
         Seg *g = &segs[nsegs];
         seg_make(g, a, b, st);
         g->sid = sid;
+        if (tip_only >= 0 && tip_of(st->brush)) { /* one shape of a tip, as opaque as it is */
+            g->sub = tip_only + 1;
+            g->alpha = g->alpha * tip_op256(tip_of(st->brush)[tip_only]) >> 8;
+        }
         piece_seg(g, &pc[i]);
         if (g->x1 <= 0 || g->y1 <= 0 || g->x0 >= CW || g->y0 >= CH) continue; /* off screen */
         if (pc[i].quad) { /* its outline goes with the outlines of the filled shapes */
@@ -4836,15 +5287,23 @@ static void build_segs(int count)
             nsegs++;
             continue;
         }
-        if (s->n == 1) { seg_push(last, last, s, i, 0); continue; }
-        int every = s->brush == BR_DOTS; /* the dots are counted out piece by piece: none is passed over */
-        for (int k = 1; k < s->n; k++) {
-            Pt q = s->pts[k];
-            float dx = q.x - last.x, dy = q.y - last.y;
-            if (!every && dx * dx + dy * dy < tol2 && k != s->n - 1) continue;
-            seg_push(last, q, s, i, k);
-            last = q;
+        const uint32_t *tip = (s->erase_r > 0 || s->fill) ? NULL : tip_of(s->brush);
+        int shapes = tip_layered(tip) ? TIP_N : 1; /* a tip whose shapes show through: one shape after the other */
+        const Pt first = last;
+        for (int e = 0; e < shapes; e++) {
+            if (shapes > 1) { if (!tp_kind(tip[e])) continue; tip_only = e; }
+            last = first;
+            if (s->n == 1) { seg_push(last, last, s, i, 0); continue; }
+            int every = s->brush == BR_DOTS; /* the dots are counted out piece by piece: none is passed over */
+            for (int k = 1; k < s->n; k++) {
+                Pt q = s->pts[k];
+                float dx = q.x - last.x, dy = q.y - last.y;
+                if (!every && dx * dx + dy * dy < tol2 && k != s->n - 1) continue;
+                seg_push(last, q, s, i, k);
+                last = q;
+            }
         }
+        tip_only = -1;
       }
       job_z_grp[job_nz] = 0;
       for (int k = job_z0[job_nz]; k < nsegs; k++) /* the groups of merged layers */
@@ -4997,7 +5456,7 @@ static void ink_run(uint32_t *lay, int sw, int xs, uint8_t *cov, int y0, int cx0
             }
             if (gtop) { tgt = gbuf[gtop]; toff = y0; }
         }
-        for (; j < i1 && segs[j].sid == sid; j++)
+        for (; j < i1 && segs[j].sid == sid && segs[j].sub == segs[i].sub; j++)
             if (segs[j].y1 > cy0 && segs[j].y0 < cy1) {
                 const Seg *g = &segs[j];
                 if (g->img) { /* a picture of text */
@@ -6207,6 +6666,7 @@ static void stroke_finish(void)
         if (stroke_mod(cur)) { patch_idle = 1; patch_idle_left = 1 << 30; patch_idle_t = SDL_GetTicks(); }
         /* a line that thins out at its end, or is too short for all of its swelling: only now is it known where */
         if (cur->erase_r <= 0 && !cur->fill && brush_own(cur->brush) && (ob_get(cur->brush, OB_TIN) || ob_get(cur->brush, OB_TOUT))) rerender_pending = 1;
+        if (cur->erase_r <= 0 && !cur->fill && tip_layered(tip_of(cur->brush))) rerender_pending = 1; /* its shapes were drawn as one while the pen moved */
     }
     cur = NULL;
 }
@@ -6311,7 +6771,9 @@ static int pen_fine;     /* 1 = fineliner: the pen ignores pressure and always d
  */
 /* halftones the pen can draw with: dot spacing in mm and density; the first is solid ink */
 #define TONES 16
-static const float tones[TONES][2] = {
+#define TONE_OWN 16 /* and as many places for tones of one's own, see tz_tap */
+#define TONES_ALL (TONES + TONE_OWN)
+static float tones[TONES_ALL][2] = {
     { 0, 0 },
     { 0.40f, 0.10f }, { 0.40f, 0.25f }, { 0.40f, 0.40f }, { 0.40f, 0.55f }, /* fine */
     { 0.80f, 0.15f }, { 0.80f, 0.30f }, { 0.80f, 0.50f },                   /* coarse */
@@ -6325,6 +6787,142 @@ static const float tones[TONES][2] = {
     { 81.00f, 0.10f },                     /* splatter */
 };
 static int pen_tone;
+/*
+ * Tones of one's own. The two rows of tones in the panel show the built-in ones or one's own (the button beside
+ * the first row turns the page); EDIT beside the second fills the window with the tone designer. A tone of one's
+ * own is the same two numbers as any: a page drawn with one needs nothing else. They are kept in tones.bin.
+ */
+static uint32_t tone_used;  /* bit k: the place k of one's own is filled */
+static int tone_page;       /* the panel shows: 0 the built-in tones, 1 one's own */
+static int tone_loaded;
+static int tz_on, tz_slot, tz_del, tz_zoom = 1, tz_dirty = 1; /* the designer is shown; the place it works on; "throw away" was tapped once */
+static SDL_Texture *tone_tx[TONES_ALL]; /* their pictures for the panel, see tone_swatch */
+static int tone_filled(int t) { return t < TONES || (tone_used >> (t - TONES) & 1); }
+static uint8_t tone_mot[TONE_OWN][MOT_BYTES]; /* what is drawn into the square of each (it counts where the tone's number says MOT_PEN) */
+static MotMap tone_mot_map[TONE_OWN];
+static int tone_code(int t) { int q = (int)lroundf(tones[t][0] * 10000.0f); return tones[t][0] < 10 ? q % 100 : 0; }
+static int tone_is_mot(int t) { return t >= TONES && tone_filled(t) && tone_code(t) == MOT_PEN; }
+/* from here on MOT_PEN stands for the drawing of this tone of one's own */
+static void tone_view(int t)
+{
+    if (t < TONES) return;
+    mot_build(&tone_mot_map[t - TONES], tone_mot[t - TONES]);
+    mot_view = &tone_mot_map[t - TONES];
+}
+static const char *pal_dir(void);
+static void tone_load(void)
+{
+    if (tone_loaded) return;
+    tone_loaded = 1;
+    char path[600];
+    uint32_t h[2];
+    float v[TONE_OWN][2];
+    snprintf(path, sizeof(path), "%s/tones.bin", pal_dir());
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fread(h, 4, 2, f) == 2 && h[0] == 0x314e4f54u && fread(v, 4, TONE_OWN * 2, f) == TONE_OWN * 2) {
+        tone_used = 0;
+        for (int k = 0; k < TONE_OWN; k++) {
+            if (!(h[1] >> k & 1) || !(v[k][0] >= 0.05f && v[k][0] < 90.0f) || !(v[k][1] > 0 && v[k][1] <= 1)) continue;
+            tones[TONES + k][0] = v[k][0];
+            tones[TONES + k][1] = v[k][1];
+            tone_used |= 1u << k;
+        }
+        {
+            size_t got = fread(tone_mot, 1, sizeof(tone_mot), f);
+            if (got == TONE_OWN * 256) /* (a file of when a square held 256 bytes: each to its place) */
+                for (int k = TONE_OWN - 1; k >= 0; k--) {
+                    uint8_t old[256];
+                    memcpy(old, (uint8_t *)tone_mot + k * 256, 256);
+                    memset((uint8_t *)tone_mot + k * 256, 0, 256);
+                    memset(tone_mot[k], 0, MOT_BYTES);
+                    memcpy(tone_mot[k], old, 256);
+                }
+            else if (got != sizeof(tone_mot)) memset(tone_mot, 0, sizeof(tone_mot));
+        }
+    }
+    fclose(f);
+}
+static void tone_save(void)
+{
+    char path[600];
+    uint32_t h[2] = { 0x314e4f54u, tone_used };
+    snprintf(path, sizeof(path), "%s/tones.bin", pal_dir());
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(h, 4, 2, f);
+    fwrite(tones[TONES], 4, TONE_OWN * 2, f);
+    fwrite(tone_mot, 1, sizeof(tone_mot), f);
+    fclose(f);
+}
+/* what a tone of one's own is made of */
+static const char *tz_kind_name[TONE_KINDS + 1] = { "dots", "dots, fading down", "dots, fading up", "crossed lines", "patches of lines", "rope", "sparkles", "bubbles", "splatter", "your own drawing" };
+static const char *tz_shape_name[4] = { "round", "square", "diamond", "lines" };
+static const float tz_space[] = { 0.2f, 0.25f, 0.3f, 0.4f, 0.5f, 0.6f, 0.8f, 1, 1.2f, 1.5f, 2, 2.5f, 3, 4, 5, 6, 8, 9.5f };
+#define TZ_SPACES ((int)(sizeof(tz_space) / sizeof(tz_space[0])))
+#define TZ_DENS 18 /* 5 % to 90 % */
+enum { TZ_KIND, TZ_SPACE, TZ_DENSITY, TZ_SHAPE, TZ_ANGLE, TZ_FIELDS };
+static const int tz_count[TZ_FIELDS] = { TONE_KINDS + 1, TZ_SPACES, TZ_DENS, 4, 12 };
+static void tz_get(int t, int v[TZ_FIELDS])
+{
+    float pt = tones[t][0], dn = tones[t][1];
+    int kind = (int)(pt / 10.0f), best = 0;
+    if (kind < 0 || kind >= TONE_KINDS) kind = 0;
+    int q = (int)lroundf((pt - kind * 10.0f) * 10000.0f), code = kind ? 0 : q % 100;
+    float sp = (q - code) / 10000.0f;
+    if (code == MOT_PEN) kind = TONE_KINDS; /* one's own drawing */
+    if (code >= 48) code = 0;
+    for (int i = 1; i < TZ_SPACES; i++)
+        if (fabsf(tz_space[i] - sp) < fabsf(tz_space[best] - sp)) best = i;
+    v[TZ_KIND] = kind;
+    v[TZ_SPACE] = best;
+    v[TZ_DENSITY] = (int)lroundf(dn * 20.0f) - 1;
+    if (v[TZ_DENSITY] < 0) v[TZ_DENSITY] = 0;
+    if (v[TZ_DENSITY] >= TZ_DENS) v[TZ_DENSITY] = TZ_DENS - 1;
+    v[TZ_SHAPE] = code / 12;
+    v[TZ_ANGLE] = (code % 12 + 3) % 12; /* in steps of 15 degrees; 45 is what the built-in dots have */
+}
+static void tz_put(int t, const int v[TZ_FIELDS])
+{
+    int code = v[TZ_KIND] ? 0 : v[TZ_SHAPE] * 12 + (v[TZ_ANGLE] + 9) % 12;
+    tones[t][0] = v[TZ_KIND] * 10.0f + tz_space[v[TZ_SPACE]] + code * 1e-4f;
+    tones[t][1] = (v[TZ_DENSITY] + 1) * 0.05f;
+    if (v[TZ_KIND] == TONE_KINDS) { /* one's own drawing: as dense as it is drawn (a version that does not know it draws dots as dense) */
+        float m;
+        tone_view(t);
+        m = tone_mot_map[t - TONES].mean;
+        tones[t][0] = tz_space[v[TZ_SPACE]] + MOT_PEN * 1e-4f;
+        tones[t][1] = m < 0.02f ? 0.02f : m > 0.95f ? 0.95f : m;
+    }
+    if (tone_tx[t]) { SDL_DestroyTexture(tone_tx[t]); tone_tx[t] = NULL; }
+    tz_dirty = 1;
+}
+/* a tone as a line takes it on this page: a drawing of one's own becomes one of the page's */
+static void layers_save(void);
+static float tone_on_page(int t)
+{
+    if (!tone_is_mot(t)) return tones[t][0];
+    const uint8_t *blob = tone_mot[t - TONES];
+    float space = tones[t][0] - MOT_PEN * 1e-4f;
+    int at = 0;
+    while (at < page_nmot && memcmp(page_mot[at], blob, MOT_BYTES)) at++;
+    if (at == page_nmot) {
+        if (page_nmot >= PAGE_MOTS) { printf("tone: this page holds %d drawings already, the line gets dots\n", PAGE_MOTS); return space; }
+        memcpy(page_mot[page_nmot], blob, MOT_BYTES);
+        page_mot_dirty |= 1ull << page_nmot;
+        page_nmot++;
+        layers_save();
+    }
+    return space + (48 + at) * 1e-4f;
+}
+/* an empty place of one's own gets a tone to start from */
+static void tone_new(int t)
+{
+    const int v[TZ_FIELDS] = { 0, 5, 5, 0, 3 };
+    tz_put(t, v);
+    tone_used |= 1u << (t - TONES);
+    tone_save();
+}
 static int pen_brush; /* which of the brushes the pen is */
 /* The panel offers four: the round pen, the flat nib, the dots and the rake. How the flat nib is held (level, slanted
    or upright) is one of its variants, stepped through with L2 like pressure and fineliner. */
@@ -6344,7 +6942,7 @@ static int panel_brush_id(int j) { return j == 0 ? BR_ROUND : j == 1 ? pen_flat 
 #define PAL_ROWS 4
 #define PANEL_ROWS (PAL_ROWS + 2) /* the colours, and below them two rows of tones */
 #define PAL_N (PAL_ROWS * PAL_COLS)
-static const uint32_t palette[PAL_ROWS * PAL_COLS] = {
+static const uint32_t palette0[PAL_ROWS * PAL_COLS] = {
     /* black to white */
     0x000000, 0x242424, 0x494949, 0x6d6d6d, 0x929292, 0xb6b6b6, 0xdbdbdb, 0xffffff,
     /* strong:  red, orange, yellow, green, turquoise, blue, violet, pink */
@@ -6354,6 +6952,96 @@ static const uint32_t palette[PAL_ROWS * PAL_COLS] = {
     /* dark */
     0x801010, 0x8a4808, 0x8a7400, 0x1a6020, 0x086068, 0x103880, 0x482478, 0x80205c,
 };
+/* two more that stay as they are: greys (neutral in sixteen steps, then warm, then cool) ... */
+static const uint32_t palette_grey[PAL_ROWS * PAL_COLS] = {
+    0x000000, 0x111111, 0x222222, 0x333333, 0x444444, 0x555555, 0x666666, 0x777777,
+    0x888888, 0x999999, 0xaaaaaa, 0xbbbbbb, 0xcccccc, 0xdddddd, 0xeeeeee, 0xffffff,
+    0x2a2622, 0x47433e, 0x635f5a, 0x807c76, 0x9d9892, 0xbab5ae, 0xd6d1ca, 0xf3eee6,
+    0x20262c, 0x3d4349, 0x595f65, 0x767c82, 0x92989e, 0xafb5bb, 0xcbd1d7, 0xe8eef4,
+};
+/* ... and skin (fair, golden, deep, and the reds of cheeks and lips with two shadows) */
+static const uint32_t palette_skin[PAL_ROWS * PAL_COLS] = {
+    0xfff1e8, 0xf7e2d6, 0xf0d4c4, 0xe8c5b2, 0xe0b6a1, 0xd8a78f, 0xd1997d, 0xc98a6b,
+    0xfde7c8, 0xf3d7b4, 0xe8c7a1, 0xdeb78d, 0xd4a77a, 0xca9766, 0xbf8753, 0xb5773f,
+    0xa9683c, 0x975d36, 0x86512f, 0x744629, 0x633a23, 0x512f1d, 0x402316, 0x2e1810,
+    0xfbd0c8, 0xf4a7a0, 0xe8837f, 0xd9605f, 0xb84a50, 0x8c3a3f, 0xc9a28f, 0x7a5a50,
+};
+/*
+ * Palettes of one's own: PAL_OWN of them beside the one above, which stays as it is. The panel shows one of them
+ * at a time; a narrow row above the colours says which, and EDIT there fills the window with the palette designer
+ * (see pz_tap). They are kept in the file palettes.bin with the books. A line keeps its own colour: a page does
+ * not know of palettes.
+ */
+/* ... and neon: the glaring ones, the same lighter (their glow) and darker, and the darks they shine on */
+static const uint32_t palette_neon[PAL_ROWS * PAL_COLS] = {
+    0xff0055, 0xff5e00, 0xffea00, 0x39ff14, 0x00ffd0, 0x00b3ff, 0x7a00ff, 0xff00e6,
+    0xff6f9c, 0xffa366, 0xfff566, 0x8cff73, 0x73ffe6, 0x73d4ff, 0xb073ff, 0xff73f0,
+    0x99003a, 0x993800, 0x998c00, 0x1f990c, 0x00997d, 0x006b99, 0x490099, 0x99008a,
+    0x000000, 0x0d0221, 0x1a0b3b, 0x0b1e3b, 0x03283a, 0x2b0a3d, 0xe6e6ff, 0xffffff,
+};
+#define PAL_OWN 7
+#define PAL_FIX 4 /* the ones that stay as they are come first: the standard one, greys, skin, neon */
+#define PAL_ALL (PAL_FIX + PAL_OWN)
+#define PAL_STRIP 36 /* the height that row takes */
+static uint32_t pal_own[PAL_OWN][PAL_N];
+static uint32_t pal_used;           /* bit k: the place k is filled */
+static int pal_cur;                 /* below PAL_FIX a built-in one, from there on one's own */
+static const uint32_t *palette = palette0; /* the one shown */
+static int pal_loaded, pal_changed;
+static const uint32_t *pal_ptr(int k) { return k == 0 ? palette0 : k == 1 ? palette_grey : k == 2 ? palette_skin : k == 3 ? palette_neon : pal_own[k - PAL_FIX]; }
+static int pal_filled(int k) { return k < PAL_FIX || (pal_used >> (k - PAL_FIX) & 1); }
+#define PAL_MINE (pal_cur >= PAL_FIX) /* the one shown is one's own: it can be changed */
+#define PAL_CUR_OWN pal_own[pal_cur - PAL_FIX]
+static int pz_on, pz_sel = -1, pz_down = -1, pz_del; /* the designer is shown; the colour chosen in it; the one the pen drags; "throw away" was tapped once */
+static float pz_px, pz_py;          /* where the pen drags it */
+static const char *pal_dir(void);
+static void pal_load(void)
+{
+    if (pal_loaded) return;
+    pal_loaded = 1;
+    char path[600];
+    uint32_t h[3];
+    snprintf(path, sizeof(path), "%s/palettes.bin", pal_dir());
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fread(h, 4, 3, f) == 3 && (h[0] == 0x314c4150u || h[0] == 0x324c4150u || h[0] == 0x334c4150u) && fread(pal_own, 4, PAL_OWN * PAL_N, f) == PAL_OWN * PAL_N) {
+        pal_used = h[2] & ((1u << PAL_OWN) - 1);
+        if (h[0] == 0x314c4150u && h[1] >= 1) h[1] += PAL_FIX - 1; /* (a file of when only one was built in) */
+        if (h[0] == 0x324c4150u && h[1] >= 3) h[1] += PAL_FIX - 3; /* (or three) */
+        pal_cur = h[1] < PAL_ALL && pal_filled((int)h[1]) ? (int)h[1] : 0;
+        for (int k = 0; k < PAL_OWN * PAL_N; k++) pal_own[0][k] &= 0xffffff;
+    } else { pal_used = 0; memset(pal_own, 0, sizeof(pal_own)); }
+    fclose(f);
+    palette = pal_ptr(pal_cur);
+}
+static void pal_save(void)
+{
+    char path[600];
+    uint32_t h[3] = { 0x334c4150u, (uint32_t)pal_cur, pal_used };
+    pal_changed = 0;
+    snprintf(path, sizeof(path), "%s/palettes.bin", pal_dir());
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(h, 4, 3, f);
+    fwrite(pal_own, 4, PAL_OWN * PAL_N, f);
+    fclose(f);
+}
+/* the palette of the place k is shown; an empty place becomes a copy of the one shown until now */
+static void pal_use(int k)
+{
+    if (k < 0 || k >= PAL_ALL) return;
+    if (!pal_filled(k)) {
+        uint32_t keep[PAL_N];
+        memcpy(keep, palette, sizeof(keep));
+        memcpy(pal_own[k - PAL_FIX], keep, sizeof(keep));
+        pal_used |= 1u << (k - PAL_FIX);
+    }
+    pal_cur = k;
+    palette = pal_ptr(k);
+    pz_sel = -1;
+    pz_del = 0;
+    pal_save();
+}
 static uint32_t pen_color = 0x000000;
 /* The second colour: what a blend ends in (it starts in the pen's colour). None means it fades to nothing. It has a
    panel of its own, with colours only. */
@@ -6417,10 +7105,13 @@ static void mix_show(int x0, int y0, int x1, int y1)
 
 static float mix_ln(int v) { return logf(v < 5 ? 5.0f / 255.0f : v / 255.0f); } /* black still gives a little back, as paint does */
 
+static const char *pal_dir(void) { return data_dir; }
 static void mix_path(char *out, size_t n) { snprintf(out, n, "%s/mixer.bin", data_dir); }
 
 static void mix_load(void)
 {
+    pal_load();
+    tone_load();
     if (mix_loaded) return;
     mix_loaded = 1;
     mix_log = calloc((size_t)MIX_N * MIX_N * 3, sizeof(float)); /* log 1 = 0: white */
@@ -6541,9 +7232,10 @@ static int bd_on; /* the designer of one's own brushes is shown beside the panel
 static int panel_left(void)
 {
     int pw = PAL_COLS * SW_STEP - (SW_STEP - SW);
-    return (((mixer_on || bd_on) && !panel_obj && !panel_sec) || panel_sec == 2) ? (W - (pw + 34 + MIX_N)) / 2 : (W - pw) / 2;
+    return ((mixer_on && !panel_obj && !panel_sec) || panel_sec == 2) ? (W - (pw + 34 + MIX_N)) / 2 : (W - pw) / 2;
 }
-#define PANEL_H ((PANEL_ROWS + 3) * SW_STEP - (SW_STEP - SW) + 36)
+#define PANEL_H ((PANEL_ROWS + 3) * SW_STEP - (SW_STEP - SW) + 28 + PAL_STRIP - 16) /* (the tones are smaller than the colours: 56, 66 apart) */
+#define TONE_SWN 56
 
 /* The brushes of one's own making: a second row under the brushes, OWN_N places and a button that shows the
    designer beside the panel (where the mixer is shown; only one of the two at a time). */
@@ -6551,6 +7243,15 @@ static int panel_left(void)
 #define PANEL_OWN (PANEL_BRUSH + PANEL_BRUSHES)
 #define BD_ROWS OB_FIELDS
 static int own_brush[OWN_N]; /* 0: the place is empty */
+static uint32_t own_tip[OWN_N][TIP_N]; /* the tip of one's own making each has; none: its first shape is 0 */
+/* a place's brush number says whether it has such a tip */
+static int own_low[OWN_N]; /* how opaque its lightest touch is, 0..9 tenths: kept above its tip's first shape */
+static void own_fix(int j)
+{
+    for (int i = 0; i < TIP_N; i++) own_tip[j][i] &= ~TIP_HI;
+    own_tip[j][0] |= (uint32_t)own_low[j] << 27;
+    if (own_brush[j]) own_brush[j] = (own_brush[j] & ~OB_TIPBITS) | (own_tip[j][0] ? TIP_PEN << 24 : 0);
+}
 static int own_loaded;
 static int bd_on, bd_slot, bd_del; /* the designer is shown; the place it works on; its "throw away" was tapped once */
 static void own_path(char *out, size_t n) { snprintf(out, n, "%s/brushes.bin", data_dir); }
@@ -6565,6 +7266,8 @@ static void own_load(void)
     if (!f) return;
     if (fread(h, 4, 1 + OWN_N, f) == 1 + OWN_N && h[0] == 0x3152424fu)
         for (int k = 0; k < OWN_N; k++) own_brush[k] = ob_valid(h[1 + k]) ? (int)h[1 + k] : 0;
+    if (fread(own_tip, 4, OWN_N * TIP_N, f) != OWN_N * TIP_N) memset(own_tip, 0, sizeof(own_tip)); /* (a file of before the tips ends here) */
+    for (int k = 0; k < OWN_N; k++) { own_low[k] = (int)((own_tip[k][0] & TIP_HI) >> 27); if (own_low[k] > 9) own_low[k] = 9; tip_clean(own_tip[k]); own_fix(k); }
     fclose(f);
 }
 static void own_save(void)
@@ -6576,9 +7279,10 @@ static void own_save(void)
     FILE *f = fopen(path, "wb");
     if (!f) return;
     fwrite(h, 4, 1 + OWN_N, f);
+    fwrite(own_tip, 4, OWN_N * TIP_N, f);
     fclose(f);
 }
-static int side_on(void) { return ((mixer_on || bd_on) && !panel_obj && !panel_sec) || panel_sec == 2; } /* something is shown beside the panel */
+static int side_on(void) { return (mixer_on && !panel_obj && !panel_sec) || panel_sec == 2; } /* something is shown beside the panel */
 
 static SDL_Rect swatch_rect(int i)
 {
@@ -6586,16 +7290,35 @@ static SDL_Rect swatch_rect(int i)
        tones; each stands a little apart */
     int row = i >= PANEL_OWN ? 1 : i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 3 + i / PAL_COLS : 2 + i / PAL_COLS;
     int col = i >= PANEL_OWN ? i - PANEL_OWN : i >= PANEL_BRUSH ? i - PANEL_BRUSH : i % PAL_COLS;
-    int gap = i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 36 : 14;
+    int gap = i >= PANEL_BRUSH ? 0 : i >= PAL_N ? 28 + PAL_STRIP : 14 + PAL_STRIP; /* (above the colours: the narrow row of the palettes) */
     if (panel_sec == 2 && i < PAL_N) { row -= 2; gap = 0; } /* for the paper there are only colours: they stand at the top */
     SDL_Rect q = { panel_left() + col * SW_STEP, (H - PANEL_H) / 2 + row * SW_STEP + gap, SW, SW };
+    if (i >= PAL_N && i < PANEL_BRUSH) { /* a tone: nine places to the row, the ninth for the buttons */
+        q.x = panel_left() + col * 66;
+        q.y = (H - PANEL_H) / 2 + 7 * SW_STEP + gap + (i - PAL_N) / PAL_COLS * 66;
+        q.w = q.h = TONE_SWN;
+    }
+    return q;
+}
+/* beside the tones: 0 turns the page between the built-in ones and one's own, 1 shows the designer */
+static SDL_Rect tone_btn(int k)
+{
+    SDL_Rect q = swatch_rect(PAL_N + (k ? PAL_COLS : 0));
+    q.x = panel_left() + 8 * 66;
+    q.w = 54;
     return q;
 }
 
+/* the row of the palettes: the built-in ones, then one's own, and at PAL_ALL the button that shows the designer */
+static SDL_Rect pal_rect(int k)
+{
+    SDL_Rect q = { panel_left() + (k >= PAL_ALL ? 520 : k * 47), (H - PANEL_H) / 2 + 2 * SW_STEP + 11, k >= PAL_ALL ? 62 : 43, 30 };
+    return q;
+}
 static SDL_Rect custom_rect(int j)
 {
-    SDL_Rect q = { panel_left() + j * SW_STEP, (H - PANEL_H) / 2 + (2 + PAL_ROWS) * SW_STEP + 25, SW, SW };
-    if (panel_sec == 2) q.y -= 2 * SW_STEP + 14;
+    SDL_Rect q = { panel_left() + j * SW_STEP, (H - PANEL_H) / 2 + (2 + PAL_ROWS) * SW_STEP + 21 + PAL_STRIP, SW, SW };
+    if (panel_sec == 2) q.y -= 2 * SW_STEP + 14 + PAL_STRIP;
     return q;
 }
 
@@ -6630,6 +7353,7 @@ static SDL_Rect bd_rect(int k)
 static int bd_live(int b, int f)
 {
     int scat = ob_get(b, OB_SCAT) != 0, many = ob_get(b, OB_POINTS) > 0;
+    if (tip_of(b) && f <= OB_STRAY) return 0; /* a tip of one's own making is the brush: these do not count */
     switch (f) {
     case OB_TIP: return !scat && !many;
     case OB_ANGLE: return !scat && (many || ob_get(b, OB_TIP) != 0);
@@ -6653,7 +7377,7 @@ static void bd_value(int b, int f, char *out, size_t n)
     case OB_SCAT: snprintf(out, n, "%s", scat[v]); break;
     case OB_STRAY: snprintf(out, n, "%s", stray[v]); break;
     case OB_PMIN: snprintf(out, n, "%d %%", (int)(ob_pmin(b) * 100.0f + 0.5f)); break;
-    case OB_OPAC: snprintf(out, n, "%s", v ? "on" : "off"); break;
+    case OB_OPAC: if (v) snprintf(out, n, "%d %%", brush_low(b) * 10); else snprintf(out, n, "off"); break;
     default: snprintf(out, n, "%s", tap[v]); break;
     }
 }
@@ -6684,8 +7408,8 @@ static int panel_tone(void)
     if (!panel_obj) return pen_tone;
     const Obj *o = &lay_obj[panel_obj - 1];
     float tp = panel_part == 1 ? o->tone : o->otone, td = panel_part == 1 ? o->tdens : o->otdens;
-    for (int t = 1; t < TONES; t++)
-        if (tones[t][0] == tp && tones[t][1] == td) return t;
+    for (int t = 1; t < TONES_ALL; t++)
+        if (tone_filled(t) && tones[t][0] == tp && tones[t][1] == td) return t;
     return 0;
 }
 
@@ -6728,8 +7452,13 @@ static void rgb_hsv(uint32_t c, float *h, float *s, float *v)
     hh /= 6;
     *h = hh < 0 ? hh + 1 : hh;
 }
-static int wheel_shown(void) { return panel_open && (panel_sec == 2 || (!panel_obj && !panel_sec && mixer_on && wheel_on)); }
-static uint32_t wheel_get(void) { return panel_sec == 2 ? page_color : pen_color; }
+static int pz_shown(void) { return panel_open && pz_on && !panel_obj && !panel_sec; }
+/* the palette designer has a colour of one's own palette chosen: the wheel is for it */
+static int pz_wheel(void) { return pz_shown() && PAL_MINE && pz_sel >= 0 && pz_sel < PAL_N; }
+enum { PZ_SLOT = 0, PZ_DONE = 40, PZ_THROW, PZ_WHEEL, PZ_PEN, PZ_PAGE, PZ_BIG, PZ_CELL = 60 }; /* (the places of the palettes come first) */
+static SDL_Rect pz_rect(int k);
+static int wheel_shown(void) { return panel_open && (panel_sec == 2 || pz_wheel() || (!panel_obj && !panel_sec && mixer_on && wheel_on)); }
+static uint32_t wheel_get(void) { return pz_wheel() ? PAL_CUR_OWN[pz_sel] : panel_sec == 2 ? page_color : pen_color; }
 static void paper_set(uint32_t c)
 {
     c &= 0xffffff;
@@ -6756,12 +7485,17 @@ static void paper_vis_toggle(void)
     need_present = 1;
     paper_commit();
 }
-static void wheel_set(uint32_t c) { if (panel_sec == 2) paper_set(c); else pen_color_set(c); }
+static void wheel_set(uint32_t c)
+{
+    if (pz_wheel()) { PAL_CUR_OWN[pz_sel] = c & 0xffffff; pal_changed = 1; need_present = 1; }
+    else if (panel_sec == 2) paper_set(c);
+    else pen_color_set(c);
+}
 /* the wheel shows the colour it is for, also when that was chosen elsewhere */
 static void wheel_sync(void) { if (hsv_rgb(wheel_h, wheel_s, wheel_v) != wheel_get()) rgb_hsv(wheel_get(), &wheel_h, &wheel_s, &wheel_v); }
 static SDL_Rect wheel_rect(int k) /* 0 the disc, 1 the slider */
 {
-    SDL_Rect q = mixer_rect(1);
+    SDL_Rect q = pz_wheel() ? pz_rect(PZ_WHEEL) : mixer_rect(1);
     if (k) { q.y += MIX_N + 14; q.h = 46; }
     return q;
 }
@@ -6783,6 +7517,748 @@ static void wheel_pen(float x, float y)
     need_present = 1;
 }
 
+/*
+ * The brush designer: EDIT in the row of one's own brushes fills the window with it. At the left the tip is put
+ * together from shapes: round dots, oval dots and lines, each moved with the pen, sized and turned by its knob,
+ * and as opaque as one likes. Beside it a sheet to try the brush on, and under that the settings a brush has.
+ */
+#define DZ_W 984
+#define DZ_H 700
+#define DZ_CN 330   /* the square the tip is put together in */
+#define DZ_CR 150   /* the brush's radius in it */
+#define DZ_TW 594   /* the sheet to try it on */
+#define DZ_TH 330
+#define DZ_Z 5.0f   /* units of the screen to a mm on that sheet */
+#define DZ_STROKES 32
+enum { DZ_SLOT = 0, DZ_DONE = 10, DZ_THROW, DZ_CANVAS = 20, DZ_ADD, DZ_OPAC = 24, DZ_FLAT, DZ_DEL, DZ_TEST = 30, DZ_CLEAR, DZ_WIDTH, DZ_SET = 40 };
+static int dz_nav;   /* where the cursor is: as dz_rect() numbers them */
+static int dz_nmode; /* at the shapes of the tip: 1 the arrows move the chosen one, 2 they size and turn it */
+static void box(int x, int y, int w, int h, int r, int g, int b);
+static int dz_sel = -1;    /* the shape of the tip that is chosen */
+static int dz_down;        /* the pen holds: 1 a shape, 2 its knob, 3 it draws on the sheet */
+static float dz_gx, dz_gy; /* where on the shape it was taken */
+static int dz_dirty = 7;   /* to be made afresh: 1 the picture of the tip, 2 the lines on the sheet, 4 the sheet as shown */
+static Stroke dz_st[DZ_STROKES];
+static int dz_nst, dz_w_i = 7; /* (the sheet's pen has the sizes the pen has on the page) */
+#define dz_widths pen_sizes
+static SDL_Rect dz_rect(int k)
+{
+    int x = (W - DZ_W) / 2, y = (H - DZ_H) / 2;
+    if (k < OWN_N) return (SDL_Rect){ x + 20 + k * SW_STEP, y + 16, SW, SW };
+    if (k == DZ_DONE) return (SDL_Rect){ x + DZ_W - 160, y + 23, 140, 50 };
+    if (k == DZ_THROW) return (SDL_Rect){ x + DZ_W - 172 - 260, y + 23, 260, 50 };
+    if (k == DZ_CANVAS) return (SDL_Rect){ x + 20, y + 96, DZ_CN, DZ_CN };
+    if (k >= DZ_ADD && k < DZ_ADD + 3) return (SDL_Rect){ x + 20 + (k - DZ_ADD) * 113, y + 440, 104, 46 };
+    if (k == DZ_OPAC) return (SDL_Rect){ x + 20, y + 494, 190, 46 };
+    if (k == DZ_FLAT) return (SDL_Rect){ x + 220, y + 494, 130, 46 };
+    if (k == DZ_DEL) return (SDL_Rect){ x + 20, y + 548, DZ_CN, 46 };
+    if (k == DZ_TEST) return (SDL_Rect){ x + 370, y + 96, DZ_TW, DZ_TH };
+    if (k == DZ_CLEAR) return (SDL_Rect){ x + 370 + DZ_TW - 100, y + 104, 92, 40 };
+    if (k == DZ_WIDTH) return (SDL_Rect){ x + 370 + DZ_TW - 100 - 150, y + 104, 142, 40 };
+    int f = k - DZ_SET;
+    return (SDL_Rect){ x + 370 + (f % 2) * 300, y + 440 + (f / 2) * 50, 294, 44 };
+}
+/* the tip being worked on, or NULL */
+static uint32_t *dz_tip(void) { int j = bd_cur(); return j >= 0 ? own_tip[j] : NULL; }
+static int dz_count(const uint32_t *t) { int n = 0; while (t && n < TIP_N && tp_kind(t[n])) n++; return n; }
+/* the tip or a setting was changed: the pen takes it, and all that shows it is made afresh */
+static void dz_changed(void)
+{
+    int j = bd_cur();
+    if (j < 0) return;
+    own_fix(j);
+    pen_brush = own_brush[j];
+    memcpy(pen_tip, own_tip[j], sizeof(pen_tip));
+    dz_dirty = 7;
+    need_present = 1;
+}
+/* how far (in the brush's radius) a place is from a shape: less than nothing inside it */
+static float dz_dist(uint32_t t, float ux, float uy)
+{
+    static const float round_[3] = { 0.60f, 0.40f, 0.22f };
+    float px = ux - tp_x(t), py = uy - tp_y(t), sz = tp_size(t);
+    if (tp_kind(t) == 1) return sqrtf(px * px + py * py) - sz;
+    float th = tp_ang(t) * (3.14159265f / 12.0f), nx = cosf(th), ny = -sinf(th);
+    float ta = sz * (tp_kind(t) == 3 ? 0.05f : round_[tp_flat(t)]), ha = sz - ta, u = px * nx + py * ny;
+    u = u < -ha ? -ha : u > ha ? ha : u;
+    px -= nx * u; py -= ny * u;
+    return sqrtf(px * px + py * py) - ta;
+}
+/* a shape stays within the brush's width */
+static uint32_t dz_fit(int kind, float x, float y, float size, int ang, int op, int flat)
+{
+    int sz = (int)lroundf(size * 31.0f);
+    sz = sz < 1 ? 1 : sz > 31 ? 31 : sz;
+    float r = sqrtf(x * x + y * y), room = 1.0f - sz / 31.0f;
+    if (r > room) { x = r > 1e-5f ? x * room / r : 0; y = r > 1e-5f ? y * room / r : 0; }
+    return tp_make(kind, (int)(x * 31.0f + (x < 0 ? -0.001f : 0.001f)), (int)(y * 31.0f + (y < 0 ? -0.001f : 0.001f)), sz, ang, op, flat);
+}
+/* where the knob of a shape is: at its rim, the way it is turned */
+static void dz_knob(uint32_t t, float *kx, float *ky)
+{
+    float th = tp_kind(t) == 1 ? 0 : tp_ang(t) * (3.14159265f / 12.0f);
+    *kx = tp_x(t) + cosf(th) * tp_size(t);
+    *ky = tp_y(t) - sinf(th) * tp_size(t);
+}
+static void dz_test_free(void)
+{
+    for (int i = 0; i < dz_nst; i++) free(dz_st[i].pts);
+    dz_nst = 0;
+    dz_dirty |= 6;
+}
+static void dz_test_pt(float x, float y, float p)
+{
+    SDL_Rect q = dz_rect(DZ_TEST);
+    Stroke *st = &dz_st[dz_nst - 1];
+    Pt pt = { (x - q.x) / DZ_Z, (y - q.y) / DZ_Z, p > 0 ? p : 0.5f };
+    if (st->n && st->pts[st->n - 1].x == pt.x && st->pts[st->n - 1].y == pt.y) return;
+    if (st->n >= 4000) return;
+    if (st->n == st->cap) {
+        Pt *np = realloc(st->pts, (size_t)(st->cap ? st->cap * 2 : 64) * sizeof(Pt));
+        if (!np) return;
+        st->pts = np;
+        st->cap = st->cap ? st->cap * 2 : 64;
+    }
+    st->pts[st->n++] = pt;
+    dz_dirty |= 4;
+    need_present = 1;
+}
+/* the pen moves while it holds something */
+static void dz_drag(float x, float y)
+{
+    uint32_t *t = dz_tip();
+    if (dz_down == 3) { if (dz_nst) dz_test_pt(x, y, pen.p); return; }
+    if (!t || dz_sel < 0 || dz_sel >= TIP_N || !tp_kind(t[dz_sel])) return;
+    SDL_Rect c = dz_rect(DZ_CANVAS);
+    float ux = (x - (c.x + c.w * 0.5f)) / DZ_CR, uy = (y - (c.y + c.h * 0.5f)) / DZ_CR;
+    uint32_t s0 = t[dz_sel] & ~TIP_HI, s1;
+    if (dz_down == 1) s1 = dz_fit(tp_kind(s0), ux - dz_gx, uy - dz_gy, tp_size(s0), tp_ang(s0), tp_op(s0), tp_flat(s0));
+    else { /* its knob: how far from its middle is its size, where to is the way it is turned */
+        float dx = ux - tp_x(s0), dy = uy - tp_y(s0), d = sqrtf(dx * dx + dy * dy);
+        int ang = tp_ang(s0);
+        if (tp_kind(s0) != 1 && d > 0.03f) ang = (int)lroundf(atan2f(-dy, dx) / (3.14159265f / 12.0f));
+        s1 = dz_fit(tp_kind(s0), tp_x(s0), tp_y(s0), d, ang, tp_op(s0), tp_flat(s0));
+    }
+    if (s1 != s0) { t[dz_sel] = s1; dz_changed(); }
+}
+static void dz_lift(void)
+{
+    if (dz_down == 1 || dz_down == 2) own_save();
+    if (dz_down == 3) dz_dirty |= 6; /* the line is done: it joins the others */
+    dz_down = 0;
+    need_present = 1;
+}
+/* the pen was put down in the designer */
+static void dz_tap(float x, float y)
+{
+    int j = bd_cur();
+    uint32_t *t = dz_tip();
+    pen_block = pen.touching;
+    need_present = 1;
+    dz_nmode = 0;
+    if (in_rect(dz_rect(DZ_DONE), x, y)) { bd_on = 0; bd_del = 0; return; }
+    for (int k = 0; k < OWN_N; k++) /* another of one's brushes; an empty place gets a new one */
+        if (in_rect(dz_rect(k), x, y)) {
+            if (!own_brush[k]) { own_brush[k] = OB_NEW; own_low[k] = 0; memset(own_tip[k], 0, sizeof(own_tip[k])); own_save(); }
+            bd_slot = k;
+            pen_brush = own_brush[k];
+            memcpy(pen_tip, own_tip[k], sizeof(pen_tip));
+            dz_sel = -1;
+            bd_del = 0;
+            dz_dirty = 7;
+            return;
+        }
+    if (j < 0) return;
+    if (in_rect(dz_rect(DZ_THROW), x, y)) { /* thrown away at the second tap */
+        if (bd_del) { own_brush[j] = 0; own_low[j] = 0; memset(own_tip[j], 0, sizeof(own_tip[j])); own_save(); pen_brush = BR_ROUND; bd_del = 0; dz_sel = -1; dz_dirty = 7; }
+        else bd_del = 1;
+        return;
+    }
+    bd_del = 0;
+    SDL_Rect c = dz_rect(DZ_CANVAS);
+    if (in_rect(c, x, y)) { /* a shape's knob, a shape, or nothing */
+        float ux = (x - (c.x + c.w * 0.5f)) / DZ_CR, uy = (y - (c.y + c.h * 0.5f)) / DZ_CR;
+        if (dz_sel >= 0 && dz_sel < TIP_N && tp_kind(t[dz_sel])) {
+            float kx, ky;
+            dz_knob(t[dz_sel], &kx, &ky);
+            if ((ux - kx) * (ux - kx) + (uy - ky) * (uy - ky) < (20.0f / DZ_CR) * (20.0f / DZ_CR)) { dz_down = 2; pen_block = 0; return; }
+        }
+        dz_sel = -1;
+        for (int e = TIP_N - 1; e >= 0; e--) /* the one on top first */
+            if (tp_kind(t[e]) && dz_dist(t[e], ux, uy) < 9.0f / DZ_CR) { dz_sel = e; break; }
+        if (dz_sel >= 0) { dz_down = 1; dz_gx = ux - tp_x(t[dz_sel]); dz_gy = uy - tp_y(t[dz_sel]); pen_block = 0; }
+        dz_dirty |= 1;
+        return;
+    }
+    for (int k = 0; k < 3; k++) /* a new shape, in the middle */
+        if (in_rect(dz_rect(DZ_ADD + k), x, y)) {
+            int n = dz_count(t);
+            if (n >= TIP_N) return;
+            t[n] = k == 0 ? tp_make(1, 0, 0, 8, 0, 0, 0) : k == 1 ? tp_make(2, 0, 0, 16, 3, 0, 1) : tp_make(3, 0, 0, 22, 3, 0, 0);
+            dz_sel = n;
+            dz_changed();
+            own_save();
+            return;
+        }
+    if (dz_sel >= 0 && dz_sel < TIP_N && tp_kind(t[dz_sel])) {
+        uint32_t v = t[dz_sel];
+        int done = 1;
+        if (in_rect(dz_rect(DZ_OPAC), x, y)) t[dz_sel] = tp_make(tp_kind(v), (int)lroundf(tp_x(v) * 31), (int)lroundf(tp_y(v) * 31), (int)lroundf(tp_size(v) * 31), tp_ang(v), (tp_op(v) + 1) & 3, tp_flat(v));
+        else if (tp_kind(v) == 2 && in_rect(dz_rect(DZ_FLAT), x, y)) t[dz_sel] = tp_make(2, (int)lroundf(tp_x(v) * 31), (int)lroundf(tp_y(v) * 31), (int)lroundf(tp_size(v) * 31), tp_ang(v), tp_op(v), (tp_flat(v) + 1) % 3);
+        else if (in_rect(dz_rect(DZ_DEL), x, y)) {
+            for (int e = dz_sel; e < TIP_N - 1; e++) t[e] = t[e + 1];
+            t[TIP_N - 1] = 0;
+            dz_sel = -1;
+        } else done = 0;
+        if (done) { dz_changed(); own_save(); return; }
+    }
+    if (in_rect(dz_rect(DZ_CLEAR), x, y)) { dz_test_free(); return; }
+    if (in_rect(dz_rect(DZ_WIDTH), x, y)) { /* the left half steps back, the right half on */
+        SDL_Rect q = dz_rect(DZ_WIDTH);
+        dz_w_i = (dz_w_i + (x < q.x + q.w / 2 ? PEN_SIZES - 1 : 1)) % PEN_SIZES;
+        return;
+    }
+    if (in_rect(dz_rect(DZ_TEST), x, y)) { /* a line on the sheet, until the pen is lifted */
+        if (dz_nst == DZ_STROKES) { free(dz_st[0].pts); memmove(dz_st, dz_st + 1, (DZ_STROKES - 1) * sizeof(Stroke)); dz_nst--; dz_dirty |= 2; }
+        Stroke *st = &dz_st[dz_nst++];
+        stroke_init(st);
+        st->brush = pen_brush;
+        st->width = dz_widths[dz_w_i];
+        dz_down = 3;
+        pen_block = 0;
+        dz_test_pt(x, y, pen.p);
+        return;
+    }
+    for (int f = 0; f < OB_FIELDS; f++) { /* a setting: the left half steps back, the right half on */
+        SDL_Rect q = dz_rect(DZ_SET + f);
+        if (!in_rect(q, x, y)) continue;
+        int v = ob_get(own_brush[j], f);
+        if (f == OB_OPAC) { /* off, then how opaque the lightest touch is: 0 to 90 % */
+            int st = v ? 1 + own_low[j] : 0;
+            st = (st + (x < q.x + q.w / 2 ? 10 : 1)) % 11;
+            v = st > 0;
+            own_low[j] = st ? st - 1 : 0;
+        } else
+        v = (v + (x < q.x + q.w / 2 ? ob_count[f] - 1 : 1)) % ob_count[f];
+        own_brush[j] = pen_brush = ob_set(own_brush[j], f, v); /* (the pen has it at once: it is by the pen's brush that the place is known) */
+        dz_changed();
+        own_save();
+        return;
+    }
+}
+/*
+ * The designer by the buttons of the Brick. The arrows lead a cursor from one thing to the nearest in that
+ * direction, and A does there what a tap of the pen does (on a setting A steps on and X steps back; on the sheet A
+ * draws a line to see the brush by). On the square of the tip A leads to its shapes: there the arrows move the
+ * chosen shape, or - after X - make it larger and smaller (up, down) and turn it (left, right); A takes the next
+ * shape, B leads back.
+ */
+static int dz_nok(int k)
+{
+    if (k < OWN_N || k == DZ_DONE) return k >= 0;
+    if (bd_cur() < 0) return 0;
+    return k == DZ_THROW || k == DZ_CANVAS || (k >= DZ_ADD && k < DZ_ADD + 3) || k == DZ_OPAC || k == DZ_FLAT || k == DZ_DEL ||
+           k == DZ_TEST || k == DZ_CLEAR || k == DZ_WIDTH || (k >= DZ_SET && k < DZ_SET + OB_FIELDS);
+}
+/* (the sheet without the strip its two buttons stand in, so that they are beside it and not within) */
+static SDL_Rect dz_nrect(int k)
+{
+    SDL_Rect q = dz_rect(k);
+    if (k == DZ_TEST) { q.y += 56; q.h -= 56; }
+    return q;
+}
+static void dz_button(int b)
+{
+    uint32_t *t = dz_tip();
+    int dx = b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 1 : 0;
+    int dy = b == SDL_CONTROLLER_BUTTON_DPAD_UP ? -1 : b == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 1 : 0;
+    need_present = 1;
+    if (dz_nmode && (!t || dz_sel < 0 || dz_sel >= TIP_N || !tp_kind(t[dz_sel]))) dz_nmode = 0;
+    if (dz_nmode) {
+        uint32_t s0 = t[dz_sel] & ~TIP_HI, s1 = s0;
+        int xi = (int)lroundf(tp_x(s0) * 31), yi = (int)lroundf(tp_y(s0) * 31), si = (int)lroundf(tp_size(s0) * 31);
+        if (b == SDL_CONTROLLER_BUTTON_B) { dz_nmode = 0; own_save(); return; }
+        if (b == SDL_CONTROLLER_BUTTON_X) { dz_nmode = 3 - dz_nmode; return; }
+        if (b == SDL_CONTROLLER_BUTTON_A) { dz_sel = (dz_sel + 1) % dz_count(t); dz_dirty |= 1; return; }
+        if (!dx && !dy) return;
+        if (dz_nmode == 1) s1 = dz_fit(tp_kind(s0), (xi + dx * 2) / 31.0f, (yi + dy * 2) / 31.0f, tp_size(s0), tp_ang(s0), tp_op(s0), tp_flat(s0));
+        else {
+            si -= dy * 2;
+            si = si < 1 ? 1 : si > 31 ? 31 : si;
+            s1 = dz_fit(tp_kind(s0), tp_x(s0), tp_y(s0), si / 31.0f, ((tp_ang(s0) - dx) % 24 + 24) % 24, tp_op(s0), tp_flat(s0));
+        }
+        if (s1 != s0) { t[dz_sel] = s1; dz_changed(); }
+        return;
+    }
+    if (b == SDL_CONTROLLER_BUTTON_B) { bd_on = 0; bd_del = 0; dz_down = 0; return; }
+    if (!dz_nok(dz_nav)) dz_nav = bd_cur() >= 0 ? bd_cur() : 0;
+    if (b == SDL_CONTROLLER_BUTTON_A || (b == SDL_CONTROLLER_BUTTON_X && (dz_nav >= DZ_SET || dz_nav == DZ_WIDTH))) {
+        SDL_Rect q = dz_rect(dz_nav);
+        if (dz_nav == DZ_CANVAS) { /* to the shapes of the tip */
+            if (!t || !dz_count(t)) return;
+            if (dz_sel < 0 || dz_sel >= TIP_N || !tp_kind(t[dz_sel])) dz_sel = 0;
+            dz_nmode = 1;
+            bd_del = 0;
+            dz_dirty |= 1;
+            return;
+        }
+        if (dz_nav == DZ_TEST) { /* a line on the sheet: a wave, pressed lightly at its ends and hard in the middle */
+            if (dz_nst == DZ_STROKES) { free(dz_st[0].pts); memmove(dz_st, dz_st + 1, (DZ_STROKES - 1) * sizeof(Stroke)); dz_nst--; }
+            Stroke *st = &dz_st[dz_nst++];
+            int off = ((dz_nst - 1) % 3 - 1) * 80 + 20;
+            stroke_init(st);
+            st->brush = pen_brush;
+            st->width = dz_widths[dz_w_i];
+            for (int i = 0; i <= 60; i++) {
+                float f = i / 60.0f;
+                dz_test_pt(q.x + 60 + (q.w - 120) * f, q.y + q.h * 0.5f + off + sinf(f * 6.2831853f) * 45, 0.12f + 0.88f * sinf(f * 3.14159265f));
+            }
+            bd_del = 0;
+            dz_dirty |= 6;
+            return;
+        }
+        float x = q.x + q.w * (dz_nav >= DZ_SET || dz_nav == DZ_WIDTH ? (b == SDL_CONTROLLER_BUTTON_X ? 0.25f : 0.75f) : 0.5f);
+        dz_tap(x, q.y + q.h * 0.5f);
+        pen_block = 0;
+        dz_down = 0;
+        return;
+    }
+    if (!dx && !dy) return;
+    SDL_Rect c = dz_nrect(dz_nav);
+    int cx = c.x + c.w / 2, cy = c.y + c.h / 2, best = -1;
+    long bestd = 0;
+    for (int k = 0; k < DZ_SET + OB_FIELDS; k++) { /* the nearest thing that lies wholly that way */
+        if (k == dz_nav || !dz_nok(k)) continue;
+        SDL_Rect r = dz_nrect(k);
+        long gap, side, off;
+        if (dx) { /* (what lies beside it straight on comes before what lies askew) */
+            gap = dx > 0 ? r.x - (c.x + c.w) : c.x - (r.x + r.w);
+            side = r.y >= c.y + c.h ? r.y - (c.y + c.h) + 1 : r.y + r.h <= c.y ? c.y - (r.y + r.h) + 1 : 0;
+            off = labs((long)(r.y + r.h / 2) - cy);
+        } else {
+            gap = dy > 0 ? r.y - (c.y + c.h) : c.y - (r.y + r.h);
+            side = r.x >= c.x + c.w ? r.x - (c.x + c.w) + 1 : r.x + r.w <= c.x ? c.x - (r.x + r.w) + 1 : 0;
+            off = labs((long)(r.x + r.w / 2) - cx);
+        }
+        if (gap < -2) continue;
+        long d = (gap + side * 3) * 2000 + off;
+        if (best < 0 || d < bestd) { best = k; bestd = d; }
+    }
+    if (best >= 0) dz_nav = best;
+}
+/* the Brick's cursor in the designer: a white frame, orange while the arrows work on a shape */
+static void dz_cursor(void)
+{
+    if (bar_w) return;
+    if (!dz_nok(dz_nav)) dz_nav = bd_cur() >= 0 ? bd_cur() : 0;
+    SDL_Rect q = dz_rect(dz_nav);
+    int g = dz_nmode ? 170 : 255, b = dz_nmode ? 0 : 255;
+    box(q.x - 7, q.y - 7, q.w + 14, 3, 255, g, b); box(q.x - 7, q.y + q.h + 4, q.w + 14, 3, 255, g, b);
+    box(q.x - 7, q.y - 7, 3, q.h + 14, 255, g, b); box(q.x + q.w + 4, q.y - 7, 3, q.h + 14, 255, g, b);
+}
+
+/* how much of every pixel a line covers, laid over what is in acc already (w by h pixels, z of them to a mm, the
+   place 0, 0 of the line in the corner). The shapes of a tip that show through go down one after the other. */
+static void stroke_cover(const Stroke *st, uint8_t *acc, uint8_t *cov, int w, int h, float z)
+{
+    if (st->n < 1) return;
+    const uint32_t *tip = tip_of(st->brush);
+    int shapes = tip_layered(tip) ? TIP_N : 1;
+    float lox = 1e9f, loy = 1e9f, hix = -1e9f, hiy = -1e9f, R = st->width * 0.5f * z + 3;
+    for (int i = 0; i < st->n; i++) {
+        if (st->pts[i].x < lox) lox = st->pts[i].x;
+        if (st->pts[i].y < loy) loy = st->pts[i].y;
+        if (st->pts[i].x > hix) hix = st->pts[i].x;
+        if (st->pts[i].y > hiy) hiy = st->pts[i].y;
+    }
+    int bx0 = (int)(lox * z - R), by0 = (int)(loy * z - R), bx1 = (int)(hix * z + R) + 1, by1 = (int)(hiy * z + R) + 1;
+    bx0 = bx0 < 0 ? 0 : bx0; by0 = by0 < 0 ? 0 : by0; bx1 = bx1 > w ? w : bx1; by1 = by1 > h ? h : by1;
+    if (bx0 >= bx1 || by0 >= by1) return;
+    View orv = rv;
+    float omin = min_radius_px;
+    rv = (View){ z, CW * 0.5f / z, CH * 0.5f / z, 0, 1, 0 };
+    min_radius_px = 0;
+    cov_w_tl = w;
+    for (int e = 0; e < shapes; e++) {
+        int op = 256;
+        if (shapes > 1) { if (!tp_kind(tip[e])) continue; tip_only = e; op = tip_op256(tip[e]); }
+        for (int y = by0; y < by1; y++) memset(cov + (size_t)y * w + bx0, 0, (size_t)(bx1 - bx0));
+        for (int k = 0; k < st->n; k++) {
+            Pt a = st->pts[k ? k - 1 : 0];
+            Piece pc[PIECES_MAX];
+            Seg g;
+            seg_make(&g, a, st->pts[k], st);
+            int np = brush_pieces(st, a, st->pts[k], k, pc);
+            for (int i = 0; i < np; i++) {
+                piece_seg(&g, &pc[i]);
+                int x0 = g.x0 > bx0 ? g.x0 : bx0, y0 = g.y0 > by0 ? g.y0 : by0, x1 = g.x1 < bx1 ? g.x1 : bx1, y1 = g.y1 < by1 ? g.y1 : by1;
+                if (x0 >= x1 || y0 >= y1) continue;
+                if (pc[i].quad) {
+                    if (g.pencil) poly_part_tl = (int)((g.pa + g.pb) * 128.0f + 0.5f);
+                    poly_cov(cov, 0, pc[i].q, 4, x0, y0, x1, y1);
+                    poly_part_tl = 0;
+                } else seg_cov(cov, 0, &g, bx0, by0, bx1, by1);
+            }
+        }
+        for (int y = by0; y < by1; y++) {
+            uint8_t *c = cov + (size_t)y * w, *a = acc + (size_t)y * w;
+            for (int x = bx0; x < bx1; x++) {
+                int v = c[x] * op >> 8;
+                if (v) a[x] = (uint8_t)(a[x] + v * (255 - a[x]) / 255);
+            }
+        }
+    }
+    tip_only = -1;
+    cov_w_tl = 0;
+    rv = orv;
+    min_radius_px = omin;
+    tp_n = 0; /* (the line's points are given back) */
+    tp_pts = NULL;
+}
+
+static int dz_shown(void) { return panel_open && (bd_on || pz_on || tz_on) && !panel_obj && !panel_sec; } /* (any of the designers) */
+
+/*
+ * The tone designer: at the top the places of one's own tones, at the left the tone large, in the pen's colour,
+ * at the right what it is made of: the pattern, how far apart, how dense, and for even dots their shape and
+ * the angle of their grid. A setting steps back at a tap on its left half and on at one on its right half.
+ */
+enum { TZ_DONE = 40, TZ_THROW, TZ_VIEW, TZ_ZOOM, TZ_PREV, TZ_SET = 50, MZ_DRAW = 60, MZ_ADD, MZ_NEXT, MZ_FILL, MZ_LINE, MZ_DEL, MZ_ANGLE };
+static SDL_Rect tz_rect(int k)
+{
+    int x = (W - DZ_W) / 2, y = (H - DZ_H) / 2;
+    if (k < TONE_OWN) return (SDL_Rect){ x + 20 + k * 49, y + 25, 45, 45 };
+    if (k == TZ_DONE) return (SDL_Rect){ x + DZ_W - 160, y + 23, 140, 50 };
+    if (k == TZ_VIEW) return (SDL_Rect){ x + 20, y + 96, 440, 440 };
+    if (k == TZ_ZOOM) return (SDL_Rect){ x + 20, y + 552, 215, 50 };
+    if (k == TZ_THROW) return (SDL_Rect){ x + 245, y + 552, 215, 50 };
+    /* one's own drawing: the square to draw into at the right, under the settings, with its buttons beside and below it */
+    if (k == TZ_PREV) return (SDL_Rect){ x + 488, y + 220, 360, 360 };
+    if (k == MZ_DRAW) return (SDL_Rect){ x + 860, y + 216, 104, 50 };
+    if (k == MZ_FILL) return (SDL_Rect){ x + 860, y + 274, 104, 50 };
+    if (k == MZ_LINE) return (SDL_Rect){ x + 860, y + 332, 104, 50 };
+    if (k == MZ_DEL) return (SDL_Rect){ x + 860, y + 390, 104, 50 };
+    if (k == MZ_ANGLE) return (SDL_Rect){ x + 860, y + 472, 104, 108 };
+    if (k == MZ_ADD) return (SDL_Rect){ x + 484, y + 594, 250, 50 };
+    if (k == MZ_NEXT) return (SDL_Rect){ x + 744, y + 594, 108, 50 };
+    return (SDL_Rect){ x + 484, y + 96 + (k - TZ_SET) * 60, 480, 52 };
+}
+static int tz_live(const int v[TZ_FIELDS], int f) { return v[TZ_KIND] == TONE_KINDS ? f < TZ_DENSITY : f < TZ_SHAPE || v[TZ_KIND] == 0; } /* shape and angle are for even dots */
+
+/*
+ * The pattern is "your own drawing": the large square at the left is the one that repeats, and is drawn into.
+ * ADD puts a ready shape in its middle (NEXT steps through them); a tap takes a piece up, the pen moves it, its
+ * knob sizes and turns it. With DRAW on the pen draws a line of its own; one that ends where it began closes.
+ * What leaves the square at one side comes in at the other. The right shows the squares side by side.
+ */
+static int mz_sel = -1, mz_down, mz_draw, mz_shape = 8, mz_fill = 1, mz_thick = 1;
+static float mz_gx, mz_gy;
+static uint8_t mz_bx, mz_by;
+static float mz_raw[2 * 600];
+static int mz_nraw;
+static const uint8_t mz_thicks[5] = { 6, 20, 45, 90, 150 };
+/* the piece number idx of a drawing, or NULL; where the pieces end, if asked */
+static uint8_t *mz_elem(uint8_t *blob, int idx, int *end)
+{
+    int at = 2, len, k = 0;
+    uint8_t *hit = NULL;
+    for (; at < 2 + mot_size(blob) && (len = mot_len(blob + at, 2 + mot_size(blob) - at)) > 0; at += len, k++)
+        if (k == idx) hit = blob + at;
+    if (end) *end = at;
+    return hit;
+}
+static void mz_changed(int save)
+{
+    int t = TONES + tz_slot, v[TZ_FIELDS];
+    tz_get(t, v);
+    tz_put(t, v); /* (as dense as it is now) */
+    if (save) tone_save();
+    need_present = 1;
+}
+/* the piece at a place of the square (the one on top first), or -1 */
+static int mz_hit(uint8_t *blob, float u, float v)
+{
+    int n = 0, hit = -1;
+    while (mz_elem(blob, n, NULL)) n++;
+    for (int k = n - 1; k >= 0 && hit < 0; k--) {
+        MotPath p;
+        mot_path(mz_elem(blob, k, NULL), &p);
+        for (int o = 0; o < 9 && hit < 0; o++) {
+            int in;
+            float d = mot_dist(&p, u + o % 3 - 1, v + o / 3 - 1, &in);
+            if ((p.mode != 1 && in) || d < p.w * 0.5f + 0.03f) hit = k;
+        }
+    }
+    return hit;
+}
+/* a piece is added at the end, if there is room */
+static int mz_add(uint8_t *blob, const uint8_t *e, int len)
+{
+    int end;
+    mz_elem(blob, -1, &end);
+    if (end + len > MOT_BYTES - 1) return 0;
+    memcpy(blob + end, e, (size_t)len);
+    mot_size_set(blob, end + len - 2);
+    mz_sel = 0;
+    while (mz_elem(blob, mz_sel + 1, NULL)) mz_sel++;
+    return 1;
+}
+static void mz_drag(float x, float y)
+{
+    uint8_t *blob = tone_mot[tz_slot], *e = mz_elem(blob, mz_sel, NULL);
+    SDL_Rect q = tz_rect(TZ_PREV);
+    float u = (x - q.x) / q.w, v = (y - q.y) / q.h;
+    if (mz_down == 3) {
+        if (mz_nraw < 600 && (!mz_nraw || fabsf(u - mz_raw[2 * mz_nraw - 2]) + fabsf(v - mz_raw[2 * mz_nraw - 1]) > 0.008f)) { mz_raw[2 * mz_nraw] = u; mz_raw[2 * mz_nraw + 1] = v; mz_nraw++; }
+        need_present = 1;
+        return;
+    }
+    if (!e) return;
+    int stamp = e[0] & 15;
+    if (mz_down == 1) {
+        uint8_t nx = (uint8_t)(mz_bx + (int)lroundf((u - mz_gx) * 256.0f)), ny = (uint8_t)(mz_by + (int)lroundf((v - mz_gy) * 256.0f));
+        uint8_t *px = stamp ? &e[1] : &e[3], *py = stamp ? &e[2] : &e[4];
+        if (*px == nx && *py == ny) return;
+        *px = nx; *py = ny;
+    } else if (stamp) { /* its knob: how far from its middle is its size, where to is the way it is turned */
+        float dx = u - e[1] / 256.0f, dy = v - e[2] / 256.0f, d = sqrtf(dx * dx + dy * dy);
+        int sz = (int)lroundf(d / 0.5f * 255.0f), ang = e[4];
+        sz = sz < 6 ? 6 : sz > 255 ? 255 : sz;
+        if (d > 0.02f) ang = (((int)lroundf(atan2f(dy, dx) / (3.14159265f / 12.0f))) % 24 + 24) % 24;
+        if (sz == e[3] && ang == e[4]) return;
+        e[3] = (uint8_t)sz; e[4] = (uint8_t)ang;
+    } else return;
+    mz_changed(0);
+}
+static void mz_lift(void)
+{
+    uint8_t *blob = tone_mot[tz_slot];
+    if (mz_down == 3 && mz_nraw >= 2) { /* the line drawn becomes a piece: no more points than it has room for */
+        float dx = mz_raw[0] - mz_raw[2 * mz_nraw - 2], dy = mz_raw[1] - mz_raw[2 * mz_nraw - 1];
+        int closed = mz_nraw > 5 && dx * dx + dy * dy < 0.07f * 0.07f, end, m;
+        uint8_t e[5 + 2 * 63];
+        mz_elem(blob, -1, &end);
+        m = (MOT_BYTES - 1 - end - 5) / 2 + 1;
+        if (m > 40) m = 40;
+        if (m > mz_nraw) m = mz_nraw;
+        if (m >= 2) {
+            int X = 0, Y = 0;
+            e[0] = (uint8_t)((closed ? 64 : 0) | (closed && mz_fill ? 128 : 0));
+            e[1] = mz_thicks[mz_thick];
+            e[2] = (uint8_t)m;
+            for (int i = 0; i < m; i++) {
+                int k = m > 1 ? i * (mz_nraw - 1) / (m - 1) : 0, x = (int)lroundf(mz_raw[2 * k] * 256.0f), y = (int)lroundf(mz_raw[2 * k + 1] * 256.0f);
+                if (!i) { e[3] = (uint8_t)x; e[4] = (uint8_t)y; }
+                else {
+                    int ddx = x - X, ddy = y - Y;
+                    ddx = ddx < -127 ? -127 : ddx > 127 ? 127 : ddx;
+                    ddy = ddy < -127 ? -127 : ddy > 127 ? 127 : ddy;
+                    e[5 + 2 * (i - 1)] = (uint8_t)(int8_t)ddx; e[6 + 2 * (i - 1)] = (uint8_t)(int8_t)ddy;
+                    x = X + ddx; y = Y + ddy;
+                }
+                X = x; Y = y;
+            }
+            mz_add(blob, e, 5 + 2 * (m - 1));
+        }
+    }
+    mz_nraw = 0;
+    mz_down = 0;
+    mz_changed(1);
+}
+/* a tap in the part of the designer that is for one's own drawing; 0 if it was not for it */
+static int mz_tap(float x, float y)
+{
+    uint8_t *blob = tone_mot[tz_slot], *e = mz_elem(blob, mz_sel, NULL);
+    SDL_Rect q = tz_rect(TZ_PREV);
+    if (in_rect(q, x, y)) {
+        float u = (x - q.x) / q.w, v = (y - q.y) / q.h;
+        pen_block = 0;
+        if (mz_draw) { mz_down = 3; mz_nraw = 0; mz_sel = -1; mz_drag(x, y); return 1; }
+        if (e && (e[0] & 15)) { /* the knob of the shape that is chosen */
+            float th = e[4] * (3.14159265f / 12.0f), sz = e[3] / 255.0f * 0.5f;
+            float kx = e[1] / 256.0f + cosf(th) * sz - u, ky = e[2] / 256.0f + sinf(th) * sz - v;
+            if (kx * kx + ky * ky < 0.05f * 0.05f) { mz_down = 2; return 1; }
+        }
+        mz_sel = mz_hit(blob, u, v);
+        e = mz_elem(blob, mz_sel, NULL);
+        if (e) { mz_down = 1; mz_gx = u; mz_gy = v; mz_bx = (e[0] & 15) ? e[1] : e[3]; mz_by = (e[0] & 15) ? e[2] : e[4]; }
+        tz_dirty = 1;
+        return 1;
+    }
+    if (in_rect(tz_rect(MZ_DRAW), x, y)) { mz_draw = !mz_draw; mz_sel = -1; tz_dirty = 1; return 1; }
+    if (in_rect(tz_rect(MZ_NEXT), x, y)) { mz_shape = mz_shape % MOT_STAMPS + 1; return 1; }
+    if (in_rect(tz_rect(MZ_ADD), x, y)) {
+        uint8_t n[6] = { (uint8_t)(mz_shape | (mz_fill ? 128 : 0)), 128, 128, 90, 0, mz_thicks[mz_thick] };
+        mz_draw = 0;
+        if (mz_add(blob, n, 6)) mz_changed(1);
+        return 1;
+    }
+    if (in_rect(tz_rect(MZ_FILL), x, y)) {
+        mz_fill = !mz_fill;
+        if (e) { e[0] = (uint8_t)((e[0] & 0x7f) | (mz_fill ? 128 : 0)); mz_changed(1); }
+        return 1;
+    }
+    if (in_rect(tz_rect(MZ_LINE), x, y)) {
+        mz_thick = (mz_thick + 1) % 5;
+        if (e) { e[(e[0] & 15) ? 5 : 1] = mz_thicks[mz_thick]; mz_changed(1); }
+        return 1;
+    }
+    if (in_rect(tz_rect(MZ_ANGLE), x, y)) { /* the squares are turned on the page: the left half steps back, the right half on */
+        SDL_Rect a = tz_rect(MZ_ANGLE);
+        mot_angle_set(blob, mot_angle(blob) + (x < a.x + a.w / 2 ? -1 : 1));
+        mz_changed(1);
+        return 1;
+    }
+    if (in_rect(tz_rect(MZ_DEL), x, y)) {
+        if (e) {
+            int end, len = mot_len(e, MOT_BYTES);
+            mz_elem(blob, -1, &end);
+            memmove(e, e + len, (size_t)(blob + end - (e + len)));
+            memset(blob + end - len, 0, (size_t)len);
+            mot_size_set(blob, mot_size(blob) - len);
+            mz_sel = -1;
+            mz_changed(1);
+        }
+        return 1;
+    }
+    return 0;
+}
+static void tz_tap(float x, float y)
+{
+    int t = TONES + tz_slot;
+    pen_block = pen.touching;
+    need_present = 1;
+    if (in_rect(tz_rect(TZ_DONE), x, y)) { tz_on = 0; tz_del = 0; return; }
+    for (int k = 0; k < TONE_OWN; k++)
+        if (in_rect(tz_rect(k), x, y)) {
+            if (!tone_filled(TONES + k)) tone_new(TONES + k);
+            tz_slot = k;
+            pen_tone = TONES + k;
+            mz_sel = -1;
+            tz_del = 0;
+            tz_dirty = 1;
+            return;
+        }
+    if (in_rect(tz_rect(TZ_ZOOM), x, y)) { tz_zoom = (tz_zoom + 1) % 3; tz_dirty = 1; return; }
+    if (!tone_filled(t)) return;
+    if (in_rect(tz_rect(TZ_THROW), x, y)) { /* thrown away at the second tap */
+        if (tz_del) {
+            tone_used &= ~(1u << tz_slot);
+            tones[t][0] = tones[t][1] = 0;
+            if (tone_tx[t]) { SDL_DestroyTexture(tone_tx[t]); tone_tx[t] = NULL; }
+            if (pen_tone == t) pen_tone = 0;
+            tone_save();
+            tz_del = 0;
+            tz_dirty = 1;
+        } else tz_del = 1;
+        return;
+    }
+    tz_del = 0;
+    for (int f = 0; f < TZ_FIELDS; f++) {
+        SDL_Rect q = tz_rect(TZ_SET + f);
+        int v[TZ_FIELDS];
+        if (tone_is_mot(t) && f >= TZ_DENSITY) break; /* (the square to draw into is there) */
+        if (!in_rect(q, x, y)) continue;
+        tz_get(t, v);
+        if (!tz_live(v, f)) return;
+        v[f] = (v[f] + (x < q.x + q.w / 2 ? tz_count[f] - 1 : 1)) % tz_count[f];
+        tz_put(t, v);
+        tone_save();
+        return;
+    }
+    if (tone_is_mot(t)) mz_tap(x, y);
+}
+
+/*
+ * The palette designer: EDIT in the row of the palettes fills the window with it. At the top the palettes (an
+ * empty place becomes a copy of the one shown), below them the colours of the one shown: tap one and pick on the
+ * wheel, or drag one onto another to swap the two. The built-in palette stays as it is.
+ */
+static SDL_Rect pz_rect(int k)
+{
+    int x = (W - DZ_W) / 2, y = (H - DZ_H) / 2;
+    if (k < PAL_ALL) return (SDL_Rect){ x + 20 + k * 55, y + 22, 50, 50 };
+    if (k == PZ_DONE) return (SDL_Rect){ x + DZ_W - 160, y + 23, 140, 50 };
+    if (k == PZ_THROW) return (SDL_Rect){ x + DZ_W - 172 - 176, y + 23, 176, 50 };
+    if (k == PZ_WHEEL) return (SDL_Rect){ x + DZ_W - 20 - MIX_N - 20, y + 110, MIX_N, MIX_N };
+    if (k == PZ_BIG) return (SDL_Rect){ x + DZ_W - 20 - MIX_N - 20, y + 110 + MIX_N + 74, MIX_N, 96 };
+    if (k == PZ_PEN) return (SDL_Rect){ x + 20, y + 110 + 4 * 72 + 16, 280, 50 };
+    if (k == PZ_PAGE) return (SDL_Rect){ x + 20 + 290, y + 110 + 4 * 72 + 16, 280, 50 };
+    int i = k - PZ_CELL;
+    return (SDL_Rect){ x + 20 + (i % PAL_COLS) * 72, y + 110 + (i / PAL_COLS) * 72, 64, 64 };
+}
+static int pz_cell_at(float x, float y)
+{
+    for (int i = 0; i < PAL_N; i++) {
+        SDL_Rect q = pz_rect(PZ_CELL + i);
+        if (x >= q.x - 4 && x < q.x + q.w + 4 && y >= q.y - 4 && y < q.y + q.h + 4) return i;
+    }
+    return -1;
+}
+/* the pen lets go of the colour it dragged: onto another, the two change places */
+static void pz_lift(float x, float y)
+{
+    int to = pz_cell_at(x, y);
+    if (PAL_MINE && to >= 0 && pz_down >= 0 && to != pz_down) {
+        uint32_t *c = PAL_CUR_OWN, t = c[to];
+        c[to] = c[pz_down];
+        c[pz_down] = t;
+        pz_sel = to;
+        pal_save();
+    }
+    pz_down = -1;
+    need_present = 1;
+}
+/* the colours the page is drawn in, those used most first, take the first places of the palette */
+static void pz_from_page(void)
+{
+    uint32_t col[256];
+    int cnt[256], n = 0;
+    uint32_t *c = PAL_CUR_OWN;
+    for (int i = 0; i < nstrokes; i++) {
+        const Stroke *st = &strokes[i];
+        if (st->erase_r > 0 || st->opacity <= 0) continue;
+        uint32_t v = st->color & 0xffffff;
+        int k = 0;
+        while (k < n && col[k] != v) k++;
+        if (k == n) { if (n == 256) continue; col[n] = v; cnt[n++] = 0; }
+        cnt[k]++;
+    }
+    for (int at = 0; at < PAL_N && at < n; at++) {
+        int best = at;
+        for (int k = at + 1; k < n; k++)
+            if (cnt[k] > cnt[best]) best = k;
+        uint32_t tc = col[at]; col[at] = col[best]; col[best] = tc;
+        int tn = cnt[at]; cnt[at] = cnt[best]; cnt[best] = tn;
+        c[at] = col[at];
+    }
+    printf("palette: %d colours from the page\n", n < PAL_N ? n : PAL_N);
+    pal_save();
+}
+static void pz_tap(float x, float y)
+{
+    pen_block = pen.touching;
+    need_present = 1;
+    if (in_rect(pz_rect(PZ_DONE), x, y)) { pz_on = 0; pz_del = 0; return; }
+    for (int k = 0; k < PAL_ALL; k++)
+        if (in_rect(pz_rect(k), x, y)) { pal_use(k); return; }
+    int i = pz_cell_at(x, y);
+    if (!PAL_MINE) { if (i >= 0) pz_sel = i; return; } /* a built-in one: nothing of it changes */
+    if (in_rect(pz_rect(PZ_THROW), x, y)) { /* thrown away at the second tap */
+        if (pz_del) { pal_used &= ~(1u << (pal_cur - PAL_FIX)); pal_use(0); }
+        else pz_del = 1;
+        return;
+    }
+    pz_del = 0;
+    if (i >= 0) { pz_sel = i; pz_down = i; pz_px = x; pz_py = y; pen_block = 0; return; }
+    if (in_rect(pz_rect(PZ_PAGE), x, y)) { pz_from_page(); return; }
+    if (pz_wheel()) {
+        if (in_rect(pz_rect(PZ_PEN), x, y)) { PAL_CUR_OWN[pz_sel] = pen_color & 0xffffff; pal_save(); return; }
+        if (in_rect(wheel_rect(0), x, y)) { wheel_down = 1; pen_block = 0; wheel_pen(x, y); return; }
+        if (in_rect(wheel_rect(1), x, y)) { wheel_down = 2; pen_block = 0; wheel_pen(x, y); return; }
+    }
+}
+
 static void panel_toggle(void)
 {
     int paper = panel_sec == 2;
@@ -6790,6 +8266,9 @@ static void panel_toggle(void)
     panel_open = !panel_open;
     mix_down = 0;
     wheel_down = 0;
+    dz_down = 0;
+    pz_down = -1;
+    mz_down = 0;
     panel_sec = 0;
     if (paper) { /* the paper's colour is set: back to the layers panel it was opened from */
         paper_commit();
@@ -6855,7 +8334,7 @@ static SDL_Rect panel_last(void)
         q.h = (H - PANEL_H) / 2 + MIX_N + 132 - q.y;
         return q;
     }
-    return panel_sec == 1 ? custom_rect(CUSTOM_N - 1) : swatch_rect(PAL_N + TONES - 1);
+    return panel_sec == 1 ? custom_rect(CUSTOM_N - 1) : tone_btn(1);
 }
 /* and where it begins: with the brushes; for a text with the colours; for the second colour with the place for "none" */
 static SDL_Rect panel_first(void) { return swatch_rect(panel_obj || panel_sec == 2 ? 0 : panel_sec == 1 ? PANEL_OWN : PANEL_BRUSH); }
@@ -6892,8 +8371,10 @@ static void panel_pick(int i)
     if (panel_obj) {
         Obj *o = &lay_obj[panel_obj - 1];
         if (i >= PAL_N) {
-            if (panel_part == 1) { o->tone = tones[i - PAL_N][0]; o->tdens = tones[i - PAL_N][1]; }
-            else { o->otone = tones[i - PAL_N][0]; o->otdens = tones[i - PAL_N][1]; }
+            int t = i - PAL_N + tone_page * TONES;
+            if (!tone_filled(t)) { pen_block = pen.touching; return; } /* an empty place: nothing to take */
+            if (panel_part == 1) { o->tone = tone_on_page(t); o->tdens = tones[t][1]; }
+            else { o->otone = tone_on_page(t); o->otdens = tones[t][1]; }
         } else if (panel_part == 1) o->color = palette[i];
         else o->ocolor = palette[i];
         if (panel_part == 2 && o->oline <= 0) o->oline = 0.7f; /* an outline that is given a colour should show */
@@ -6903,14 +8384,23 @@ static void panel_pick(int i)
     }
     if (i >= PANEL_OWN) { /* a brush of one's own; an empty place gets a new one, and the designer with it */
         int j = i - PANEL_OWN;
-        if (!own_brush[j]) { own_brush[j] = OB_NEW; own_save(); bd_on = 1; mixer_on = 0; }
+        if (!own_brush[j]) { own_brush[j] = OB_NEW; own_low[j] = 0; own_fix(j); own_save(); bd_on = 1; mixer_on = 0; }
         pen_brush = own_brush[j];
+        memcpy(pen_tip, own_tip[j], sizeof(pen_tip));
         bd_slot = j;
         bd_del = 0;
         if (bd_on) { pen_block = pen.touching; return; } /* being worked on: the panel stays */
     } else if (i >= PANEL_BRUSH) pen_brush = panel_brush_id(i - PANEL_BRUSH);
-    else if (i >= PAL_N) pen_tone = i - PAL_N;
-    else {
+    else if (i >= PAL_N) {
+        pen_tone = i - PAL_N + tone_page * TONES;
+        if (!tone_filled(pen_tone)) { /* an empty place gets a new one, and the designer with it */
+            tone_new(pen_tone);
+            tz_slot = pen_tone - TONES;
+            tz_on = 1; tz_del = 0; mixer_on = 0; bd_on = 0; pz_on = 0;
+            pen_block = pen.touching;
+            return;
+        }
+    } else {
         pen_color = palette[i];
         grad_color(pen_color);
         if (mixer_on) { pen_block = pen.touching; return; } /* taken up for the pad: the panel stays */
@@ -6922,12 +8412,26 @@ static void panel_pick(int i)
 /* the pen touched the screen while the panel is open */
 static void panel_tap(float x, float y)
 {
+    if (tz_on && !panel_obj && !panel_sec) { tz_tap(x, y); return; } /* the tone designer fills the window */
+    if (pz_on && !panel_obj && !panel_sec) { pz_tap(x, y); return; } /* the palette designer fills the window */
+    if (bd_on && !panel_obj && !panel_sec) { dz_tap(x, y); return; } /* the brush designer fills the window */
     if (bar_w) { /* a tablet: the panel stays until the pen taps beside it */
         SDL_Rect f = panel_first(), l = panel_last();
         int x1 = l.x + l.w + PANEL_PAD + (side_on() ? 34 + MIX_N : 0);
         if (x < f.x - PANEL_PAD || x >= x1 || y < f.y - PANEL_PAD || y >= l.y + l.h + PANEL_PAD) {
             panel_toggle();
             pen_block = pen.touching;
+            return;
+        }
+    }
+    if (!panel_sec) { /* beside the tones: the other page of them, and their designer */
+        if (in_rect(tone_btn(0), x, y)) { tone_page = !tone_page; pen_block = pen.touching; need_present = 1; return; }
+        if (!panel_obj && in_rect(tone_btn(1), x, y)) {
+            tz_on = 1; tz_del = 0; mixer_on = 0; bd_on = 0; pz_on = 0;
+            tone_page = 1;
+            if (pen_tone >= TONES) tz_slot = pen_tone - TONES;
+            pen_block = pen.touching;
+            need_present = 1;
             return;
         }
     }
@@ -6971,6 +8475,16 @@ static void panel_tap(float x, float y)
     }
     if (!panel_obj) {
         if (in_rect(mixer_rect(0), x, y)) { mixer_on = !mixer_on; bd_on = 0; pen_block = pen.touching; return; }
+        for (int k = 0; k <= PAL_ALL; k++) { /* the palettes: an empty place gets a copy of the one shown, and the designer with it */
+            SDL_Rect q = pal_rect(k);
+            if (!(x >= q.x - 2 && x < q.x + q.w + 3 && y >= q.y - 3 && y < q.y + q.h + 3)) continue;
+            if (k >= PAL_ALL) pz_on = 1;
+            else { if (!pal_filled(k)) pz_on = 1; pal_use(k); }
+            if (pz_on) { mixer_on = 0; bd_on = 0; }
+            pen_block = pen.touching;
+            need_present = 1;
+            return;
+        }
         if (in_rect(bd_rect(-1), x, y)) { /* the designer, for the brush of one's own the pen has */
             bd_on = !bd_on;
             mixer_on = 0;
@@ -7026,8 +8540,50 @@ static void panel_tap(float x, float y)
     }
 }
 
+/*
+ * The buttons of the Brick reach everything in the panel: beside the brushes, colours and tones (which panel_sel
+ * numbers as the pen's panel does) the cursor can stand on what follows here.
+ */
+enum { NV_MIX = PANEL_OWN + OWN_N, NV_BEDIT, NV_PAL, NV_PEDIT = NV_PAL + PAL_ALL, NV_CUST, NV_TPAGE = NV_CUST + CUSTOM_N, NV_TEDIT, NV_END };
+static int nav_ok(int i)
+{
+    if (i < 0 || i >= NV_END) return 0;
+    if (i < PANEL_BRUSH) return 1;                              /* a colour, a tone */
+    if (i >= NV_CUST && i < NV_TPAGE) return i - NV_CUST < custom_n; /* a colour of one's own that is there */
+    if (i == NV_TPAGE) return 1;
+    return !panel_obj;                                          /* the brushes, the palettes and the designers are the pen's */
+}
+static SDL_Rect nav_rect(int i)
+{
+    if (i == NV_MIX) return mixer_rect(0);
+    if (i == NV_BEDIT) return bd_rect(-1);
+    if (i >= NV_PAL && i <= NV_PEDIT) return pal_rect(i - NV_PAL);
+    if (i >= NV_CUST && i < NV_TPAGE) return custom_rect(i - NV_CUST);
+    if (i == NV_TPAGE || i == NV_TEDIT) return tone_btn(i - NV_TPAGE);
+    return swatch_rect(i);
+}
+/* which row of the panel it stands in, from the top */
+static int nav_row(int i)
+{
+    if (i == NV_MIX) return 0;
+    if (i == NV_BEDIT) return 1;
+    if (i >= NV_PAL && i <= NV_PEDIT) return 2;
+    if (i >= NV_CUST && i < NV_TPAGE) return 7;
+    if (i == NV_TPAGE) return 8;
+    if (i == NV_TEDIT) return 9;
+    if (i >= PANEL_OWN) return 1;
+    if (i >= PANEL_BRUSH) return 0;
+    if (i >= PAL_N) return 8 + (i - PAL_N) / PAL_COLS;
+    return 3 + i / PAL_COLS;
+}
+
 static void panel_button(int b)
 {
+    if (bd_on && !panel_obj && !panel_sec) { dz_button(b); return; } /* the brush designer has a cursor of its own */
+    if ((bd_on || pz_on || tz_on) && !panel_obj && !panel_sec) { /* a designer is the pen's; B leaves it */
+        if (b == SDL_CONTROLLER_BUTTON_B) { bd_on = 0; bd_del = 0; dz_down = 0; pz_on = 0; pz_del = 0; pz_down = -1; tz_on = 0; tz_del = 0; }
+        return;
+    }
     if (panel_sec) { /* only the colours */
         if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT && panel_sel % PAL_COLS > 0) panel_sel--;
         else if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT && panel_sel % PAL_COLS < PAL_COLS - 1) panel_sel++;
@@ -7037,32 +8593,31 @@ static void panel_button(int b)
         else if (b == SDL_CONTROLLER_BUTTON_B) panel_toggle();
         return;
     }
-    switch (b) {
-    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
-        if (panel_sel >= PANEL_OWN) { if (panel_sel > PANEL_OWN) panel_sel--; }
-        else if (panel_sel >= PANEL_BRUSH) { if (panel_sel > PANEL_BRUSH) panel_sel--; }
-        else if (panel_sel % PAL_COLS > 0) panel_sel--;
-        break;
-    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
-        if (panel_sel >= PANEL_OWN) { if (panel_sel < PANEL_OWN + OWN_N - 1) panel_sel++; }
-        else if (panel_sel >= PANEL_BRUSH) { if (panel_sel < PANEL_BRUSH + PANEL_BRUSHES - 1) panel_sel++; }
-        else if (panel_sel % PAL_COLS < PAL_COLS - 1) panel_sel++;
-        break;
-    case SDL_CONTROLLER_BUTTON_DPAD_UP:
-        if (panel_sel >= PANEL_OWN) { panel_sel = PANEL_BRUSH + (panel_sel - PANEL_OWN); break; } /* from one's own brushes up to the brushes */
-        if (panel_sel >= PANEL_BRUSH) break;
-        if (panel_sel >= PAL_COLS) panel_sel -= PAL_COLS;
-        else if (!panel_obj) panel_sel = PANEL_OWN + (panel_sel < OWN_N ? panel_sel : OWN_N - 1); /* up to one's own brushes */
-        break;
-    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
-        if (panel_sel >= PANEL_OWN) panel_sel -= PANEL_OWN;
-        else if (panel_sel >= PANEL_BRUSH) panel_sel = PANEL_OWN + (panel_sel - PANEL_BRUSH);
-        else if (panel_sel < (PANEL_ROWS - 1) * PAL_COLS) panel_sel += PAL_COLS;
-        break;
-    case SDL_CONTROLLER_BUTTON_A: panel_pick(panel_sel); break;
-    case SDL_CONTROLLER_BUTTON_B: panel_toggle(); break;
-    default: break;
+    if (b == SDL_CONTROLLER_BUTTON_B) { panel_toggle(); return; }
+    if (b == SDL_CONTROLLER_BUTTON_A) { /* what is not a brush, a colour or a tone: as if the pen tapped it */
+        if (panel_sel >= NV_MIX) { SDL_Rect q = nav_rect(panel_sel); panel_tap(q.x + q.w * 0.5f, q.y + q.h * 0.5f); pen_block = 0; }
+        else panel_pick(panel_sel);
+        need_present = 1;
+        return;
     }
+    int dx = b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 1 : 0;
+    int dy = b == SDL_CONTROLLER_BUTTON_DPAD_UP ? -1 : b == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 1 : 0;
+    if (!dx && !dy) return;
+    if (!nav_ok(panel_sel)) panel_sel = 0;
+    SDL_Rect q = nav_rect(panel_sel);
+    int row = nav_row(panel_sel), best = -1, cx = q.x + q.w / 2;
+    long bestd = 0;
+    for (int i = 0; i < NV_END; i++) { /* the nearest thing that way: in the row, or in the next row that has anything */
+        if (i == panel_sel || !nav_ok(i)) continue;
+        SDL_Rect r = nav_rect(i);
+        int rr = nav_row(i), rx = r.x + r.w / 2;
+        long d;
+        if (dx) { if (rr != row || (rx - cx) * dx <= 0) continue; d = labs((long)rx - cx); }
+        else { if ((rr - row) * dy <= 0) continue; d = (long)abs(rr - row) * 100000 + labs((long)rx - cx); }
+        if (best < 0 || d < bestd) { best = i; bestd = d; }
+    }
+    if (best >= 0) panel_sel = best;
+    need_present = 1;
 }
 
 /*
@@ -7344,7 +8899,7 @@ static void lasso_finish(void)
         s->layer = lay_active;
         s->color = rub ? 0 : pen_color;
         s->opacity = rub ? 0 : pen_opacities[pen_opacity_i];
-        s->tone_pitch = rub ? 0 : tones[pen_tone][0];
+        s->tone_pitch = rub ? 0 : tone_on_page(pen_tone);
         s->tone_density = rub ? 0 : tones[pen_tone][1];
         s->width = 0.01f; /* the outline itself has no width */
         if (rub) s->erase_r = 0.01f;
@@ -8605,6 +10160,21 @@ static int menu_vw, menu_vh; /* a tablet held upright: the panels are laid out f
 static int menu_w0, menu_h0;
 static float menu_ox(void) { return (W - (menu_vw ? menu_vw : W) * menu_k) * 0.5f; }
 static float menu_oy(void) { return (H - (menu_vh ? menu_vh : H) * menu_k) * 0.5f; }
+/* a tablet: the panels are small, but the brush designer fills the window */
+static float menu_k_base;
+static int menu_land;
+static int dz_shown(void);
+static void menu_fit(void)
+{
+    if (!bar_w || menu_k_base <= 0) return;
+    if (menu_land) { /* held level: the panels are laid out for a window high enough for the tallest of them */
+        menu_vw = W;
+        menu_vh = dz_shown() || H > 772 ? H : 772;
+        menu_k = dz_shown() ? 1 : menu_k_base;
+        return;
+    }
+    menu_k = !dz_shown() ? menu_k_base : (W - 8) / (float)menu_vw;
+}
 static void menu_units(int on)
 {
     if (!menu_vw) return;
@@ -8661,9 +10231,18 @@ static void pen_panels(void)
         SDL_Rect pad = mixer_rect(1);
         if (pen.touching) { mix_pen(pen.sx - pad.x, pen.sy - pad.y, pen.p > 0 ? pen.p : 0.5f, 0); need_present = 1; }
         else mix_down = 0;
+    } else if (panel_open && dz_down) { /* the brush designer: a shape is moved, or a line drawn on its sheet */
+        if (pen.touching) dz_drag(pen.sx, pen.sy);
+        else dz_lift();
+    } else if (panel_open && mz_down) { /* the tone designer: a piece of one's own drawing is moved, or a line drawn */
+        if (pen.touching) mz_drag(pen.sx, pen.sy);
+        else mz_lift();
+    } else if (panel_open && pz_down >= 0) { /* the palette designer: a colour is dragged onto another */
+        if (pen.touching) { pz_px = pen.sx; pz_py = pen.sy; need_present = 1; }
+        else pz_lift(pen.sx, pen.sy);
     } else if (panel_open && wheel_down) { /* picking on the colour wheel */
         if (pen.touching) wheel_pen(pen.sx, pen.sy);
-        else { wheel_down = 0; paper_commit(); }
+        else { wheel_down = 0; paper_commit(); if (pal_changed) pal_save(); }
     } else if (lpanel_open && lp_drag >= 0) { /* an opacity slider follows the pen until it is lifted */
         if (pen.touching) lpanel_drag(pen.sx);
         else lpanel_drag_end();
@@ -8807,6 +10386,7 @@ static void pen_sample(void)
     }
     if (panel_open || lpanel_open) {
         float keep_x = pen.sx, keep_y = pen.sy;
+        menu_fit();
         pen.sx = (pen.sx - menu_ox()) / menu_k;
         pen.sy = (pen.sy - menu_oy()) / menu_k;
         menu_units(1);
@@ -8893,9 +10473,9 @@ static void pen_sample(void)
                 cur->width = pen_sizes[pen_size_i];
                 cur->opacity = pen_opacities[pen_opacity_i];
                 cur->color = pen_color;
-                cur->tone_pitch = tones[pen_tone][0];
+                cur->tone_pitch = tone_on_page(pen_tone);
                 cur->tone_density = tones[pen_tone][1];
-                cur->brush = pen_brush;
+                cur->brush = brush_on_page(pen_brush);
             }
             stroke_add(cur, pt);
             draw_segment(pt, pt, cur);
@@ -10123,7 +11703,7 @@ static FILE *pdf_fp;
 static long *pdf_off;
 static int pdf_nobj, pdf_cap;
 static int pdf_pat_dict;                 /* the list of tone patterns, shared by all pages */
-static struct { float pitch, dens; int id; } pdf_pat[64];
+static struct { float pitch, dens; int id; uint32_t mot; } pdf_pat[64];
 static int pdf_npat;
 static Buf pdf_xo, pdf_gs;               /* this page's groups and graphics states, by name */
 static Buf pdf_sh;                       /* and its blends */
@@ -10221,15 +11801,45 @@ static inline int tone_wrap(int i, int w);
 /* a tone as a pattern that repeats; returns its number */
 static int pdf_pattern(float pitch_code, float dens)
 {
-    for (int i = 0; i < pdf_npat; i++)
-        if (pdf_pat[i].pitch == pitch_code && pdf_pat[i].dens == dens) return pdf_pat[i].id;
     Seg g;
     memset(&g, 0, sizeof(g));
     seg_tone(&g, pitch_code, dens, 0, 0);
+    uint32_t mot = g.tone_map ? g.tone_map->hash : 0; /* (the same number is another drawing on another page) */
+    for (int i = 0; i < pdf_npat; i++)
+        if (pdf_pat[i].pitch == pitch_code && pdf_pat[i].dens == dens && pdf_pat[i].mot == mot) return pdf_pat[i].id;
     float p = g.tone_pitch, w = p, h = p, rc = 1, rs = 0;
     Buf c = { 0 };
     switch (g.tone_kind) {
     case 0: { /* dots on a grid turned by 45 degrees */
+        if (g.tone_map) { /* a drawing of one's own: its lines and shapes, and once more all round for what crosses the edge */
+            const uint8_t *blob = g.tone_map->blob;
+            rc = g.tone_ca; rs = g.tone_sa;
+            buf_s(&c, "1 J 1 j\n");
+            for (int at = 2, len; at < 2 + mot_size(blob) && (len = mot_len(blob + at, 2 + mot_size(blob) - at)) > 0; at += len) {
+                MotPath mp;
+                mot_path(blob + at, &mp);
+                if (mp.n < 2) continue;
+                if (mp.mode) buf_f(&c, "%.4f w\n", mp.w * p);
+                for (int o = 0; o < 9; o++) {
+                    for (int i = 0; i < mp.n; i++) buf_f(&c, "%.4f %.4f %s ", (mp.x[i] + o % 3 - 1) * p, (mp.y[i] + o / 3 - 1) * p, i ? "l" : "m");
+                    buf_s(&c, mp.mode == 0 ? "h f\n" : mp.mode == 2 ? "h S\n" : "S\n");
+                }
+            }
+            break;
+        }
+        if (g.tone_code) { /* or of another shape, or turned otherwise: one mesh of the grid, the grid turned */
+            float r = g.tone_r;
+            rc = g.tone_ca; rs = g.tone_sa;
+            if (g.tone_shape == 3) { buf_f(&c, "0 %.4f %.4f %.4f re 0 %.4f %.4f %.4f re f\n", -r, p, 2 * r, p - r, p, 2 * r); break; }
+            for (int k = 0; k < 4; k++) {
+                float x = (k & 1) * p, y = (k >> 1) * p;
+                if (g.tone_shape == 1) buf_f(&c, "%.4f %.4f %.4f %.4f re\n", x - r, y - r, 2 * r, 2 * r);
+                else if (g.tone_shape == 2) buf_f(&c, "%.4f %.4f m %.4f %.4f l %.4f %.4f l %.4f %.4f l h\n", x - r, y, x, y - r, x + r, y, x, y + r);
+                else pdf_circle(&c, x, y, r);
+            }
+            buf_s(&c, "f\n");
+            break;
+        }
         float s = p * 1.41421356f;
         w = h = s;
         pdf_circle(&c, 0, 0, g.tone_r); pdf_circle(&c, s, 0, g.tone_r); pdf_circle(&c, 0, s, g.tone_r);
@@ -10356,7 +11966,7 @@ static int pdf_pattern(float pitch_code, float dens)
              "/Resources << >> /Matrix [%.5f %.5f %.5f %.5f 0 %.3f]", w, h, w, h, PT * rc, -PT * rs, -PT * rs, -PT * rc, PDF_H);
     pdf_stream(id, dict, &c);
     free(c.d);
-    if (pdf_npat < 64) { pdf_pat[pdf_npat].pitch = pitch_code; pdf_pat[pdf_npat].dens = dens; pdf_pat[pdf_npat++].id = id; }
+    if (pdf_npat < 64) { pdf_pat[pdf_npat].pitch = pitch_code; pdf_pat[pdf_npat].dens = dens; pdf_pat[pdf_npat].mot = mot; pdf_pat[pdf_npat++].id = id; }
     return id;
 }
 
@@ -10675,22 +12285,22 @@ static int pdf_page(int parent)
             while (gt > 0 && (gg[gt] > grp || glast[gg[gt]] < i)) PDF_GRP_DOWN();
             if (grp > gg[gt] && gt < GRP_DEPTH - 1) { gg[++gt] = grp; gb[gt].n = 0; gany[gt] = 0; }
             Buf *c = &gb[gt]; /* an eraser line reaches no further than this */
-            while (j < job_z1[z] && segs[j].sid == segs[i].sid) j++;
+            while (j < job_z1[z] && segs[j].sid == segs[i].sid && segs[j].sub == segs[i].sub) j++;
             if (segs[i].mod) { i = j; continue; } /* (its picture could not be made: then it is left out) */
             if (!segs[i].erase) {
                 /* the tone as it is stored: with the kind of its pattern in it */
-                float code = segs[i].tone_pitch > 0 ? segs[i].tone_kind * 10.0f + segs[i].tone_pitch : 0;
+                float code = segs[i].tone_pitch > 0 ? segs[i].tone_kind * 10.0f + segs[i].tone_pitch + segs[i].tone_code * 1e-4f : 0;
                 if (seg_tone_plain(&segs[i])) { /* and the lines of the same tone that follow it: together, through a mask */
                     int e = j;
                     while (e < job_z1[z] && seg_tone_plain(&segs[e]) && segs[e].color == segs[i].color && segs[e].tone_pitch == segs[i].tone_pitch &&
-                           segs[e].tone_kind == segs[i].tone_kind && segs[e].tone_density == segs[i].tone_density &&
+                           segs[e].tone_kind == segs[i].tone_kind && segs[e].tone_code == segs[i].tone_code && segs[e].tone_density == segs[i].tone_density &&
                            (!job_z_grp[z] || (segs[e].grp & 255) == grp)) e++;
                     if (e - i > 1) {
                         mask.n = 0;
                         buf_f(&mask, "0 g 0 0 %.2f %.2f re f\n", PDF_W, PDF_H);
                         pdf_plain = 1;
                         for (int a = i, b2; a < e; a = b2) {
-                            for (b2 = a; b2 < e && segs[b2].sid == segs[a].sid; b2++) ;
+                            for (b2 = a; b2 < e && segs[b2].sid == segs[a].sid && segs[b2].sub == segs[a].sub; b2++) ;
                             pdf_group(&mask, a, b2, code);
                         }
                         pdf_plain = 0;
@@ -11889,7 +13499,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.19"
+#define APP_VERSION "0.4.20"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void guide_black(const char *s, int y, int h, SDL_Color c);
@@ -14374,8 +15984,8 @@ static const char HELP_VIEW[] =
     "T:-Two fingers: move, zoom and turn the paper, all at once.\n"
     "T:-Nearly upright snaps to upright when you lift the fingers.\n"
     "#Undo and redo\n"
-    "B:-The two arrows in the lower corners, tapped with the pen: undo left, redo right.\n"
-    "T:-The U and R keys on the bar.\n"
+    "B:-The two curled arrows in the lower corners, tapped with the pen: undo left, redo right.\n"
+    "T:-The two curled arrows on the bar: undo curls to the left, redo to the right.\n"
     "-There is no save button: everything is kept as you draw it.\n";
 
 static const char HELP_PEN[] =
@@ -15269,6 +16879,7 @@ static int shown_range;
  * black pen line while painting, black with a white eraser while erasing.
  */
 #define ICON_N 52
+static void curl_arrow(int redo, int mx, int my);
 static SDL_Texture *icon_tex[8]; /* pen, eraser, a blank one for the pen size, fineliner, lasso fill, select, eraser taking whole strokes, the eraser's lasso */
 
 static float cov(float d) { float c = 0.5f - d * PS; return c < 0 ? 0 : c > 1 ? 1 : c; } /* d: distance in screen units */
@@ -15370,17 +16981,18 @@ static int lp_clear, lp_clear_was; /* "clear this layer" was chosen once: the se
 #define LP_X 52
 #define LP_Y 46
 #define LP_W 920
-#define LP_H 684
+#define LP_H (bar_w ? 684 : 714) /* (the Brick: room for nine rows and its two lines of words) */
 #define LP_LIST_W 470
 #define LP_ROW 62
 #define LP_STEP 70
-#define LP_VIS 7          /* rows of the list on screen */
+#define LP_VIS 9          /* rows of the list on screen: down to the foot of the panel */
 #define LP_RX (LP_X + 22 + LP_LIST_W + 26) /* the column of buttons at the right */
 #define LP_RW 372
 /* "add" buttons: one per kind of layer. A picture is picked with Android's own window on a tablet, from Google Drive on the Brick. */
 static int lp_add_n(void) { return 9; }
 #define LP_ADD lp_add_n()
-static int lp_focus;      /* 0: the list of layers, 1: the buttons at the right */
+static int lp_focus;      /* 0: the list of layers, 1: the buttons at the right, 2: the row of five between them (name, delete, up, down, merge) */
+static int lp_act;        /* which of those five */
 static int lp_paper;      /* the cursor is on the PAPER row under the list */
 static int lp_item;       /* which button: first the "add" ones, then the settings of the layer under the cursor */
 static int lp_scroll;
@@ -17237,12 +18849,32 @@ static void lpanel_button(int b)
         else if (b == SDL_CONTROLLER_BUTTON_B) lpanel_toggle();
         return;
     }
+    if (lp_focus == 2 && (b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_DPAD_UP || b == SDL_CONTROLLER_BUTTON_DPAD_DOWN ||
+                          b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) {
+        /* on the row of five: A does what a tap of the pen does (deleting and merging ask first, as there) */
+        if (b == SDL_CONTROLLER_BUTTON_A) {
+            SDL_Rect q = lp_arect(lp_act);
+            lpanel_tap(q.x + q.w * 0.5f, q.y + q.h * 0.5f);
+            pen_block = 0;
+            lp_focus = 2;
+            return;
+        }
+        lpanel_del = 0; lpanel_mrg = 0; lp_clear = 0;
+        if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) { lp_focus = 1; lp_item = LP_ADD - 3 + (lp_act + 1) / 2; }
+        else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { if (nitem > LP_ADD) { lp_focus = 1; lp_item = LP_ADD; } }
+        else if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT) { if (lp_act > 0) lp_act--; else lp_focus = 0; }
+        else if (lp_act < LP_ACTS - 1) lp_act++;
+        return;
+    }
     lpanel_del = 0; lpanel_mrg = 0;
     lp_clear_was = lp_clear;
     lp_clear = 0;
     switch (b) {
     case SDL_CONTROLLER_BUTTON_DPAD_UP:
-        if (lp_focus && lay_type[id] == OT_PANELS && lp_item >= LP_ADD) { /* the panels' two columns */
+        if (lp_focus && lp_item >= LP_ADD && (lp_item == LP_ADD || (lay_type[id] == OT_PANELS && lp_item == LP_ADD + 1))) { /* from the first of the settings up to the row of five */
+            lp_act = lp_item == LP_ADD ? 0 : 3;
+            lp_focus = 2;
+        } else if (lp_focus && lay_type[id] == OT_PANELS && lp_item >= LP_ADD) { /* the panels' two columns */
             int i = lp_item - LP_ADD;
             lp_item = lp_item == nitem - 1 ? nitem - 2 : i >= 2 ? lp_item - 2 : LP_ADD - 2 + i;
         } else if (lp_focus) { if (lp_item > 0) lp_item -= lp_item >= LP_ADD ? 1 : lp_item >= 3 ? 3 : 0; }
@@ -17251,6 +18883,9 @@ static void lpanel_button(int b)
     case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
         if (lp_focus && lay_type[id] == OT_PANELS && lp_item >= LP_ADD) {
             if (lp_item < nitem - 1) lp_item = lp_item + 2 < nitem - 1 ? lp_item + 2 : nitem - 1;
+        } else if (lp_focus && lp_item < LP_ADD && lp_item >= LP_ADD - 3) { /* under the "add" buttons: the row of five */
+            lp_act = (lp_item - (LP_ADD - 3)) * 2;
+            lp_focus = 2;
         } else if (lp_focus) {
             int next = lp_item < LP_ADD ? lp_item + 3 : lp_item + 1; /* the "add" buttons stand three in a row */
             if (lp_item < LP_ADD && next > LP_ADD) next = LP_ADD;
@@ -17269,7 +18904,7 @@ static void lpanel_button(int b)
         else lp_focus = 0;
         break;
     case SDL_CONTROLLER_BUTTON_A:
-        if (lp_focus) lpanel_press(lp_item); else lpanel_activate(lpanel_sel);
+        if (lp_focus == 1) lpanel_press(lp_item); else if (!lp_focus) lpanel_activate(lpanel_sel);
         break;
     case SDL_CONTROLLER_BUTTON_Y: stroke_finish(); title_open_layer(id); break; /* name, as for books */
     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: layer_toggle(id); break;
@@ -17348,7 +18983,7 @@ static void lpanel_draw(void)
     for (int k = 0; k < LP_ADD + nset; k++) {
         SDL_Rect q = lp_brect(k);
         int can = k >= LP_ADD || (lay_n < MAX_LAYERS && (k != OT_INK || ink_count() < MAX_INK));
-        if (lp_focus && k == lp_item) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 255, 170, 0);
+        if (lp_focus == 1 && k == lp_item) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 255, 170, 0);
         rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
         if (k < LP_ADD) snprintf(buf, sizeof(buf), "+ %s", obj_add_name[k]);
         else obj_setting(sel_id, k - LP_ADD, 0, buf, sizeof(buf));
@@ -17358,8 +18993,8 @@ static void lpanel_draw(void)
             uint32_t c = k == LP_ADD + 1 ? o->color : o->ocolor;
             int sw = q.h - 12, sx = q.x + q.w - sw - 8, sy = q.y + 6, ti = 0;
             float tp = k == LP_ADD + 1 ? o->tone : o->otone, td = k == LP_ADD + 1 ? o->tdens : o->otdens;
-            for (int t = 1; t < TONES; t++)
-                if (tones[t][0] == tp && tones[t][1] == td) ti = t;
+            for (int t = TONES_ALL - 1; t >= 1; t--)
+                if (tone_filled(t) && tones[t][0] == tp && tones[t][1] == td) ti = t;
             rbox(sx - 2, sy - 2, sw + 4, sw + 4, 6, 120, 120, 120);
             if (ti) {
                 rbox(sx, sy, sw, sw, 4, 255, 255, 255);
@@ -17372,12 +19007,13 @@ static void lpanel_draw(void)
         SDL_Rect q = lp_arect(i);
         int z = lp_row_z(lpanel_sel), can = i == 0 || (i == 1 ? lay_n > 1 : i == 2 ? z < lay_n - 1 : i == 3 ? z > 0 : layer_can_merge(z));
         SDL_Color ink = !can ? (SDL_Color){ 95, 95, 95, 255 } : ((i == 1 && lpanel_del) || (i == 4 && lpanel_mrg)) ? (SDL_Color){ 255, 90, 90, 255 } : white;
+        if (!bar_w && lp_focus == 2 && i == lp_act) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 12, 255, 170, 0); /* the Brick's cursor */
         rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
         glyph(pic[i], q.x + q.w * 0.5f, q.y + q.h * 0.5f, 0.72f, ink);
     }
     if (!bar_w) /* the Brick's buttons do the same */
         guide("*A* work on it   *Y* name   *X* delete   *L1* show / hide   *L2* opacity   *R1 / R2* up / down   *B* close",
-              LP_X + LP_W / 2, LP_Y + LP_H - 42, LP_W - 30, grey);
+              LP_X + LP_W / 2, LP_Y + LP_H - 36, LP_W - 30, grey);
 }
 
 /* the width in mm of the chosen strip of tape, or of the strips laid next */
@@ -17414,14 +19050,16 @@ static void obj_reset(void)
 #define TONE_SW 56
 static void tone_swatch(int t, int x, int y, int n, uint32_t color)
 {
-    static SDL_Texture *tx[TONES];
+    SDL_Texture **tx = tone_tx;
     if (!tx[t]) {
         static uint32_t px[TONE_SW * TONE_SW];
         static const float sz[TONE_KINDS] = { 14, 14, 14, 14, 9, 12, 6.5f, 6.5f, 9 };
         Seg g;
         memset(&g, 0, sizeof(g));
+        tone_view(t);
         seg_tone(&g, tones[t][0], tones[t][1], 0, 0);
         View v = { sz[g.tone_kind], 0, 0, 0, 1, 0 }; /* 14 pixels per mm: the dots are clearly visible; less for the large patterns */
+        if (g.tone_map) v.zoom = TONE_SW / (1.6f * g.tone_pitch); /* one's own drawing: a square and a half of it */
         g.gy0 = -TONE_SW * 0.5f / v.zoom;
         g.gy1 = TONE_SW * 0.5f / v.zoom;
         int ocw = CW, och = CH;
@@ -17619,6 +19257,263 @@ static void wheel_draw(void)
     }
 }
 
+/* the tone designer, see tz_tap */
+static void tz_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, black = { 0, 0, 0, 255 }, faint = { 110, 110, 110, 255 }, orange = { 255, 170, 0, 255 };
+    static const char *name[TZ_FIELDS] = { "Pattern", "Spacing", "Density", "Dot shape", "Angle" };
+    static const float zooms[3] = { 4, 10, 24 }; /* units of the screen to a mm */
+    static SDL_Texture *vt;
+    static int made_ps;
+    static uint32_t made_col = 0xff000000u;
+    const int x = (W - DZ_W) / 2, y = (H - DZ_H) / 2, t = TONES + tz_slot, n = 440 * PS;
+    uint32_t col = pen_color & 0xffffff;
+    char buf[48];
+    SDL_Rect q;
+    int v[TZ_FIELDS];
+    if (made_ps != PS || !vt) {
+        if (vt) SDL_DestroyTexture(vt);
+        vt = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, n, n);
+        made_ps = PS;
+        tz_dirty = 1;
+    }
+    if (((col >> 16) & 0xff) + ((col >> 8) & 0xff) + (col & 0xff) > 600) col = 0; /* (a pen as light as the paper would show nothing) */
+    rbox(x, y, DZ_W, DZ_H, 18, 0, 0, 0);
+    for (int k = 0; k < TONE_OWN; k++) { /* one's own tones: the one worked on is marked */
+        q = tz_rect(k);
+        if (k == tz_slot) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 11, 255, 170, 0);
+        if (tone_filled(TONES + k)) {
+            rbox(q.x, q.y, q.w, q.h, 7, 255, 255, 255);
+            tone_swatch(TONES + k, q.x + 3, q.y + 3, q.w - 6, col);
+        } else {
+            rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 8, 70, 70, 70);
+            rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, 6, 0, 0, 0);
+            box(q.x + q.w / 2 - 7, q.y + q.h / 2 - 1, 15, 3, 110, 110, 110);
+            box(q.x + q.w / 2 - 1, q.y + q.h / 2 - 7, 3, 15, 110, 110, 110);
+        }
+    }
+    q = tz_rect(TZ_DONE);
+    rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0);
+    text(font_small, "DONE", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, black);
+    if (!tone_filled(t) || !vt) {
+        text(font_small, "Tap one of your tones, or an empty place for a new one.", x + DZ_W / 2, y + DZ_H / 2 - 14, 1, white);
+        return;
+    }
+    tz_get(t, v);
+    static SDL_Texture *ct;
+    static uint32_t ct_hash;
+    if (tone_is_mot(t)) tone_view(t); /* (so that the tone shown at the left is this drawing) */
+    if (tone_is_mot(t)) { /* one's own drawing: at the right the square to draw into, in an orange frame */
+        const int cn = 360;
+        uint8_t *blob = tone_mot[tz_slot], *e = mz_elem(blob, mz_sel, NULL);
+        SDL_Rect c = tz_rect(TZ_PREV);
+        if (!ct) { ct = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cn, cn); ct_hash = 0; }
+        if (ct && ct_hash != mot_hash(blob)) {
+            uint8_t *cv = malloc((size_t)cn * cn);
+            uint32_t *px = malloc((size_t)cn * cn * 4);
+            if (cv && px) {
+                mot_raster(blob, cv, cn);
+                for (int i = 0; i < cn * cn; i++) { uint32_t k = 255 - cv[i]; px[i] = 0xff000000u | (k << 16) | (k << 8) | k; }
+                SDL_UpdateTexture(ct, NULL, px, cn * 4);
+                ct_hash = mot_hash(blob);
+            }
+            free(cv); free(px);
+        }
+        rbox(c.x - 4, c.y - 4, c.w + 8, c.h + 8, 7, 255, 140, 0);
+        if (ct) SDL_RenderCopy(ren, ct, NULL, &c);
+        SDL_RenderSetClipRect(ren, &c);
+        if (e) { /* the piece that is chosen: its line in orange, and the knob of a ready shape */
+            MotPath p;
+            mot_path(e, &p);
+            SDL_SetRenderDrawColor(ren, 255, 140, 0, 255);
+            for (int o = 0; o < 9; o++)
+                for (int i = 0; i < (p.mode == 1 ? p.n - 1 : p.n); i++) {
+                    int j = (i + 1) % p.n;
+                    int ax = c.x + (int)((p.x[i] + o % 3 - 1) * c.w), ay = c.y + (int)((p.y[i] + o / 3 - 1) * c.h);
+                    int bx = c.x + (int)((p.x[j] + o % 3 - 1) * c.w), by = c.y + (int)((p.y[j] + o / 3 - 1) * c.h);
+                    SDL_RenderDrawLine(ren, ax, ay, bx, by);
+                    SDL_RenderDrawLine(ren, ax + 1, ay, bx + 1, by);
+                    SDL_RenderDrawLine(ren, ax, ay + 1, bx, by + 1);
+                }
+        }
+        if (mz_down == 3) { /* the line being drawn: as thick as it will be */
+            float w = mot_thick(mz_thicks[mz_thick]) * c.w;
+            int d = (int)lroundf(w) < 2 ? 2 : (int)lroundf(w);
+            for (int i = 0; i < mz_nraw; i++) {
+                float bx = c.x + mz_raw[2 * i] * c.w, by = c.y + mz_raw[2 * i + 1] * c.h;
+                float ax = i ? c.x + mz_raw[2 * i - 2] * c.w : bx, ay = i ? c.y + mz_raw[2 * i - 1] * c.h : by;
+                int steps = (int)(sqrtf((bx - ax) * (bx - ax) + (by - ay) * (by - ay)) / (d * 0.3f + 0.5f)) + 1;
+                for (int k = 1; k <= steps; k++) {
+                    float px = ax + (bx - ax) * k / steps, py = ay + (by - ay) * k / steps;
+                    rbox((int)lroundf(px - d * 0.5f), (int)lroundf(py - d * 0.5f), d, d, d / 2, 0, 0, 0);
+                }
+            }
+        }
+        SDL_RenderSetClipRect(ren, NULL);
+        if (e && (e[0] & 15)) {
+            float th = e[4] * (3.14159265f / 12.0f), sz = e[3] / 255.0f * 0.5f;
+            int mx = c.x + (int)lroundf((e[1] / 256.0f + cosf(th) * sz) * c.w), my = c.y + (int)lroundf((e[2] / 256.0f + sinf(th) * sz) * c.h);
+            rbox(mx - 11, my - 11, 22, 22, 11, 0, 0, 0);
+            rbox(mx - 9, my - 9, 18, 18, 9, 255, 255, 255);
+            rbox(mx - 6, my - 6, 12, 12, 6, 255, 140, 0);
+        }
+        {
+            int end, room;
+            mz_elem(blob, -1, &end);
+            room = MOT_BYTES - 1 - end;
+            q = tz_rect(MZ_DRAW);
+            if (mz_draw) rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, "DRAW", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, mz_draw ? black : room >= 9 ? white : faint);
+            q = tz_rect(MZ_ADD);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            snprintf(buf, sizeof(buf), "+ %s", mot_stamp_name[mz_shape]);
+            text(font_small, buf, q.x + q.w / 2, q.y + q.h / 2 - 14, 1, room >= 6 ? white : faint);
+            q = tz_rect(MZ_NEXT);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, "NEXT", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+            q = tz_rect(MZ_FILL);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, (e ? e[0] >> 7 : mz_fill) ? "FILLED" : "OUTLINE", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+            q = tz_rect(MZ_LINE);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            { int lw = 2 + mz_thick * 3; rbox(q.x + 22, q.y + q.h / 2 - lw / 2, q.w - 44, lw, lw / 2, 255, 170, 0); }
+            q = tz_rect(MZ_DEL);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, "DELETE", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, e ? white : faint);
+            q = tz_rect(MZ_ANGLE);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, "ANGLE", q.x + q.w / 2, q.y + 16, 1, white);
+            snprintf(buf, sizeof(buf), "%d\xc2\xb0", mot_angle(blob) * 15);
+            text(font_small, buf, q.x + q.w / 2, q.y + 46, 1, orange);
+            text(font_small, "-      +", q.x + q.w / 2, q.y + 74, 1, faint);
+        }
+    }
+    if (tz_dirty || made_col != col) { /* the tone, large */
+        uint32_t *px = malloc((size_t)n * n * 4);
+        if (px) {
+            Seg g;
+            View vw = { zooms[tz_zoom] * PS, 0, 0, 0, 1, 0 };
+            int ocw = CW, och = CH;
+            memset(&g, 0, sizeof(g));
+            seg_tone(&g, tones[t][0], tones[t][1], -n * 0.5f / vw.zoom, n * 0.5f / vw.zoom);
+            CW = CH = n;
+            for (int yy = 0; yy < n; yy++)
+                for (int xx = 0; xx < n; xx++) {
+                    uint32_t a = (uint32_t)tone_cov(255, xx, yy, &g, vw), ia = 255 - a;
+                    px[yy * n + xx] = 0xff000000u | (((((col >> 16) & 0xff) * a + 255 * ia) / 255) << 16) |
+                                      (((((col >> 8) & 0xff) * a + 255 * ia) / 255) << 8) | (((col & 0xff) * a + 255 * ia) / 255);
+                }
+            CW = ocw;
+            CH = och;
+            SDL_UpdateTexture(vt, NULL, px, n * 4);
+            free(px);
+        }
+        tz_dirty = 0;
+        made_col = col;
+    }
+    q = tz_rect(TZ_VIEW);
+    rbox(q.x - 2, q.y - 2, q.w + 4, q.h + 4, 6, 70, 70, 70);
+    SDL_RenderCopy(ren, vt, NULL, &q);
+    q = tz_rect(TZ_ZOOM);
+    rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+    snprintf(buf, sizeof(buf), "%d mm ACROSS", (int)lroundf(440 / zooms[tz_zoom]));
+    text(font_small, buf, q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+    q = tz_rect(TZ_THROW);
+    if (tz_del) rbox(q.x, q.y, q.w, q.h, 9, 200, 40, 40); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+    text(font_small, tz_del ? "TAP AGAIN" : "THROW AWAY", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+    for (int f = 0; f < TZ_FIELDS; f++) {
+        int live = tz_live(v, f);
+        q = tz_rect(TZ_SET + f);
+        if (tone_is_mot(t) && f >= TZ_DENSITY) continue; /* (where the square to draw into is; how dense it is follows from the drawing) */
+        rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+        if (f == TZ_KIND) snprintf(buf, sizeof(buf), "%s", tz_kind_name[v[f]]);
+        else if (f == TZ_SPACE) snprintf(buf, sizeof(buf), "%g mm", tz_space[v[f]]);
+        else if (f == TZ_DENSITY) snprintf(buf, sizeof(buf), "%d %%", (v[f] + 1) * 5);
+        else if (f == TZ_SHAPE) snprintf(buf, sizeof(buf), "%s", tz_shape_name[v[f]]);
+        else snprintf(buf, sizeof(buf), "%d\xc2\xb0", v[f] * 15);
+        text(font_small, name[f], q.x + 14, q.y + q.h / 2 - 14, 0, live ? white : faint);
+        text(font_small, buf, q.x + q.w - 14, q.y + q.h / 2 - 14, 2, live ? orange : faint);
+    }
+    if (tone_is_mot(t)) return;
+    q = tz_rect(TZ_SET + TZ_FIELDS);
+    text(font_small, "Tap the left half of a setting to step", q.x, q.y + 8, 0, faint);
+    text(font_small, "back, the right half to step on.", q.x, q.y + 38, 0, faint);
+    text(font_small, "Shape and angle are for even dots.", q.x, q.y + 80, 0, faint);
+}
+
+/* a palette, small: its colours in their four rows (an empty place: a frame with a plus) */
+static void pal_chip(int k, SDL_Rect q, int chosen)
+{
+    const uint32_t *c = pal_ptr(k);
+    if (chosen) rbox(q.x - 4, q.y - 4, q.w + 8, q.h + 8, 9, 255, 170, 0);
+    rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 6, 70, 70, 70);
+    rbox(q.x, q.y, q.w, q.h, 5, 0, 0, 0);
+    if (!pal_filled(k)) {
+        box(q.x + q.w / 2 - 7, q.y + q.h / 2 - 1, 15, 3, 110, 110, 110);
+        box(q.x + q.w / 2 - 1, q.y + q.h / 2 - 7, 3, 15, 110, 110, 110);
+        return;
+    }
+    for (int i = 0; i < PAL_N; i++) {
+        int x0 = q.x + 2 + (q.w - 4) * (i % PAL_COLS) / PAL_COLS, x1 = q.x + 2 + (q.w - 4) * (i % PAL_COLS + 1) / PAL_COLS;
+        int y0 = q.y + 2 + (q.h - 4) * (i / PAL_COLS) / PAL_ROWS, y1 = q.y + 2 + (q.h - 4) * (i / PAL_COLS + 1) / PAL_ROWS;
+        box(x0, y0, x1 - x0, y1 - y0, (int)(c[i] >> 16), (int)((c[i] >> 8) & 0xff), (int)(c[i] & 0xff));
+    }
+}
+
+/* the palette designer, see pz_tap */
+static void pz_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, black = { 0, 0, 0, 255 }, faint = { 110, 110, 110, 255 };
+    const int x = (W - DZ_W) / 2, y = (H - DZ_H) / 2;
+    SDL_Rect q;
+    rbox(x, y, DZ_W, DZ_H, 18, 0, 0, 0);
+    for (int k = 0; k < PAL_ALL; k++) pal_chip(k, pz_rect(k), k == pal_cur);
+    q = pz_rect(PZ_DONE);
+    rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0);
+    text(font_small, "DONE", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, black);
+    if (PAL_MINE) {
+        q = pz_rect(PZ_THROW);
+        if (pz_del) rbox(q.x, q.y, q.w, q.h, 9, 200, 40, 40); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+        text(font_small, pz_del ? "TAP AGAIN" : "THROW AWAY", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+    }
+    for (int i = 0; i < PAL_N; i++) {
+        uint32_t c = palette[i];
+        q = pz_rect(PZ_CELL + i);
+        if (i == pz_sel) rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 13, 255, 170, 0);
+        rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
+        rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+    }
+    q = pz_rect(PZ_PEN);
+    if (!PAL_MINE) {
+        text(font_small, "The first four palettes stay as they are.", q.x, q.y + 4, 0, white);
+        text(font_small, "Tap an empty place at the top for a copy of this one to change.", q.x, q.y + 36, 0, faint);
+        return;
+    }
+    rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+    rbox(q.x + 12, q.y + 10, 30, 30, 6, (int)(pen_color >> 16), (int)((pen_color >> 8) & 0xff), (int)(pen_color & 0xff));
+    text(font_small, "PEN'S COLOUR", q.x + q.w / 2 + 20, q.y + q.h / 2 - 14, 1, pz_wheel() ? white : faint);
+    q = pz_rect(PZ_PAGE);
+    rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+    text(font_small, "COLOURS OF THE PAGE", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+    text(font_small, "Tap a colour, then pick on the wheel.", q.x - 290, q.y + q.h + 22, 0, faint);
+    text(font_small, "Drag a colour onto another to swap the two.", q.x - 290, q.y + q.h + 52, 0, faint);
+    if (pz_wheel()) {
+        uint32_t c = PAL_CUR_OWN[pz_sel];
+        wheel_draw();
+        q = pz_rect(PZ_BIG);
+        rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
+        rbox(q.x, q.y, q.w, q.h, 9, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+    } else {
+        q = pz_rect(PZ_WHEEL);
+        text(font_small, "No colour chosen", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, faint);
+    }
+    if (pz_down >= 0 && pz_down < PAL_N) { /* the colour the pen drags */
+        uint32_t c = palette[pz_down];
+        rbox((int)pz_px - 27, (int)pz_py - 27, 54, 54, 10, 255, 255, 255);
+        rbox((int)pz_px - 24, (int)pz_py - 24, 48, 48, 8, (int)(c >> 16), (int)((c >> 8) & 0xff), (int)(c & 0xff));
+    }
+}
+
 static void panel_ring(SDL_Rect q, int cursor, int chosen)
 {
     if (cursor && !bar_w) {
@@ -17635,12 +19530,14 @@ static void panel_ring(SDL_Rect q, int cursor, int chosen)
  */
 static SDL_Texture *own_tex(int b, int wide)
 {
-    static struct { int b, wide, ps; SDL_Texture *t; unsigned used; } c[12];
+    static struct { int b, wide, ps; uint32_t tip; SDL_Texture *t; unsigned used; } c[12];
+    uint32_t th = 2166136261u; /* the tip it has is part of what it looks like */
+    for (int i = 0; tip_of(b) && i < TIP_N; i++) th = (th ^ tip_of(b)[i]) * 16777619u;
     static unsigned tick;
     int at = 0;
     tick++;
     for (int i = 0; i < 12; i++) {
-        if (c[i].t && c[i].b == b && c[i].wide == wide && c[i].ps == PS) { c[i].used = tick; return c[i].t; }
+        if (c[i].t && c[i].b == b && c[i].tip == th && c[i].wide == wide && c[i].ps == PS) { c[i].used = tick; return c[i].t; }
         if (c[i].used < c[at].used) at = i;
     }
     const int w = (wide ? 300 : 48) * PS, h = (wide ? 84 : 48) * PS, n = wide ? 72 : 28;
@@ -17652,7 +19549,7 @@ static SDL_Texture *own_tex(int b, int wide)
     Pt *pts = malloc((size_t)n * sizeof(Pt));
     if (!c[at].t || !cov || !pix || !pts) { free(cov); free(pix); free(pts); if (c[at].t) SDL_DestroyTexture(c[at].t); c[at].t = NULL; return NULL; }
     SDL_SetTextureBlendMode(c[at].t, SDL_BLENDMODE_BLEND);
-    c[at].b = b; c[at].wide = wide; c[at].ps = PS; c[at].used = tick;
+    c[at].b = b; c[at].tip = th; c[at].wide = wide; c[at].ps = PS; c[at].used = tick;
     Stroke st;
     stroke_init(&st);
     st.brush = b;
@@ -17665,33 +19562,10 @@ static SDL_Texture *own_tex(int b, int wide)
         pts[i].y = wide ? 8.4f - 3.6f * sinf(t * 6.2831853f) : 10 + 4.5f * sinf(t * 6.2831853f) * (1 - 0.3f * t) - 3 * (t - 0.5f);
         pts[i].p = 0.06f + 0.94f * powf(sinf(t * 3.14159265f), 1.3f);
     }
-    View orv = rv;
-    float omin = min_radius_px;
-    rv = (View){ z, CW * 0.5f / z, CH * 0.5f / z, 0, 1, 0 }; /* so that the place 0, 0 of the line is the picture's corner */
-    min_radius_px = 0;
-    cov_w_tl = w;
-    for (int k = 0; k < n; k++) {
-        Pt a = pts[k ? k - 1 : 0];
-        Piece pc[PIECES_MAX];
-        Seg g;
-        seg_make(&g, a, pts[k], &st);
-        int np = brush_pieces(&st, a, pts[k], k, pc);
-        for (int i = 0; i < np; i++) {
-            piece_seg(&g, &pc[i]);
-            int x0 = g.x0 > 0 ? g.x0 : 0, y0 = g.y0 > 0 ? g.y0 : 0, x1 = g.x1 < w ? g.x1 : w, y1 = g.y1 < h ? g.y1 : h;
-            if (x0 >= x1 || y0 >= y1) continue;
-            if (pc[i].quad) {
-                if (g.pencil) poly_part_tl = (int)((g.pa + g.pb) * 128.0f + 0.5f);
-                poly_cov(cov, 0, pc[i].q, 4, x0, y0, x1, y1);
-                poly_part_tl = 0;
-            } else seg_cov(cov, 0, &g, 0, 0, w, h);
-        }
-    }
-    cov_w_tl = 0;
-    rv = orv;
-    min_radius_px = omin;
-    tp_n = 0; /* (the line's points are given back) */
-    tp_pts = NULL;
+    uint8_t *acc = calloc((size_t)w * h, 1);
+    if (acc) stroke_cover(&st, acc, cov, w, h, z);
+    for (size_t i = 0; acc && i < (size_t)w * h; i++) cov[i] = acc[i];
+    free(acc);
     for (size_t i = 0; i < (size_t)w * h; i++) pix[i] = (uint32_t)cov[i] << 24; /* black, as much as is covered */
     SDL_UpdateTexture(c[at].t, NULL, pix, w * 4);
     free(cov); free(pix); free(pts);
@@ -17728,6 +19602,179 @@ static void brush_picture(int b, int cx, int cy)
         int ux = brush_hold(b) == 2 ? 0 : 1, uy = brush_hold(b) == 0 ? 0 : -1;
         for (int i = -2; i <= 2; i++) rbox(cx + ux * i * 8 - 3, cy + uy * i * 8 - 3, 7, 7, 3, 0, 0, 0);
     }
+}
+
+/* the picture of one of one's own brushes: with the tip that place has, whatever the pen holds */
+static void slot_picture(int j, int cx, int cy)
+{
+    uint32_t keep[TIP_N];
+    memcpy(keep, pen_tip, sizeof(keep));
+    memcpy(pen_tip, own_tip[j], sizeof(pen_tip));
+    brush_picture(own_brush[j], cx, cy);
+    memcpy(pen_tip, keep, sizeof(pen_tip));
+}
+
+/* the brush designer, see dz_tap */
+static void dz_draw(void)
+{
+    const SDL_Color white = { 235, 235, 235, 255 }, black = { 0, 0, 0, 255 }, faint = { 110, 110, 110, 255 }, orange = { 255, 170, 0, 255 };
+    static const char *name[OB_FIELDS] = { "Tip", "Angle", "Points", "Point size", "Scatter", "Stray", "Thinnest", "Lowest opacity", "Swell at start", "Thin out at end" };
+    static SDL_Texture *ct, *tt;
+    static int made_ps;
+    static uint8_t *base, *acc, *cov;
+    static uint32_t *pix, *cpix;
+    static Uint32 last;
+    const int x = (W - DZ_W) / 2, y = (H - DZ_H) / 2, j = bd_cur();
+    const int cn = DZ_CN * PS, tw = DZ_TW * PS, th = DZ_TH * PS;
+    uint32_t *t = dz_tip();
+    char buf[48];
+    SDL_Rect q;
+    if (SDL_GetTicks() - last > 400) dz_dirty = 7; /* shown anew: the pen's colour may be another by now */
+    last = SDL_GetTicks();
+    if (made_ps != PS) {
+        if (ct) SDL_DestroyTexture(ct);
+        if (tt) SDL_DestroyTexture(tt);
+        ct = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cn, cn);
+        tt = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, tw, th);
+        free(base); free(acc); free(cov); free(pix); free(cpix);
+        base = calloc((size_t)tw * th, 1); acc = calloc((size_t)tw * th, 1); cov = calloc((size_t)tw * th, 1);
+        pix = malloc((size_t)tw * th * 4); cpix = malloc((size_t)cn * cn * 4);
+        made_ps = PS;
+        dz_dirty = 7;
+    }
+    rbox(x, y, DZ_W, DZ_H, 18, 0, 0, 0);
+    for (int k = 0; k < OWN_N; k++) { /* one's own brushes: the one worked on is marked */
+        q = dz_rect(k);
+        if (j == k) rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
+        if (own_brush[k]) {
+            rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
+            slot_picture(k, q.x + q.w / 2, q.y + q.h / 2);
+        } else {
+            rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
+            rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, 8, 0, 0, 0);
+            box(q.x + q.w / 2 - 9, q.y + q.h / 2 - 1, 19, 3, 110, 110, 110);
+            box(q.x + q.w / 2 - 1, q.y + q.h / 2 - 9, 3, 19, 110, 110, 110);
+        }
+    }
+    q = dz_rect(DZ_DONE);
+    rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0);
+    text(font_small, "DONE", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, black);
+    if (j < 0 || !t || !ct || !tt || !base || !acc || !cov || !pix || !cpix) {
+        text(font_small, bar_w ? "Tap one of your brushes, or an empty place for a new one." : "Choose one of your brushes, or an empty place for a new one.", x + DZ_W / 2, y + DZ_H / 2 - 14, 1, white);
+        dz_nmode = 0;
+        dz_cursor();
+        return;
+    }
+    q = dz_rect(DZ_THROW);
+    if (bd_del) rbox(q.x, q.y, q.w, q.h, 9, 200, 40, 40); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+    text(font_small, bd_del ? "TAP AGAIN" : "THROW AWAY", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+
+    if (dz_dirty & 1) { /* the tip: its shapes, black on paper, within the ring that is the brush's width */
+        const float k = 1.0f / (DZ_CR * PS), ring = (float)(DZ_CR * PS);
+        for (int py = 0; py < cn; py++)
+            for (int px = 0; px < cn; px++) {
+                float ux = (px + 0.5f - cn * 0.5f) * k, uy = (py + 0.5f - cn * 0.5f) * k, v = 255, r, g, b, d;
+                d = fabsf(sqrtf(ux * ux + uy * uy) - 1.0f) * ring;
+                if (d < 1.5f * PS) v = 255 - 70 * (d < 0.5f * PS ? 1 : 1.5f - d / PS);
+                if (fabsf(ux) * ring < 0.6f * PS || fabsf(uy) * ring < 0.6f * PS) v = v < 235 ? v : 235; /* a faint cross through the middle */
+                r = g = b = v;
+                for (int e = 0; e < TIP_N; e++) {
+                    if (!tp_kind(t[e])) continue;
+                    float c = 0.5f - dz_dist(t[e], ux, uy) * ring;
+                    c = (c < 0 ? 0 : c > 1 ? 1 : c) * tip_op256(t[e]) / 256.0f;
+                    r *= 1 - c; g *= 1 - c; b *= 1 - c;
+                }
+                if (dz_sel >= 0 && dz_sel < TIP_N && tp_kind(t[dz_sel])) { /* the chosen one has an orange rim */
+                    float c = 1.8f * PS - fabsf(dz_dist(t[dz_sel], ux, uy) * ring);
+                    c = c < 0 ? 0 : c > 1 ? 1 : c;
+                    r += (255 - r) * c; g += (150 - g) * c; b += (0 - b) * c;
+                }
+                cpix[py * cn + px] = 0xff000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            }
+        SDL_UpdateTexture(ct, NULL, cpix, cn * 4);
+    }
+    q = dz_rect(DZ_CANVAS);
+    rbox(q.x - 2, q.y - 2, q.w + 4, q.h + 4, 6, 70, 70, 70);
+    SDL_RenderCopy(ren, ct, NULL, &q);
+    if (dz_sel >= 0 && dz_sel < TIP_N && tp_kind(t[dz_sel])) { /* and its knob */
+        float kx, ky;
+        dz_knob(t[dz_sel], &kx, &ky);
+        int mx = q.x + q.w / 2 + (int)lroundf(kx * DZ_CR), my = q.y + q.h / 2 + (int)lroundf(ky * DZ_CR);
+        rbox(mx - 11, my - 11, 22, 22, 11, 0, 0, 0);
+        rbox(mx - 9, my - 9, 18, 18, 9, 255, 255, 255);
+        rbox(mx - 6, my - 6, 12, 12, 6, 255, 140, 0);
+    }
+    {
+        static const char *add[3] = { "+ DOT", "+ OVAL", "+ LINE" }, *flat[3] = { "ROUNDISH", "FLAT", "FLATTER" };
+        int n = dz_count(t), sel = dz_sel >= 0 && dz_sel < TIP_N && tp_kind(t[dz_sel]);
+        for (int k = 0; k < 3; k++) {
+            q = dz_rect(DZ_ADD + k);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, add[k], q.x + q.w / 2, q.y + q.h / 2 - 14, 1, n < TIP_N ? white : faint);
+        }
+        q = dz_rect(DZ_OPAC);
+        rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+        snprintf(buf, sizeof(buf), "%d %%", sel ? tip_op256(t[dz_sel]) * 100 / 256 : 100);
+        text(font_small, "Opaque", q.x + 10, q.y + q.h / 2 - 14, 0, sel ? white : faint);
+        text(font_small, buf, q.x + q.w - 10, q.y + q.h / 2 - 14, 2, sel ? orange : faint);
+        q = dz_rect(DZ_FLAT);
+        rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+        text(font_small, sel && tp_kind(t[dz_sel]) == 2 ? flat[tp_flat(t[dz_sel])] : "OVAL", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, sel && tp_kind(t[dz_sel]) == 2 ? white : faint);
+        q = dz_rect(DZ_DEL);
+        rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+        text(font_small, "DELETE THIS SHAPE", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, sel ? white : faint);
+        snprintf(buf, sizeof(buf), "%d of %d shapes", n, TIP_N);
+        text(font_small, buf, q.x, q.y + q.h + 12, 0, faint);
+        const char *l1 = n ? "Drag a shape to move it." : "No shapes:", *l2 = n ? "Its knob sizes and turns it." : "the settings make the tip.";
+        if (!bar_w && dz_nmode == 1) { l1 = "Arrows move it.  A next shape"; l2 = "X size and turn.  B back"; }
+        else if (!bar_w && dz_nmode == 2) { l1 = "Up, down: size.  Left, right: turn"; l2 = "X move.  A next shape.  B back"; }
+        else if (!bar_w && dz_nav == DZ_CANVAS && n) { l1 = "A: work on the shapes"; l2 = "with the arrows."; }
+        else if (!bar_w && (dz_nav >= DZ_SET || dz_nav == DZ_WIDTH)) { l1 = "A steps on, X steps back."; l2 = ""; }
+        else if (!bar_w && dz_nav == DZ_TEST) { l1 = "A draws a line to try it."; l2 = ""; }
+        text(font_small, l1, q.x, q.y + q.h + 40, 0, dz_nmode && !bar_w ? white : faint);
+        if (*l2) text(font_small, l2, q.x, q.y + q.h + 68, 0, dz_nmode && !bar_w ? white : faint);
+    }
+
+    /* the sheet to try the brush on: the lines drawn there, with the brush as it is now */
+    int drawing = dz_down == 3 && dz_nst > 0;
+    if (dz_dirty & 2) {
+        memset(base, 0, (size_t)tw * th);
+        for (int i = 0; i < dz_nst - drawing; i++) { dz_st[i].brush = pen_brush; stroke_cover(&dz_st[i], base, cov, tw, th, DZ_Z * PS); }
+    }
+    if (dz_dirty & 6) {
+        uint32_t col = pen_color;
+        if (((col >> 16) & 0xff) + ((col >> 8) & 0xff) + (col & 0xff) > 600) col = 0; /* (a pen as light as the paper would show nothing) */
+        const uint32_t cr = (col >> 16) & 0xff, cg = (col >> 8) & 0xff, cb = col & 0xff;
+        memcpy(acc, base, (size_t)tw * th);
+        if (drawing) { dz_st[dz_nst - 1].brush = pen_brush; stroke_cover(&dz_st[dz_nst - 1], acc, cov, tw, th, DZ_Z * PS); }
+        for (size_t i = 0; i < (size_t)tw * th; i++) {
+            uint32_t a = acc[i], ia = 255 - a;
+            pix[i] = 0xff000000u | (((cr * a + 255 * ia) / 255) << 16) | (((cg * a + 255 * ia) / 255) << 8) | ((cb * a + 255 * ia) / 255);
+        }
+        SDL_UpdateTexture(tt, NULL, pix, tw * 4);
+    }
+    dz_dirty = 0;
+    q = dz_rect(DZ_TEST);
+    rbox(q.x - 2, q.y - 2, q.w + 4, q.h + 4, 6, 70, 70, 70);
+    SDL_RenderCopy(ren, tt, NULL, &q);
+    if (!dz_nst) text(font_small, "Try the brush here", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, (SDL_Color){ 170, 170, 170, 255 });
+    q = dz_rect(DZ_CLEAR);
+    rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+    text(font_small, "CLEAR", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+    q = dz_rect(DZ_WIDTH);
+    rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+    snprintf(buf, sizeof(buf), "%g mm", dz_widths[dz_w_i]);
+    text(font_small, buf, q.x + q.w / 2, q.y + q.h / 2 - 14, 1, white);
+
+    for (int f = 0; f < OB_FIELDS; f++) { /* the settings a brush has; those that do not count for it as it is are faint */
+        int live = bd_live(own_brush[j], f);
+        q = dz_rect(DZ_SET + f);
+        rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+        bd_value(own_brush[j], f, buf, sizeof(buf));
+        text(font_small, name[f], q.x + 12, q.y + q.h / 2 - 14, 0, live ? white : faint);
+        text(font_small, buf, q.x + q.w - 12, q.y + q.h / 2 - 14, 2, live ? orange : faint);
+    }
+    dz_cursor();
 }
 
 /* the second colour as an icon, half as high as the others; none: paper with a red line across */
@@ -17863,8 +19910,12 @@ static void draw_frame(float dt)
     }
     static int panel_was;
     if (panel_open != panel_was) { panel_was = panel_open; need_present = 1; if (!panel_open) mix_save(); }
+    menu_fit();
     if (panel_open) menu_in();
-    if (panel_open) {
+    if (panel_open && tz_on && dz_shown()) tz_draw();
+    else if (panel_open && pz_shown()) pz_draw();
+    else if (panel_open && dz_shown()) dz_draw();
+    else if (panel_open) {
         SDL_Rect f = panel_first(), l = panel_last();
         rbox(f.x - PANEL_PAD, f.y - PANEL_PAD, l.x + l.w - f.x + 2 * PANEL_PAD + (side_on() ? 34 + MIX_N : 0), l.y + l.h - f.y + 2 * PANEL_PAD, 18, 0, 0, 0);
         for (int j = 0; j < CUSTOM_N; j++) { /* the colours of one's own; a place not filled yet is an empty frame */
@@ -17957,7 +20008,7 @@ static void draw_frame(float dt)
                 panel_ring(q, PANEL_OWN + j == panel_sel, b && b == pen_brush && (!bd_on || j == bd_slot));
                 if (b) {
                     rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
-                    brush_picture(b, q.x + q.w / 2, q.y + q.h / 2);
+                    slot_picture(j, q.x + q.w / 2, q.y + q.h / 2);
                 } else {
                     rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
                     rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, 8, 0, 0, 0);
@@ -17969,7 +20020,7 @@ static void draw_frame(float dt)
             if (bd_on) rbox(q.x, q.y, q.w, q.h, 9, 255, 140, 0); else rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
             text(font_small, "EDIT", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, bd_on ? black : white);
             if (bd_on) {
-                static const char *name[BD_ROWS] = { "Tip", "Angle", "Points", "Point size", "Scatter", "Stray", "Thinnest", "Opacity by pressure", "Swell at start", "Thin out at end" };
+                static const char *name[BD_ROWS] = { "Tip", "Angle", "Points", "Point size", "Scatter", "Stray", "Thinnest", "Lowest opacity", "Swell at start", "Thin out at end" };
                 int j = bd_cur();
                 q = bd_rect(0);
                 rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
@@ -18002,9 +20053,38 @@ static void draw_frame(float dt)
         }
         for (int t = 0; t < TONES && !panel_sec; t++) { /* the tones, shown in the pen colour on paper */
             SDL_Rect q = swatch_rect(PAL_N + t);
-            panel_ring(q, PAL_N + t == panel_sel, t == panel_tone());
+            int tt = t + tone_page * TONES;
+            panel_ring(q, PAL_N + t == panel_sel, tt == panel_tone());
+            if (!tone_filled(tt)) { /* an empty place of one's own */
+                rbox(q.x - 1, q.y - 1, q.w + 2, q.h + 2, 10, 70, 70, 70);
+                rbox(q.x + 2, q.y + 2, q.w - 4, q.h - 4, 8, 0, 0, 0);
+                box(q.x + q.w / 2 - 9, q.y + q.h / 2 - 1, 19, 3, 110, 110, 110);
+                box(q.x + q.w / 2 - 1, q.y + q.h / 2 - 9, 3, 19, 110, 110, 110);
+                continue;
+            }
             rbox(q.x, q.y, q.w, q.h, 9, 255, 255, 255);
-            tone_swatch(t, q.x + 4, q.y + 4, q.w - 8, panel_color());
+            tone_swatch(tt, q.x + 4, q.y + 4, q.w - 8, panel_color());
+        }
+        if (!panel_sec) { /* beside them: which page of them is shown, and the designer */
+            SDL_Rect q = tone_btn(0);
+            rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+            text(font_small, tone_page ? "2 / 2" : "1 / 2", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, (SDL_Color){ 235, 235, 235, 255 });
+            if (!panel_obj) {
+                q = tone_btn(1);
+                rbox(q.x, q.y, q.w, q.h, 9, 44, 44, 44);
+                text(font_small, "EDIT", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, (SDL_Color){ 235, 235, 235, 255 });
+            }
+        }
+        if (!bar_w && !panel_sec && panel_sel >= NV_MIX && panel_sel < NV_END) { /* the Brick's cursor on something that is no brush, colour or tone: a white frame */
+            SDL_Rect q = nav_rect(panel_sel);
+            box(q.x - 6, q.y - 6, q.w + 12, 3, 255, 255, 255); box(q.x - 6, q.y + q.h + 3, q.w + 12, 3, 255, 255, 255);
+            box(q.x - 6, q.y - 6, 3, q.h + 12, 255, 255, 255); box(q.x + q.w + 3, q.y - 6, 3, q.h + 12, 255, 255, 255);
+        }
+        if (!panel_obj && !panel_sec) { /* the palettes, and the button that shows their designer */
+            SDL_Rect q = pal_rect(PAL_ALL);
+            for (int k = 0; k < PAL_ALL; k++) pal_chip(k, pal_rect(k), k == pal_cur);
+            rbox(q.x, q.y, q.w, q.h, 7, 44, 44, 44);
+            text(font_small, "EDIT", q.x + q.w / 2, q.y + q.h / 2 - 14, 1, (SDL_Color){ 235, 235, 235, 255 });
         }
         for (int i = 0; i < PAL_ROWS * PAL_COLS; i++) {
             SDL_Rect q = swatch_rect(i);
@@ -18189,14 +20269,13 @@ static void draw_frame(float dt)
     for (int k = 0; k < 2 && icon_tex[2] && !panel_open && !lpanel_open && !overview && !bar_w; k++) { /* undo and redo: an arrow to the left, one to the right */
         SDL_Rect q = undo_rect(k);
         if (hud_k != 1) { q = (SDL_Rect){ (int)lroundf(q.x / hud_k), (int)lroundf(q.y / hud_k), ICON_N, ICON_N }; view_scale(hud_k); }
-        int cx = q.x + q.w / 2, cy = q.y + q.h / 2, d = k ? 1 : -1;
+        int cx = q.x + q.w / 2, cy = q.y + q.h / 2;
         SDL_RenderCopy(ren, icon_tex[2], NULL, &q);
-        box(cx - 11, cy - 2, 23, 5, 0, 0, 0);                      /* the shaft */
-        for (int i = 0; i <= 11; i++) box(cx + d * (13 - i), cy - i, 1, 2 * i + 1, 0, 0, 0); /* the head */
+        curl_arrow(k, cx, cy);
         if (hud_k != 1) app_view();
     }
     if (hud_k != 1) view_scale(hud_k);
-    if (!(panel_open && !panel_obj && panel_sec != 1 && !bar_w)) hud_draw(); /* (on the Brick the colour menu, with all its rows, reaches up under the icons: they wait) */
+    if (!(panel_open && !panel_obj && panel_sec != 1 && (!bar_w || ((bd_on || pz_on || tz_on) && !panel_sec)))) hud_draw(); /* (on the Brick the colour menu, with all its rows, reaches up under the icons: they wait) */
     if (hud_k != 1) app_view();
     present();
     shown_sx = pen.sx;
@@ -18651,6 +20730,57 @@ static void list_glyph(int k, float mx, float my)
 }
 
 /* a heavy capital letter in the middle of a key of the bar; the letters are kept once made */
+/* undo and redo: an arrow that turns back on itself, its head to the left (undo) or to the right (redo), black, about mx, my */
+static void curl_arrow(int redo, int mx, int my)
+{
+    static SDL_Texture *tx[2];
+    static int made_ps;
+    const int N = 44, n = N * PS;
+    if (made_ps != PS) {
+        for (int k = 0; k < 2; k++) { if (tx[k]) SDL_DestroyTexture(tx[k]); tx[k] = NULL; }
+        made_ps = PS;
+    }
+    if (!tx[redo]) {
+        uint32_t *px = malloc((size_t)n * n * 4);
+        if (!px) return;
+        /* (drawn as undo, and mirrored for redo) a U lying on its side, open to the left: the upper arm ends in a
+           head that points left, level; the lower arm is the longer one */
+        const float r = 7.0f, hw = 2.5f, bx = 4.0f, oy = 2.5f, xt = -5.0f, xb = -10.0f;
+        const float hx[3] = { -16.0f, xt, xt }, hy[3] = { oy - r, oy - r - 7.5f, oy - r + 7.5f };
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++) {
+                float fx = ((x + 0.5f) / PS - N * 0.5f) * (redo ? -1 : 1), fy = (y + 0.5f) / PS - N * 0.5f;
+                float d, e, cx_, dy = fy - oy;
+                if (fx >= bx) d = fabsf(sqrtf((fx - bx) * (fx - bx) + dy * dy) - r); /* the bend */
+                else {
+                    cx_ = fx < xt ? xt - fx : 0; /* the upper arm */
+                    d = sqrtf(cx_ * cx_ + (dy + r) * (dy + r));
+                    cx_ = fx < xb ? xb - fx : 0; /* the lower arm */
+                    e = sqrtf(cx_ * cx_ + (dy - r) * (dy - r));
+                    if (e < d) d = e;
+                }
+                float c = (hw - d) * PS + 0.5f;
+                int in = 0;
+                for (int sub = 0; sub < 4; sub++) {
+                    float qx = fx + ((sub & 1) - 0.5f) * 0.5f / PS, qy = fy + ((sub >> 1) - 0.5f) * 0.5f / PS;
+                    int cr = 0;
+                    for (int i = 0; i < 3; i++) {
+                        int j = (i + 1) % 3;
+                        if ((hy[i] > qy) != (hy[j] > qy) && qx < hx[i] + (hx[j] - hx[i]) * (qy - hy[i]) / (hy[j] - hy[i])) cr = !cr;
+                    }
+                    in += cr;
+                }
+                c = c < 0 ? 0 : c > 1 ? 1 : c;
+                if (in * 0.25f > c) c = in * 0.25f;
+                px[y * n + x] = (uint32_t)(c * 255.0f + 0.5f) << 24;
+            }
+        tx[redo] = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, n, n);
+        if (tx[redo]) { SDL_UpdateTexture(tx[redo], NULL, px, n * 4); SDL_SetTextureBlendMode(tx[redo], SDL_BLENDMODE_BLEND); }
+        free(px);
+    }
+    if (tx[redo]) { SDL_Rect d = { mx - N / 2, my - N / 2, N, N }; SDL_RenderCopy(ren, tx[redo], NULL, &d); }
+}
+
 static void bar_letter(char ch, int mx, int my)
 {
     static SDL_Texture *tx[128];
@@ -18725,9 +20855,13 @@ static void bar_draw(void)
             SDL_RenderCopy(ren, icon_tex[2], NULL, &iq);
             glyph(GL_BRUSH, ix + ICON_N * 0.5f, iy + ICON_N * 0.5f, 1, (SDL_Color){ 0, 0, 0, 255 });
             break;
-        case BK_VARIANT: case BK_UNDO: case BK_REDO: case BK_HELP: /* heavy letters: V its variant, U undo, R redo; the question mark */
+        case BK_UNDO: case BK_REDO: /* arrows that curl round, to the left and to the right */
             SDL_RenderCopy(ren, icon_tex[2], NULL, &iq);
-            bar_letter(k == BK_VARIANT ? 'V' : k == BK_UNDO ? 'U' : k == BK_HELP ? '?' : 'R', ix + ICON_N / 2, iy + ICON_N / 2);
+            curl_arrow(k == BK_REDO, ix + ICON_N / 2, iy + ICON_N / 2);
+            break;
+        case BK_VARIANT: case BK_HELP: /* heavy letters: V its variant; the question mark */
+            SDL_RenderCopy(ren, icon_tex[2], NULL, &iq);
+            bar_letter(k == BK_VARIANT ? 'V' : '?', ix + ICON_N / 2, iy + ICON_N / 2);
             break;
         case BK_LAYERS: { /* sheets lying one on the other */
             int mx = ix + ICON_N / 2, my = iy + ICON_N / 2;
@@ -19463,6 +21597,11 @@ static void script_step(void)
             at += used;
             pen.sx = x; pen.sy = y;
             pen.touching = pen.in_range = 1; pen.p = 0.5f; pen_sample();
+            while (*at == '>' && sscanf(at + 1, "%f %f%n", &x, &y, &used) == 2) { /* "x y>x y": and is drawn on to there */
+                at += 1 + used;
+                for (int i = 1; i <= 8; i++) { pen.sx += (x - pen.sx) / (9 - i); pen.sy += (y - pen.sy) / (9 - i); pen.p = 0.3f + 0.08f * i; pen_sample(); }
+            }
+            if (*at == '!') { at++; break; } /* "x y>x y!": and stays down, to see what is shown meanwhile */
             pen.touching = 0; pen_sample();
         }
         break;
@@ -19476,7 +21615,7 @@ static void script_step(void)
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = 1;
             cur->color = pen_color;
-            cur->brush = pen_brush;
+            cur->brush = brush_on_page(pen_brush);
             for (int i = 0; i <= 160; i++) {
                 float t = i / 160.0f, jx, jy;
                 rs = rs * 1664525u + 1013904223u; jx = ((rs >> 16) & 255) / 255.0f - 0.5f;
@@ -19498,7 +21637,7 @@ static void script_step(void)
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = 1;
             cur->color = pen_color;
-            cur->brush = pen_brush;
+            cur->brush = brush_on_page(pen_brush);
             for (int i = 0; i <= 80; i++) {
                 float t = i / 80.0f;
                 Pt pt = { 40 + 100 * t, 200 + 20 * lk + 25 * sinf(t * 6.28f), 0.3f + 0.6f * t };
@@ -19558,9 +21697,9 @@ static void script_step(void)
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = pen_opacities[pen_opacity_i];
             cur->color = pen_color;
-            cur->tone_pitch = tones[pen_tone][0];
+            cur->tone_pitch = tone_on_page(pen_tone);
             cur->tone_density = tones[pen_tone][1];
-            cur->brush = pen_brush;
+            cur->brush = brush_on_page(pen_brush);
             for (int i = 0; i <= 200; i++) {
                 float t = i / 200.0f * 6.2831853f * 1.5f;
                 Pt pt = { 105 + 14 * pk + 45 * cosf(t), 110 + 30 * pk + 60 * sinf(t * 2), 1 };
@@ -19601,9 +21740,9 @@ static void script_step(void)
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = pen_opacities[pen_opacity_i];
             cur->color = pen_color;
-            cur->tone_pitch = tones[pen_tone][0];
+            cur->tone_pitch = tone_on_page(pen_tone);
             cur->tone_density = tones[pen_tone][1];
-            cur->brush = pen_brush;
+            cur->brush = brush_on_page(pen_brush);
             for (int i = 0; i <= 150; i++) {
                 float t = i / 150.0f;
                 Pt pt = { 30 + 150 * t, 50 + 40 * (k % 6) + 20 * sinf(t * 7 + k), 0.05f + 0.95f * sinf(t * 3.14159f) };
@@ -19622,7 +21761,7 @@ static void script_step(void)
             cur->width = pen_sizes[pen_size_i];
             cur->opacity = pen_opacities[pen_opacity_i];
             cur->color = pen_color;
-            cur->brush = pen_brush;
+            cur->brush = brush_on_page(pen_brush);
             for (int i = 0; i <= 120; i++) {
                 float t = i / 120.0f;
                 Pt pt = { 55 + 35 * (k % 4) + 6 * sinf(t * 9), 25 + 170 * t, 1.0f };
@@ -19648,7 +21787,10 @@ static void screen_fit(int ow, int oh)
     ui_k = W < 1000 ? W / 1000.0f : 1;       /* upright: the lists and the keyboard are made to fit its width */
     menu_k = 0.62f;
     menu_vw = menu_vh = 0;
+    menu_land = W >= 1000;
     if (W < 1000) { menu_vw = 1024; menu_vh = 768; menu_k = (W - 8) / 1024.0f; if (menu_k > 0.62f) menu_k = 0.62f; }
+    menu_k_base = menu_k;
+    menu_fit();
 }
 
 /* a tablet was turned (or its window has another size): everything is laid out afresh */
