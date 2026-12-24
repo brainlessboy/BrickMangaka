@@ -11846,7 +11846,7 @@ static void export_png(int book, const int *pages, int n, int first_no, int dpi)
  * The about window, opened with B in the library: which version this is, and how much room the books take. The
  * version is the one of the release this source goes out with: raise it with every release.
  */
-#define APP_VERSION "0.4.17"
+#define APP_VERSION "0.4.18"
 static void text(TTF_Font *f, const char *str, int x, int y, int align, SDL_Color c);
 static void guide(const char *s, int cx, int y, int room, SDL_Color c);
 static void guide_black(const char *s, int y, int h, SDL_Color c);
@@ -15349,9 +15349,10 @@ static void lp_see(void)
 {
     if (lpanel_sel < 0) lpanel_sel = 0;
     if (lpanel_sel > lay_n - 1) lpanel_sel = lay_n - 1;
-    if (lpanel_sel < lp_scroll) lp_scroll = lpanel_sel;
-    if (lpanel_sel >= lp_scroll + LP_VIS) lp_scroll = lpanel_sel - LP_VIS + 1;
-    if (lp_scroll > lay_n - LP_VIS) lp_scroll = lay_n - LP_VIS;
+    int see = lp_paper ? lay_n : lpanel_sel; /* the paper is the row after the last layer */
+    if (see < lp_scroll) lp_scroll = see;
+    if (see >= lp_scroll + LP_VIS) lp_scroll = see - LP_VIS + 1;
+    if (lp_scroll > lay_n + 1 - LP_VIS) lp_scroll = lay_n + 1 - LP_VIS;
     if (lp_scroll < 0) lp_scroll = 0;
 }
 
@@ -15361,10 +15362,11 @@ static SDL_Rect lp_rect(int row)
     return q;
 }
 
-/* the paper: a row of its own under the list, always there */
+/* the paper: the last row of the list, under the lowest layer (off the screen while the list is scrolled away from it) */
 static SDL_Rect lp_prect(void)
 {
-    SDL_Rect q = { LP_X + 22, LP_Y + 24 + LP_VIS * LP_STEP + 4, LP_LIST_W, 50 };
+    SDL_Rect q = lp_rect(lay_n);
+    if (lay_n < lp_scroll || lay_n >= lp_scroll + LP_VIS) q.x = -10000;
     return q;
 }
 
@@ -17280,15 +17282,16 @@ static void lpanel_draw(void)
     }
     {   /* the paper under them all: its colour */
         SDL_Rect q = lp_prect();
-        if (lp_paper) rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
-        rbox(q.x, q.y, q.w, q.h, 10, 44, 44, 44);
-        text(font_small, "PAPER", q.x + 24, q.y + q.h / 2 - 14, 0, white);
-        text(font_small, "COLOUR", q.x + q.w - 72, q.y + q.h / 2 - 14, 2, grey);
-        rbox(q.x + q.w - 54, q.y + (q.h - 34) / 2, 34, 34, 8, 120, 120, 120);
-        rbox(q.x + q.w - 52, q.y + (q.h - 30) / 2, 30, 30, 7, (int)(page_color >> 16) & 0xff, (int)(page_color >> 8) & 0xff, (int)page_color & 0xff);
+        if (q.x >= 0) { /* (not while it is scrolled out of sight) */
+            if (lp_paper) rbox(q.x - 5, q.y - 5, q.w + 10, q.h + 10, 14, 255, 170, 0);
+            rbox(q.x, q.y, q.w, q.h, 10, 44, 44, 44);
+            text(font_small, "PAPER", q.x + 24, q.y + q.h / 2 - 14, 0, white);
+            rbox(q.x + q.w - 54, q.y + (q.h - 34) / 2, 34, 34, 8, 120, 120, 120);
+            rbox(q.x + q.w - 52, q.y + (q.h - 30) / 2, 30, 30, 7, (int)(page_color >> 16) & 0xff, (int)(page_color >> 8) & 0xff, (int)page_color & 0xff);
+        }
     }
-    if (lay_n > LP_VIS) { /* how far the list is scrolled */
-        int th = LP_VIS * LP_STEP - 8, bh = th * LP_VIS / lay_n, by = (th - bh) * lp_scroll / (lay_n - LP_VIS);
+    if (lay_n + 1 > LP_VIS) { /* how far the list is scrolled */
+        int th = LP_VIS * LP_STEP - 8, bh = th * LP_VIS / (lay_n + 1), by = (th - bh) * lp_scroll / (lay_n + 1 - LP_VIS);
         box(LP_X + 22 + LP_LIST_W + 9, LP_Y + 24 + by, 5, bh, 110, 110, 110);
     }
     text(font_small, "ADD A LAYER", LP_RX, LP_Y + 22, 0, grey);
